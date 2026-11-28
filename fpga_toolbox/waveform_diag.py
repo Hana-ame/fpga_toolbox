@@ -123,6 +123,7 @@ def _scan(
     toggles: Dict[str, int] = {}
     prev_value: Dict[str, str] = {}
     transitions: Dict[str, List[Tuple[int, bool]]] = {}
+    htrans: Dict[str, List[Tuple[int, str]]] = {}   # AHB-Lite HTRANS 原始值串
     max_time_seen = 0
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -203,8 +204,13 @@ def _scan(
             #     旧过滤器 `endswith(("VALID","READY"))` 会把 APB 全排除 → APB
             #     死锁检测完全不工作）
             base = name.split(".")[-1].upper()
-            if base.endswith(("VALID", "READY", "PSEL", "PENABLE", "PREADY")):
+            if base.endswith(("VALID", "READY", "PSEL", "PENABLE", "PREADY",
+                              "HTRANS", "HREADY", "HSEL", "HWRITE")):
                 transitions.setdefault(idc, []).append((cur_time, val == "1"))
+            # AHB-Lite HTRANS 是多比特（IDLE=00 / NONSEQ=10 / SEQ=11），布尔化会
+            # 丢失「非 IDLE」信息。单独存原始值串，供 AHB 死锁判据用。
+            if base.endswith("HTRANS"):
+                htrans.setdefault(idc, []).append((cur_time, val))
 
     return {
         "signals": {k: v for k, v in signals.items()},
@@ -213,6 +219,7 @@ def _scan(
         "toggles": toggles,
         "max_time_seen": max_time_seen,
         "transitions": transitions,
+        "htrans": htrans,
     }
 
 
@@ -351,6 +358,73 @@ def _find_apb_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
     return deadlocks
 
 
+def _find_ahb_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """找出 AHB-Lite 死锁：HTRANS 非 IDLE 但 HREADY 长期拉低。
+
+    AHB-Lite 握手（与 APB/AXI 都不同）：
+      * HTRANS[1:0] = 10(NONSEQ) / 11(SEQ) 表示一次真实传输；00=IDLE 无传输
+      * HREADY 高 = 从机完成当前传输；HREADY 低 = 从机插入等待状态
+
+    死锁模式：HTRANS 非 IDLE 但 HREADY 长期为低 —— 主设备持续发起传输，
+    从机永不拉高 HREADY，仿真挂死。日志只会说「AHB 事务超时」，波形能直接
+    指出「HTRANS 从 t=X 变非 IDLE，HREADY 到仿真结束从未拉高」。
+
+    与 APB 分开实现：AHB 的判据是 HTRANS 非 IDLE（值非 '00'）而非 PSEL 高，
+    且要过滤掉 HTRANS 自身回到 IDLE 的情况。
+    """
+    id_to_name = scan["id_to_name"]
+    htrans = scan.get("htrans", {})
+    transitions = scan["transitions"]
+    max_t = scan["max_time_seen"]
+
+    # HTRANS 原始值串（多比特，IDLE=00 / NONSEQ=10 / SEQ=11）按 name 索引
+    by_name: Dict[str, List[Tuple[int, str]]] = {}
+    for idc, changes in htrans.items():
+        name = id_to_name.get(idc)
+        if name:
+            by_name[name] = changes
+
+    deadlocks: List[Dict[str, Any]] = []
+    # 找每个 HTRANS 信号，按同前缀配对 HREADY
+    for name, changes in by_name.items():
+        base = name.split(".")[-1].lower()
+        if not base.endswith("htrans"):
+            continue
+        prefix = name[: name.rfind(".")] if "." in name else ""
+        ready_full = f"{prefix}.hready" if prefix else "hready"
+        # HREADY 从 transitions 里按 name 配对
+        r_id = next((idc2 for idc2, nm in id_to_name.items() if nm == ready_full), None)
+        rchanges = transitions.get(r_id) if r_id else None
+        if rchanges is None:
+            for cand, ch in transitions.items():
+                if id_to_name.get(cand, "").split(".")[-1].lower() == "hready":
+                    rchanges = ch
+                    ready_full = cand
+                    break
+        if not rchanges:
+            continue
+
+        # 找 HTRANS 变非 IDLE 且此后再无传输完成（HREADY 从未拉高）的窗口
+        non_idle_start = None
+        for ct, val in changes:
+            v = val.strip().lstrip("b").lower()
+            if v and v not in ("0", "00"):
+                if non_idle_start is None:
+                    non_idle_start = ct
+        if non_idle_start is None:
+            continue
+        r_ever = any(is_r and ct_r >= non_idle_start for ct_r, is_r in rchanges)
+        if not r_ever:
+            deadlocks.append({
+                "valid_signal": name,
+                "valid_high_since": non_idle_start,
+                "ready_signal": ready_full,
+                "window_end": max_t,
+                "note": "AHB-Lite: HTRANS 非 IDLE 后 HREADY 从未拉高 —— 握手死锁，从机永不应答",
+            })
+    return deadlocks
+
+
 def diagnose_waveform(
     waveform_path: str = "",
     signals: Optional[List[str]] = None,
@@ -394,8 +468,9 @@ def diagnose_waveform(
         if cnt == 0 and (signals is None or name in (signals or [])):
             stuck.append({"signal": name, "value": scan["prev_value"].get(idc)})
 
-    # ---- 结论 3：握手死锁（VALID 拉高后 READY 从未拉高）----
-    deadlocks = _find_handshake_deadlocks(scan) + _find_apb_deadlocks(scan)
+    # ---- 结论 3：握手死锁（VALID 拉高后 READY 从未拉高 / AHB-Lite HTRANS 非_idle 而 HREADY 低）----
+    deadlocks = (_find_handshake_deadlocks(scan) + _find_apb_deadlocks(scan)
+                 + _find_ahb_deadlocks(scan))
 
     summary = {
         "waveform": str(p.resolve()),

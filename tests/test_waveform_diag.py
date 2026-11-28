@@ -308,3 +308,21 @@ def test_detect_format_vcd_gz_not_dead_branch():
     assert _detect_format(Path("dump.vcd.gz")) == "vcd"
     assert _detect_format(Path("dump.fst")) == "fst"
     assert _detect_format(Path("dump.lxt2")) == "lxt2"
+
+
+def test_ahb_lite_deadlock_detected(tmp_path):
+    """v0.7.8: AHB-Lite 死锁检测 —— HTRANS 非 IDLE 而 HREADY 从未拉高。"""
+    from fpga_toolbox.waveform_diag import diagnose_waveform
+    vcd = tmp_path / "ahb.vcd"
+    vcd.write_text(
+        "$scope module tb $end\n"
+        "$var wire 1 ! HCLK $end\n"
+        "$var wire 2 \" HTRANS $end\n"
+        "$var wire 1 # HREADY $end\n"
+        "$upscope $end\n$enddefinitions $end\n$dumpvars\n"
+        "1!\nb00 \"\n1#\n$end\n"
+        "#10 0!\n#20 1!\nb10 \"\n#30 0!\n#40 1!\n", encoding="utf-8")
+    r = diagnose_waveform(str(vcd))
+    dl = r["data"]["handshake_deadlocks"]["windows"]
+    ahb = [d for d in dl if "AHB" in d.get("note", "")]
+    assert ahb, f"expected AHB deadlock, got {[d['note'] for d in dl]}"
