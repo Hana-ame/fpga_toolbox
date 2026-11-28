@@ -45,6 +45,24 @@ def _is_unknown(val: str) -> bool:
     return "x" in val.lower() or "z" in val.lower()
 
 
+# 常见复位信号名（v0.7.8 复位窗口过滤）。活跃低复位（释放 = 值变 1）在前。
+_RESET_ACTIVE_LOW = ("rst_n", "rstn", "reset_n", "resetn", "aresetn", "presetn",
+                     "rstni", "sys_rst_n", "p_rst_n", "nreset", "nrst")
+_RESET_ACTIVE_HIGH = ("rst", "reset", "areset", "preset", "sys_rst", "core_rst")
+
+
+def _is_reset_name(base: str) -> Optional[bool]:
+    """若信号名是复位信号，返回 active_low；否则 None。"""
+    b = base.lower()
+    for n in _RESET_ACTIVE_LOW:
+        if b == n or b.endswith("_" + n):
+            return True
+    for n in _RESET_ACTIVE_HIGH:
+        if b == n or b.endswith("_" + n):
+            return False
+    return None
+
+
 
 _READY_OF = {
     "AWVALID": "AWREADY",
@@ -125,6 +143,8 @@ def _scan(
     transitions: Dict[str, List[Tuple[int, bool]]] = {}
     htrans: Dict[str, List[Tuple[int, str]]] = {}   # AHB-Lite HTRANS 原始值串
     max_time_seen = 0
+    # 复位信号：识别常见复位名，记录其释放时刻（v0.7.8 复位窗口过滤）
+    reset_info: Optional[Dict[str, Any]] = None
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
@@ -184,6 +204,21 @@ def _scan(
             if max_time is not None and cur_time > max_time:
                 continue
 
+            base = name.split(".")[-1].upper()
+
+            # 复位窗口检测（v0.7.8）：识别复位信号并记录其释放时刻。
+            # 复位期间的 X 是合法的（寄存器尚未初始化），不该当成首个 X bug。
+            is_rst = _is_reset_name(base)
+            if is_rst is not None:
+                released = (val == "1") if is_rst else (val == "0")
+                if reset_info is None:
+                    reset_info = {"name": name, "active_low": is_rst,
+                                  "release_time": cur_time if released else None,
+                                  "detected_via": name, "in_reset": not released}
+                elif reset_info.get("release_time") is None and released:
+                    # 复位首次释放（此后再置位不影响 release_time）
+                    reset_info["release_time"] = cur_time
+
             prev = prev_value.get(idc)
             if prev != val:
                 toggles[idc] = toggles.get(idc, 0) + 1
@@ -203,7 +238,6 @@ def _scan(
             #   * APB：*PSEL / *PENABLE / *PREADY 三信号握手（无 VALID/READY 对，
             #     旧过滤器 `endswith(("VALID","READY"))` 会把 APB 全排除 → APB
             #     死锁检测完全不工作）
-            base = name.split(".")[-1].upper()
             if base.endswith(("VALID", "READY", "PSEL", "PENABLE", "PREADY",
                               "HTRANS", "HREADY", "HSEL", "HWRITE")):
                 transitions.setdefault(idc, []).append((cur_time, val == "1"))
@@ -220,6 +254,7 @@ def _scan(
         "max_time_seen": max_time_seen,
         "transitions": transitions,
         "htrans": htrans,
+        "reset": reset_info,
     }
 
 
@@ -480,6 +515,7 @@ def diagnose_waveform(
         "x_propagation": {
             "count": len(first_x),
             "first": top_x,
+            "reset": scan.get("reset"),
             "interpretation": (
                 "第一个未知值出现在上述信号/时刻。X 通常源于未复位的寄存器、"
                 "未连接的端口或被 x 污染的组合逻辑 —— 从最早出现的那一条往"

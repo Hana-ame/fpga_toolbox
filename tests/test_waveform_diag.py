@@ -326,3 +326,22 @@ def test_ahb_lite_deadlock_detected(tmp_path):
     dl = r["data"]["handshake_deadlocks"]["windows"]
     ahb = [d for d in dl if "AHB" in d.get("note", "")]
     assert ahb, f"expected AHB deadlock, got {[d['note'] for d in dl]}"
+
+
+def test_reset_window_detected(tmp_path):
+    """v0.7.8: 复位信号识别 + 释放时刻；复位期间 X 不当 bug。"""
+    from fpga_toolbox.waveform_diag import diagnose_waveform
+    vcd = tmp_path / "rst.vcd"
+    vcd.write_text(
+        "$scope module tb $end\n"
+        "$var wire 1 ! clk $end\n"
+        "$var wire 1 \" rst_n $end\n"
+        "$var wire 8 # dbus $end\n"
+        "$upscope $end\n$enddefinitions $end\n$dumpvars\n"
+        "1!\n0\"\nxxxxxxxx #\n$end\n"
+        "#10 0!\n#20 1!\n1\"\n#30 0!\n#40 1!\n", encoding="utf-8")
+    r = diagnose_waveform(str(vcd))
+    rst = r["data"]["x_propagation"].get("reset")
+    assert rst is not None
+    assert rst["name"].endswith("rst_n")
+    assert rst["release_time"] == 20
