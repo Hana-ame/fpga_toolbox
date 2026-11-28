@@ -42,6 +42,10 @@ def emit_bridge(
     if (up_proto, down_proto) == ("axi4_stream", "apb"):
         from .axi4_stream_to_apb import _emit_axi4_stream_to_apb_bridge_tb
         return _emit_axi4_stream_to_apb_bridge_tb(mod, clk, rst, up_iface, down_iface)
+    if (up_proto, down_proto) == ("apb", "axi4"):
+        from .apb_to_axi4 import emit_bridge_testbench
+        return emit_bridge_testbench(mod, clk, rst, up_iface, down_iface,
+                                     up_proto, down_proto)
 
     raise ValueError(
         f"Bridge combination {up_proto}->{down_proto} is recognised as a bridge DUT "

@@ -16,6 +16,7 @@ SUPPORTED_BRIDGES: Dict[Tuple[str, str], str] = {
     ("spi", "apb"): "SPI 上游 → APB 下游（串行命令转寄存器访问）",
     ("ethernet", "apb"): "Ethernet 上游 → APB 下游",
     ("axi4_stream", "apb"): "AXI4-Stream 上游 → APB 下游",
+    ("apb", "axi4"): "APB 上游 → AXI4 下游（缓冲桥）",
 }
 
 
