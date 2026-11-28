@@ -22,17 +22,34 @@ from .registry import TOOL_REGISTRY
 _ROOT = Path(__file__).resolve().parents[1]
 _FEATURES = _ROOT / "docs" / "FEATURES.md"
 
+# 随 wheel 发布的兜底副本：`pip install` 后源码树的 docs/ 不在包里，若只读
+# _FEATURES，diagnostic_codes() 会静默返回空表（实测踩过）。现在优先读包内
+# _data/FEATURES.md 快照，开发态（源码树）则两者内容一致。
+_PKG_FEATURES = Path(__file__).resolve().parent / "_data" / "FEATURES.md"
+
 #: 诊断码表格行：`| `E001` | 必需端口未映射 |`
 _CODE_ROW = re.compile(r"^\|\s*`([EW]\d{3})`\s*\|\s*(.+?)\s*\|\s*$")
 
 
+def _features_source() -> Path:
+    """选 FEATURES.md 的事实源：包内快照优先（安装态可用），源码树兜底。"""
+    if _PKG_FEATURES.is_file():
+        return _PKG_FEATURES
+    return _FEATURES
+
+
 def diagnostic_codes() -> List[Dict[str, str]]:
-    """从 docs/FEATURES.md 提取诊断码速查表（文档是唯一事实源）。"""
-    if not _FEATURES.is_file():
+    """提取诊断码速查表（事实源 = docs/FEATURES.md，随 wheel 发布包内快照兜底）。
+
+    此前只读源码树的 docs/FEATURES.md，`pip install` 后该文件不在 wheel 里，
+    会静默返回空表 —— MCP resource 拿不到任何诊断码（实测踩过）。
+    """
+    src = _features_source()
+    if not src.is_file():
         return []
     out: List[Dict[str, str]] = []
     seen: set = set()
-    for line in _FEATURES.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
         m = _CODE_ROW.match(line.strip())
         if not m:
             continue

@@ -297,3 +297,14 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_detect_format_vcd_gz_not_dead_branch():
+    """x.vcd.gz 的 Path.suffix 只返回 '.gz'，早年 suffix in (..., '.vcd.gz') 是死分支。"""
+    from pathlib import Path
+    from fpga_toolbox.waveform_diag import _detect_format
+    assert _detect_format(Path("dump.vcd")) == "vcd"
+    # 核心修复：.vcd.gz 必须识别为 VCD（此前永远匹配不到 .vcd.gz -> 当不支持漏掉）
+    assert _detect_format(Path("dump.vcd.gz")) == "vcd"
+    assert _detect_format(Path("dump.fst")) == "fst"
+    assert _detect_format(Path("dump.lxt2")) == "lxt2"

@@ -83,13 +83,21 @@ def _ready_of(sig: str) -> Optional[str]:
 
 
 def _detect_format(path: Path) -> Optional[str]:
-    """按扩展名与魔数判断波形格式。返回 'vcd' / 'fst' / None。"""
+    """按扩展名与魔数判断波形格式。返回 'vcd' / 'fst' / 'lxt2' / 'wlf' / 'shm' / None。
+
+    注意 ``Path.suffix`` 对 ``x.vcd.gz`` 只返回 ``.gz``（不是 ``.vcd.gz``），
+    所以早年写成 ``suffix in (..., ".vcd.gz")`` 是死分支 —— 永远匹配不到，
+    压缩 VCD 被当成不支持格式漏掉（实测踩过）。这里改按完整文件名判断。
+    """
+    name = path.name.lower()
+    if name.endswith(".vcd.gz"):
+        return "vcd"  # gzip 压缩的 VCD，按 VCD 流式解压读取
     suffix = path.suffix.lower()
     if suffix == ".vcd":
         return "vcd"
-    if suffix in (".fst",):
+    if suffix == ".fst":
         return "fst"
-    if suffix in (".lxt2", ".wlf", ".shm", ".vcd.gz"):
+    if suffix in (".lxt2", ".wlf", ".shm"):
         return suffix.lstrip(".")
     return None
 

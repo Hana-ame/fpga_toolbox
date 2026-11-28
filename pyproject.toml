@@ -25,6 +25,13 @@ fpga-toolbox = "fpga_toolbox.cli:main"
 # include 明确限定前缀，避免误收 tests/ 或 examples/。
 include = ["fpga_toolbox*"]
 
+[tool.setuptools.package-data]
+# 把诊断码表随 wheel 发布（mcp_resources.diagnostic_codes() 的兜底数据源）。
+# 此前 pyproject 只打包 fpga_toolbox*，`pip install` 后 docs/ 不在 wheel 里，
+# 而 diagnostic_codes() 只从源码树的 docs/FEATURES.md 读 -> 静默返回空表，
+# MCP resource 拿不到任何诊断码（实测踩过）。现在随包内嵌一份快照作为兜底。
+fpga_toolbox = ["_data/FEATURES.md"]
+
 [tool.ruff]
 target-version = "py310"
 line-length = 130
