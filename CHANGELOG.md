@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.0] — 桥接生成器追平自家靶场 · 新增 3 条桥接联合 TB
+
+### Added
+- **`apb→axi4` 桥接联合 TB**（`emitters/bridges/apb_to_axi4.py`，既有 axi4_to_apb 的反向）：TB 作 APB 主机，AXI4 侧建模为从机；三段跨总线一致性自检（上游 APB 写被接受 → 下游 AXI4 写事务出现 → 响应沿原路返回）。
+- **`pcie→axi4` 桥接联合 TB**（`emitters/bridges/pcie_to_axi4.py`）：TB 作 PCIe host，覆盖 PHY 链路训练（por_n/phy_deskew_ok）+ TLP 收发 + L1 电源管理 + LTSSM 状态检查；AXI4 侧建模为从机。
+- **`axi4→ddr3` 桥接联合 TB**（`emitters/bridges/axi4_to_ddr3.py`）：TB 作 AXI4 主机，DDR3 侧建模为 PHY 从机；覆盖 POR 初始化守卫 + 全 256B 写 + 自刷新睡眠 + 唤醒 + 全 256B 读回 + DDR3 PHY 时序。
+- `SUPPORTED_BRIDGES` 从 5 组扩到 **8 组**：新增 `('apb','axi4')` / `('pcie','axi4')` / `('axi4','ddr3')`。这三条靶场 RTL（`examples/multi_bus_ref/full_conversion_suite/`）此前只躺着 RTL 没有生成器，现在能直接用自家靶场跑 Verilator 端到端回归。
+
+### Fixed
+- **CHANGELOG 重复标题**（0.6.0–0.7.6 共 8 条）：自动同步脚本把同一版本标题写了两次。去重后每版本只剩一条（这正是 roadmap 点名的「自动同步脚本问题」）。
+
 ## [0.7.7] — 修复波形诊断的跨通道误配与 READY 前缀漏配
 
 ### Fixed
@@ -22,7 +33,6 @@
 | `wvalid` 不跨通道误配到 awready | 正确配对到 wready |
 | `_ready_of` 11 个前缀变体 | 全部正确（含 `axi_`/`u_`/`axis_`） |
 
-## [0.7.6] — 波形诊断新增 APB 握手死锁检测
 ## [0.7.6] — 波形诊断新增 APB 握手死锁检测
 
 ### Added
@@ -50,7 +60,6 @@
 | APB 健康（pready 会拉高） | `deadlock count=0`（无假阳性） |
 | 六层门禁（完整 EDA） | **6/6**，Layer 4 `218/218` 函数 / 46 模块 |
 
-## [0.7.5] — 修复 slang 后端对**多维 unpacked** 端口的位宽错误（两后端不一致）
 ## [0.7.5] — 修复 slang 后端对**多维 unpacked** 端口的位宽错误（两后端不一致）
 
 ### 现象
@@ -106,7 +115,6 @@ if _dollar >= 0:
 通过（未改断言），并新增多维 unpacked 的覆盖。
 
 ## [0.7.4] — 编排层后处理拆分（orchestrator 729 → 518 行）
-## [0.7.4] — 编排层后处理拆分（orchestrator 729 → 518 行）
 
 ### Changed
 
@@ -118,7 +126,6 @@ if _dollar >= 0:
 编排层从 729 降到 518 行；`emit_protocol_testbench` 仍在一个文件内（选模块 →
 三道闸门 → 派发 → 后处理调用 → 落盘），保持单一可读入口。
 
-## [0.7.3] — 桥接子包再拆分（bridge.py 1,117 → 最大 271 行）
 ## [0.7.3] — 桥接子包再拆分（bridge.py 1,117 → 最大 271 行）
 
 ### Changed
@@ -139,7 +146,6 @@ if _dollar >= 0:
   `classify_bridge`（在 `common.py`）要查它 → `__init__` 导入 `common` 时
   `SUPPORTED_BRIDGES` 尚未定义。移到 `common.py` 解决。
 
-## [0.7.2] — 桥接组合全覆盖（SUPPORTED_BRIDGES 声明 = 实现）
 ## [0.7.2] — 桥接组合全覆盖（SUPPORTED_BRIDGES 声明 = 实现）
 
 ### Added
@@ -163,7 +169,6 @@ if _dollar >= 0:
   隐式建 1 位 → WIDTHTRUNC 构建失败。实测在 ethernet/axi4_stream 两个模板
   各复现一次。
 
-## [0.7.1] — 桥接 auto 选侧修复 · SPI→APB 桥接 TB
 ## [0.7.1] — 桥接 auto 选侧修复 · SPI→APB 桥接 TB
 
 ### Added
@@ -191,7 +196,6 @@ if _dollar >= 0:
 - **`tb_linter` READY 映射缺前缀剥离**：`_ready_of()` 现在剥掉 `s_axi_`/`m_axi_`/
   `s_axis_` 前缀，`while (!(s_axi_bvalid && m_axi_bready))` 不再被误判 R3。
 
-## [0.7.0] — 架构拆分 · 桥接 DUT 联合 TB · 波形诊断
 ## [0.7.0] — 架构拆分 · 桥接 DUT 联合 TB · 波形诊断
 
 ### Added
@@ -230,7 +234,6 @@ if _dollar >= 0:
 - **文档计数漂移**：README / FEATURES / USER_MANUAL 里残留的「13 个工具」
   「v0.5.0」等旧文案已统一为 18 个工具 / v0.7.0+。
 
-## [0.6.0] — Agent 控制面打通 · MCP 生产化 · 11 协议 TB
 ## [0.6.0] — Agent 控制面打通 · MCP 生产化 · 11 协议 TB
 
 本版把 fpga_toolbox 从「Python/CLI 工具集」推进为**可被 Agent 直接接入的验证控制面**，
