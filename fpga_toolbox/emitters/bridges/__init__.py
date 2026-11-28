@@ -46,6 +46,9 @@ def emit_bridge(
         from .apb_to_axi4 import emit_bridge_testbench
         return emit_bridge_testbench(mod, clk, rst, up_iface, down_iface,
                                      up_proto, down_proto)
+    if (up_proto, down_proto) == ("pcie", "axi4"):
+        from .pcie_to_axi4 import _emit_pcie_to_axi4_bridge_tb
+        return _emit_pcie_to_axi4_bridge_tb(mod, clk, rst, up_iface, down_iface)
 
     raise ValueError(
         f"Bridge combination {up_proto}->{down_proto} is recognised as a bridge DUT "

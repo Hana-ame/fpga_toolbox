@@ -17,6 +17,7 @@ SUPPORTED_BRIDGES: Dict[Tuple[str, str], str] = {
     ("ethernet", "apb"): "Ethernet 上游 → APB 下游",
     ("axi4_stream", "apb"): "AXI4-Stream 上游 → APB 下游",
     ("apb", "axi4"): "APB 上游 → AXI4 下游（缓冲桥）",
+    ("pcie", "axi4"): "PCIe 上游 → AXI4 下游（缓冲桥）",
 }
 
 
