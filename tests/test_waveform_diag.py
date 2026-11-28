@@ -345,3 +345,24 @@ def test_reset_window_detected(tmp_path):
     assert rst is not None
     assert rst["name"].endswith("rst_n")
     assert rst["release_time"] == 20
+
+
+def test_vcd_gz_streaming(tmp_path):
+    """v0.7.8: .vcd.gz 必须能被 gzip 流式解压诊断（此前 open() 读到二进制乱码）。"""
+    import gzip
+    from fpga_toolbox.waveform_diag import diagnose_waveform
+    vcd = tmp_path / "gz.vcd.gz"
+    data = (
+        "$scope module tb $end\n"
+        "$var wire 1 ! clk $end\n"
+        "$var wire 1 \" en $end\n"
+        "$var wire 1 # y $end\n"
+        "$upscope $end\n$enddefinitions $end\n$dumpvars\n"
+        "1!\n0\"\n0# $end\n"
+        "#10 0!\n#20 1!\n1\"\n#30 0!\n#40 1!\n"
+    )
+    with gzip.open(vcd, "wt", encoding="utf-8") as f:
+        f.write(data)
+    r = diagnose_waveform(str(vcd))
+    assert r["ok"] is True, r.get("error")
+    assert r["data"]["signal_count"] >= 1

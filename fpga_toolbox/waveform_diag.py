@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import gzip
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -146,7 +147,10 @@ def _scan(
     # 复位信号：识别常见复位名，记录其释放时刻（v0.7.8 复位窗口过滤）
     reset_info: Optional[Dict[str, Any]] = None
 
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
+    # .vcd.gz 流式解压：_detect_format 现已识别 .vcd.gz，但读取仍需 gzip。
+    # 用 gzip.open 才能让压缩 VCD 真正被诊断（否则 open() 读到二进制乱码）。
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             line = raw.strip()
             if not line:
