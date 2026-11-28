@@ -366,3 +366,24 @@ def test_vcd_gz_streaming(tmp_path):
     r = diagnose_waveform(str(vcd))
     assert r["ok"] is True, r.get("error")
     assert r["data"]["signal_count"] >= 1
+
+
+def test_signal_slice_markdown_ascii(tmp_path):
+    """v0.7.8: 信号切片导出 —— 给定时间窗 + 信号列表输出 Markdown/ASCII 波形。"""
+    from fpga_toolbox.waveform_diag import diagnose_waveform
+    vcd = tmp_path / "slice.vcd"
+    vcd.write_text(
+        "$scope module tb $end\n"
+        "$var wire 1 ! clk $end\n"
+        "$var wire 1 \" en $end\n"
+        "$var wire 8 # dbus $end\n"
+        "$upscope $end\n$enddefinitions $end\n$dumpvars\n"
+        "1!\n0\"\nb00000000 #\n$end\n"
+        "#10 0!\n#20 1!\n1\"\n#30 0!\n#40 1!\nb00001111 #\n#50 0!\n", encoding="utf-8")
+    r = diagnose_waveform(str(vcd), signals=["clk", "en"])
+    sl = r["data"].get("signal_slice")
+    assert sl is not None
+    assert sl["signals_found"] == ["clk", "en"]
+    assert sl["signals_missing"] == []
+    assert "### 波形切片" in sl["markdown"]
+    assert "`clk`" in sl["markdown"]

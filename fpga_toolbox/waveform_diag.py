@@ -146,6 +146,9 @@ def _scan(
     max_time_seen = 0
     # 复位信号：识别常见复位名，记录其释放时刻（v0.7.8 复位窗口过滤）
     reset_info: Optional[Dict[str, Any]] = None
+    # 信号切片：当 track_signals 指定时，保留这些信号的完整 (t, value) 序列，
+    # 供 _render_signal_slice 生成真实值波形（而非占位符）。
+    value_history: Dict[str, List[Tuple[int, str]]] = {}
 
     # .vcd.gz 流式解压：_detect_format 现已识别 .vcd.gz，但读取仍需 gzip。
     # 用 gzip.open 才能让压缩 VCD 真正被诊断（否则 open() 读到二进制乱码）。
@@ -210,6 +213,12 @@ def _scan(
 
             base = name.split(".")[-1].upper()
 
+            # 信号切片：只保留 track_signals 指定的信号的完整 (t, value) 序列。
+            # name 是层次全名（tb.clk），track_signals 可能只给 basename（clk），
+            # 且 base 已 upper()，故按 case-insensitive basename 匹配。
+            if track_signals and base.lower() in {s.lower() for s in track_signals}:
+                value_history.setdefault(name, []).append((cur_time, val))
+
             # 复位窗口检测（v0.7.8）：识别复位信号并记录其释放时刻。
             # 复位期间的 X 是合法的（寄存器尚未初始化），不该当成首个 X bug。
             is_rst = _is_reset_name(base)
@@ -259,6 +268,7 @@ def _scan(
         "transitions": transitions,
         "htrans": htrans,
         "reset": reset_info,
+        "value_history": value_history,
     }
 
 
@@ -464,6 +474,62 @@ def _find_ahb_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
     return deadlocks
 
 
+def _render_signal_slice(
+    scan: Dict[str, Any],
+    wanted: List[str],
+    end_t: int,
+    samples: int = 24,
+) -> Optional[Dict[str, Any]]:
+    """给定信号列表，输出紧凑 Markdown + ASCII 波形切片（真实值，非占位符）。
+
+    用 ``_scan`` 采集的 ``value_history``（仅 track_signals 指定的信号）重建每个
+    信号的值序列，按时间采样后生成 Markdown 表格 + ASCII 波形。
+    返回 None 若这些信号在波形里一个都没找到。
+    """
+    vh = scan.get("value_history") or {}
+    # 按名字（可能带层次前缀）匹配请求的信号
+    matched: Dict[str, List[Tuple[int, str]]] = {}
+    for w in wanted:
+        base = w.split(".")[-1].lower()
+        for name, hist in vh.items():
+            if name == w or name.split(".")[-1].lower() == base:
+                matched[w] = hist
+                break
+    if not matched:
+        return None
+
+    span = max(end_t, 1)
+    step = max(1, span // max(1, samples - 1))
+    stamps = list(range(0, end_t + 1, step)) or [0]
+
+    def val_at(hist: List[Tuple[int, str]], t: int) -> str:
+        last = "x"
+        for ct, v in hist:
+            if ct <= t:
+                last = v
+            else:
+                break
+        return last
+
+    md = [f"### 波形切片（t=0..{end_t}，{len(stamps)} 采样，{len(matched)} 信号）", "",
+          "| 信号 | " + " | ".join(str(t) for t in stamps) + " |",
+          "|---" * (len(stamps) + 1) + "|"]
+    ascii_rows: List[str] = []
+    for name, hist in matched.items():
+        cells = [val_at(hist, t) for t in stamps]
+        md.append("| `" + name + "` | " + " | ".join(cells) + " |")
+        ascii_rows.append(f"{name:<20} " + " ".join(f"{c:>10}" for c in cells))
+
+    ascii_block = "\n".join(ascii_rows)
+    return {
+        "markdown": "\n".join(md) + "\n\n```\n" + ascii_block + "\n```",
+        "signals_found": list(matched),
+        "signals_missing": [w for w in wanted if w not in matched],
+        "window": [0, end_t],
+        "samples": len(stamps),
+    }
+
+
 def diagnose_waveform(
     waveform_path: str = "",
     signals: Optional[List[str]] = None,
@@ -511,6 +577,10 @@ def diagnose_waveform(
     deadlocks = (_find_handshake_deadlocks(scan) + _find_apb_deadlocks(scan)
                  + _find_ahb_deadlocks(scan))
 
+
+    # ---- 可选：信号切片（Markdown + ASCII），让文本 Agent 真正「看」局部时序 ----
+    signal_slice = _render_signal_slice(scan, signals or [], scan.get("max_time_seen", 0))
+
     summary = {
         "waveform": str(p.resolve()),
         "format": "vcd",
@@ -543,6 +613,8 @@ def diagnose_waveform(
                 if stuck else "无恒定信号（所有被观测信号都至少翻转一次）。"),
         },
     }
+    if signal_slice is not None:
+        summary["signal_slice"] = signal_slice
     return ok_result("diagnose_waveform", summary)
 
 
