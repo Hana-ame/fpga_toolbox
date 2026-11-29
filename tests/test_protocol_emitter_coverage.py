@@ -1978,3 +1978,95 @@ def test_suggest_mutations_deterministic(tmp_path: Path):
     a = tool_suggest_mutations(str(rtl), seed=1)
     b = tool_suggest_mutations(str(rtl), seed=1)
     assert a["data"]["mutations"] == b["data"]["mutations"]  # 同 seed 确定性
+
+
+def test_suggest_mutations_coverage_driven(tmp_path: Path):
+    """v0.16.0: suggest_mutations 接入 coverage.dat 形成覆盖率驱动变异闭环。
+
+    缺陷：suggest_mutations 此前只是注释里写的「覆盖率驱动变异的前半」——纯正则
+    扫 RTL 算子，从不消费 coverage_gate 解析出的覆盖率数据。死代码上的变异永远
+    不会被任何用例逃逸（杀死），纯属浪费回归预算。
+
+    这里锁三件事：
+      1. 给 coverage_path 时只对**已覆盖**行生成变异（未覆盖行的变异被剪掉）；
+      2. 未覆盖的含算子行作为 uncovered_hotspots 反馈给 Agent 补用例；
+      3. 一个被仿真过但**完全没执行到**的文件（{file: set()}）仍激活覆盖率驱动
+         模式 —— set() 是 falsy，若用 truthiness 判断会把变异泄漏到所有行。
+    """
+    from fpga_toolbox.suggest_mutations import tool_suggest_mutations
+
+    rtl = tmp_path / "alu.sv"
+    # 算子实际落点：line 4 `==`/`+`，line 5 `-`，line 6 `&`；line 7 的 `|` 前面
+    # 不是 `&`/`|`，不匹配 bitand_bitor，所以基线变异落在 4/5/6 三行。
+    rtl.write_text(
+        "module alu(input logic [7:0] a, input logic [7:0] b,\n"
+        "           input logic [1:0] op, output logic [7:0] y);\n"
+        "  always_comb begin\n"
+        "    if (op == 2'b00) y = a + b;\n"
+        "    else if (op == 2'b01) y = a - b;\n"
+        "    else if (op == 2'b10) y = a & b;\n"
+        "    else y = a | b;\n"
+        "  end\n"
+        "endmodule\n", encoding="utf-8")
+
+    def _cov(path, per_line):
+        # 真实 coverage.dat 形状：\x01 分隔 key、\x02 分隔 key/value
+        L, V = chr(1), chr(2)
+        rows = ["# SystemC::Coverage-3"]
+        for lineno, count in per_line.items():
+            rows.append(
+                f"C '{L}f{V}alu.sv{L}l{V}{lineno}{L}n{V}1{L}page{V}v_line/alu"
+                f"{L}o{V}block{L}S{V}{lineno}{L}h{V}TOP' {count}")
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    # --- 基线：不给 coverage_path，所有含（可变异）算子行都产变异 ---
+    base = tool_suggest_mutations(str(rtl), seed=1, max_per_op=10)
+    assert base["ok"] and base["data"]["coverage_driven"] is False
+    n_base = base["data"]["suggested"]
+    assert n_base >= 3, f"baseline 应在含算子行上产变异，got {n_base}"
+    # 基线变异落在 4/5/6 行（line 7 的裸 `|` 不匹配任何算子）
+    base_lines = {int(m["desc"].split("line ")[-1].rstrip(")"))
+                  for m in base["data"]["mutations"]}
+    assert {4, 5, 6} <= base_lines, base_lines
+
+    # --- 覆盖率驱动：只有 4/5 被覆盖，6 是死分支 ---
+    cov = tmp_path / "alu_cov.dat"
+    _cov(cov, {4: 10, 5: 4, 6: 0, 7: 0})  # 6 count=0 -> 未覆盖
+    r = tool_suggest_mutations(str(rtl), seed=1, max_per_op=10, coverage_path=str(cov))
+    d = r["data"]
+    assert r["ok"] and d["coverage_driven"] is True, d.get("error")
+    assert d["covered_lines"] == [4, 5]
+    # 每一条留下的变异都在已覆盖行上
+    for m in d["mutations"]:
+        ln = int(m["desc"].split("line ")[-1].rstrip(")"))
+        assert ln in (4, 5), f"LEAK: 变异落在未覆盖行 {ln}: {m['desc']}"
+    assert d["suggested"] < n_base, "覆盖率驱动应剪掉死代码变异"
+    # line 6 是未覆盖热点（含算子但没被覆盖）-> 反馈给 Agent 补用例
+    assert 6 in d["uncovered_hotspots"], d["uncovered_hotspots"]
+
+    # --- 零覆盖文件：{file: set()} 仍要激活覆盖率驱动（set() 是 falsy 的坑）---
+    cov0 = tmp_path / "alu_zero.dat"
+    _cov(cov0, {4: 0, 5: 0, 6: 0})
+    r0 = tool_suggest_mutations(str(rtl), seed=1, max_per_op=10, coverage_path=str(cov0))
+    d0 = r0["data"]
+    assert d0["coverage_driven"] is True, "零覆盖文件仍应激活覆盖率驱动模式"
+    assert d0["suggested"] == 0, f"零覆盖应剪掉全部变异，got {d0['suggested']}"
+    assert set(d0["uncovered_hotspots"]) >= {4, 5, 6}
+
+    # --- 无该文件的覆盖数据：退化为旧行为并显式说明（不静默）---
+    cov_other = tmp_path / "other.dat"
+    _cov(cov_other, {})  # 空报告
+    r_other = tool_suggest_mutations(str(rtl), seed=1, max_per_op=10,
+                                     coverage_path=str(cov_other))
+    d_other = r_other["data"]
+    assert d_other["coverage_driven"] is False
+    assert d_other["suggested"] == n_base
+    assert "coverage_note" in d_other and "inactive" in d_other["coverage_note"]
+
+
+def test_suggest_mutations_coverage_path_in_schema():
+    """coverage_path 必须暴露在 registry schema，否则 MCP/CLI 调用方传不进来。"""
+    from fpga_toolbox import TOOL_REGISTRY
+    props = TOOL_REGISTRY["suggest_mutations"]["inputSchema"]["properties"]
+    assert "coverage_path" in props, "coverage_path 未暴露在 suggest_mutations schema"
+    assert props["coverage_path"]["type"] == "string"

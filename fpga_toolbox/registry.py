@@ -193,6 +193,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "max_per_op": {"type": "integer", "description": "Max candidates per mutation operator (default 5)."},
                 "ops": {"type": "array", "items": {"type": "string"}, "description": "Optional filter to only these operators (eq_neq/lt_le/gt_ge/and_or/bitand_bitor)."},
                 "out_spec": {"type": "string", "description": "Optional path to write the generated YAML spec (feed directly into run_mutation)."},
+                "coverage_path": {"type": "string", "description": "Optional coverage report (coverage_gate-parseable coverage.dat or verilator_coverage text). When given, enables coverage-driven mutation: only covered lines get mutations, and uncovered operator-bearing lines are reported as hotspots needing more test cases."},
             },
             "required": ["rtl_file"],
             "additionalProperties": False

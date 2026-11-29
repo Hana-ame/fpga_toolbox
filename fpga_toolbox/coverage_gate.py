@@ -41,8 +41,67 @@ from .core.types import err_result, ok_result
 #         L <covered> <total>   (line),   T ... (toggle),   B ... (branch)
 _QUOTE_POINT_RE = re.compile(r"^C\s+'([^']*)'\s+(\d+)")
 _PAGE_KIND_RE = re.compile(r"\bv_(line|toggle|branch)\b")
+_FILE_KEY_RE = re.compile(r"\x01f\x02([^\x01]*)")
+_LINE_KEY_RE = re.compile(r"\x01l\x02(\d+)")
 _POINT_RE = re.compile(r'^"([^"]*)"\s+(\d+)\s+(\d+)(?:\s+(\d+))?')
 _SUMMARY_RE = re.compile(r"^([LTB])\s+(\d+)\s+(\d+)")
+
+
+def extract_covered_lines(path: str) -> Dict[str, set]:
+    """Extract the set of covered line numbers per source file.
+
+    Only ``v_line`` points carry a line number (toggle/branch points reuse the
+    ``l`` key for their own anchoring, so we restrict to ``v_line`` to keep the
+    semantics of "this source line was executed"). The ``suggest_mutations``
+    closure consumes this to generate mutations only on covered lines.
+
+    Fail-soft: an unparsable file yields an empty mapping (callers treat that as
+    "no coverage info" and fall back to generating mutations everywhere).
+    """
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("# SystemC::Coverage"):
+        # raw coverage.dat -> convert via verilator_coverage first
+        verilator_coverage = shutil.which("verilator_coverage")
+        if not verilator_coverage:
+            return {}
+        import subprocess
+        txt = p.with_suffix(".cov.txt")
+        try:
+            subprocess.run(
+                [verilator_coverage, "--write", str(txt), str(p)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+        except Exception:
+            return {}
+        if not txt.is_file():
+            return {}
+        text = txt.read_text(encoding="utf-8", errors="replace")
+
+    covered: Dict[str, set] = {}
+    seen: Dict[str, Dict[int, int]] = {}  # file -> line -> max count seen
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = _QUOTE_POINT_RE.match(line)
+        if not m:
+            continue
+        keys, count = m.group(1), int(m.group(2))
+        if not _PAGE_KIND_RE.search(keys) or _PAGE_KIND_RE.search(keys).group(1) != "line":
+            continue
+        fm = _FILE_KEY_RE.search(keys)
+        lm = _LINE_KEY_RE.search(keys)
+        if not fm or not lm:
+            continue
+        fname = fm.group(1)
+        lineno = int(lm.group(1))
+        prev = seen.setdefault(fname, {})
+        prev[lineno] = max(count, prev.get(lineno, 0))
+
+    for fname, lines in seen.items():
+        covered[fname] = {ln for ln, cnt in lines.items() if cnt > 0}
+    return covered
 
 
 def _parse_coverage_text(text: str) -> Dict[str, Dict[str, int]]:

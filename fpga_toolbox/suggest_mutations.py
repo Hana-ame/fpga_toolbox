@@ -23,7 +23,7 @@ import json
 import random
 import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .core.types import err_result, ok_result
 
@@ -69,10 +69,16 @@ def _suggest_from_source(
     file_name: str,
     seed: int,
     max_per_op: int,
+    covered_lines: Optional[set] = None,
 ) -> List[Dict[str, str]]:
     """对一个 RTL 源文件生成变异候选。
 
     每个 old 都带足上下文（±40 字符窗口），确保在文件里唯一可定位。
+
+    当 ``covered_lines`` 给出时（来自 coverage_gate 的 per-line 解析），
+    只对**已覆盖**的行生成变异 —— 这是「覆盖率驱动变异」的核心：死代码上的
+    变异永远不会被任何用例逃逸（杀死），纯属浪费回归预算；只保留覆盖到的
+    行上的变异，能把有限的回归时间花在真正被执行过的逻辑上。
     """
     out: List[Dict[str, str]] = []
     rng = random.Random(seed)
@@ -105,6 +111,13 @@ def _suggest_from_source(
             mid += 1
             count += 1
             line = src[:start].count("\n") + 1
+
+            # 覆盖率驱动：死代码（未覆盖行）上的变异永远不会被任何用例逃逸（杀死），
+            # 纯属浪费回归预算。只保留覆盖到的行上的变异，把有限回归时间花在真正
+            # 被执行过的逻辑上。
+            if covered_lines is not None and line not in covered_lines:
+                continue
+
             out.append({
                 "id": f"M{mid:03d}",
                 "file": file_name,
@@ -121,11 +134,16 @@ def tool_suggest_mutations(
     max_per_op: int = 5,
     ops: Optional[List[str]] = None,
     out_spec: Optional[str] = None,
+    coverage_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """解析 RTL 并自动生成变异规格（v0.9.0 覆盖率驱动变异的前半）。
+    """解析 RTL 并自动生成变异规格（v0.9.0 覆盖率驱动变异闭环）。
 
     解决 roadmap 点名的「手写 mutations.yaml 成本高」：直接从 RTL 结构产出
     ``mutation_runner`` 可消费的 spec。
+
+    给出 ``coverage_path``（coverage_gate 可解析的 coverage.dat / 文本报告）时
+    进入**覆盖率驱动**模式：只对已覆盖行生成变异，未覆盖热点单列反馈给
+    Agent 补用例 —— 死代码上的变异永远不会被任何用例逃逸，纯属浪费回归预算。
     """
     try:
         seed = int(seed)
@@ -145,11 +163,32 @@ def tool_suggest_mutations(
     file_name = p.name
     allowed = set(ops) if ops else None
 
+    # 覆盖率驱动：解析 covered 行集合。给不出（无文件/解析失败）时退化为
+    # 「全行都算覆盖」= 旧行为，并在返回值里标出来，绝不静默当成已过滤。
+    coverage_driven = False
+    covered_lines: Optional[set] = None
+    coverage_note = None
+    if coverage_path:
+        from .coverage_gate import extract_covered_lines
+        per_file = extract_covered_lines(coverage_path)
+        # 注意：必须用 key 存在性判断，不能用 set 的 truthiness。一个被仿真过
+        # 但**完全没被执行到**的文件（覆盖率 0%）在 per_file 里是 {file: set()}
+        # —— set() 是 falsy，若用 truthiness 会误判成「没有覆盖数据」从而把
+        # 变异泄漏到所有行（恰恰是覆盖率驱动要拦掉的情形）。
+        if file_name in per_file:
+            covered_lines = per_file[file_name]
+            coverage_driven = True
+        else:
+            coverage_note = (f"coverage file {coverage_path} had no line data for "
+                             f"'{file_name}'; generating mutations on all lines "
+                             "(coverage-driven filtering inactive).")
+
     all_muts: List[Dict[str, str]] = []
     for op_spec in _MUTATION_OPS:
         if allowed and op_spec["op"] not in allowed:
             continue
-        all_muts.extend(_suggest_from_source(src, file_name, seed, max_per_op))
+        all_muts.extend(_suggest_from_source(
+            src, file_name, seed, max_per_op, covered_lines))
 
     # 去重（同一 old_ctx 可能被多个算子命中）
     seen: set = set()
@@ -174,7 +213,30 @@ def tool_suggest_mutations(
         "mutations": unique,
         "note": ("Feed `mutations` directly into run_mutation (write as YAML/JSON spec). "
                  "Same RTL + seed reproduces the same suggestions."),
+        # 覆盖率驱动变异闭环：
+        "coverage_driven": coverage_driven,
     }
+
+    if coverage_driven:
+        # 未覆盖热点：RTL 里含变异算子的行但没被覆盖 -> Agent 应补用例覆盖它们，
+        # 否则这些逻辑永远不在「可被杀死」集合里。
+        op_pat = re.compile(
+            "|".join(spec["pattern"].pattern for spec in _MUTATION_OPS))
+        uncovered_hotspots: List[int] = []
+        for i, ln in enumerate(src.splitlines(), start=1):
+            if i in covered_lines:
+                continue
+            if op_pat.search(ln):
+                uncovered_hotspots.append(i)
+        data["coverage_source"] = str(Path(coverage_path).resolve())
+        data["covered_lines"] = sorted(covered_lines)
+        data["uncovered_hotspots"] = uncovered_hotspots
+        data["coverage_note"] = (
+            f"coverage-driven: {len(unique)} mutations restricted to {len(covered_lines)} "
+            f"covered lines; {len(uncovered_hotspots)} operator-bearing lines are UNCOVERED "
+            "-> add test cases for them (mutations there can never be killed).")
+    elif coverage_note:
+        data["coverage_note"] = coverage_note
 
     if out_spec:
         op = Path(out_spec)
