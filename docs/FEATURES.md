@@ -704,6 +704,7 @@ python3 -m fpga_toolbox audit_harness
 | `W060` | `parse_vivado_qor` | utilization 报告非空但未解析出任何资源行（表格格式可能不匹配；不假通过） |
 | `W061` | `parse_yosys_stat` | stat 报告非空但未解析出 Number of cells/wires/wire bits、Chip area 或任何 cell 行（格式可能不匹配；返回 ok=False，绝不把「什么都没读到」当成功） |
 | `W062` | `parse_yosys_stat` | nextpnr 报告非空但未解析出任何 Device utilisation 行（格式可能不匹配；返回 ok=False） |
+| `W063` | `parse_dc_pt_qor` | QoR 报告非空但未解析出任何时序/面积指标（格式可能不匹配；返回 ok=False，timing_clean 为 None 表示未知而非「时序脏」） |
 | `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
 | `E061` | `parse_vivado_qor` | 时序门禁失败：`require_timing_clean=true` 但 WNS<0 或有 failing endpoints；fail-closed |
 | `W101` | `copy_sandbox` | 被 include 的文件未进沙箱 |

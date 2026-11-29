@@ -332,8 +332,26 @@ def parse_dc_pt_qor(report_text: str, raw_log_text: str = "") -> Dict[str, Any]:
         "noncombinational_area": noncomb_area,
         "total_cell_area": total_area,
         "async_default": async_sec,
-        "timing_clean": (worst_wns is not None and worst_wns >= 0.0 and total_viols == 0),
+        # timing_clean 只在**真的读到 WNS**时才有语义。认证「干净」需要证据，
+        # 读不到 WNS 时给 None（未知），不撒谎成 False「时序脏」——那会让
+        # Agent 误以为设计有问题并去追一个不存在的违例。
+        "timing_clean": (None if worst_wns is None
+                         else (worst_wns >= 0.0 and total_viols == 0)),
     }
+
+    # fail-closed：报告非空却一个指标都没解析出来 = 格式不匹配，不能算成功。
+    # 早先这里直接 ok=True + 全 None，把「什么都没读到」当成「解析成功」。
+    _qor_parsed = any(
+        data.get(k) is not None
+        for k in ("wns", "tns", "violating_paths", "leaf_cell_count",
+                  "combinational_area", "noncombinational_area", "total_cell_area")
+    )
+    if str(report_text or "").strip() and not _qor_parsed:
+        diags.append({
+            "severity": "WARNING", "code": "W063", "path": "dc.qor",
+            "message": ("QoR 报告非空但未解析出任何时序/面积指标（格式可能不匹配）。"),
+        })
+
     if diags:
         return err_result(
             "parse_dc_pt_qor",

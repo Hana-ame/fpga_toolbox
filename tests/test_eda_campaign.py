@@ -142,6 +142,43 @@ def test_success_path_warnings_are_not_dropped() -> None:
     assert res["diagnostics"], "warning diagnostics must reach the caller"
 
 
+
+def test_parse_dc_pt_qor_rejects_unparseable_text() -> None:
+    """非空但解析不出任何指标的 QoR 报告必须 fail-closed（W063）。
+
+    与 parse_yosys_stat 的 W061 同一类缺陷：给了非空文本、一个指标都没读到，
+    却返回 ok=True + 全 None。调用方会把「没读到」当成「解析成功」。
+
+    顺带锁 timing_clean 的语义：读不到 WNS 时必须是 **None（未知）**，
+    不能撒谎成 False（时序脏）—— 那会让 Agent 去追一个不存在的违例。
+    """
+    from fpga_toolbox.registry import call_tool
+
+    r = call_tool("parse_dc_pt_qor", {"report_text": "random nonsense"})
+    assert r["ok"] is False, "unparseable QoR must not pass"
+    codes = {d.get("code") for d in r.get("diagnostics", [])}
+    assert "W063" in codes, f"expected W063, got {codes}"
+    assert r["data"]["timing_clean"] is None, (
+        f"unknown WNS must yield timing_clean=None, got {r['data']['timing_clean']!r}")
+
+    # 真报告仍必须正常解析
+    real = (
+        "Leaf Cell Count: 74,265\n"
+        "Combinational Area: 23,456.789\n"
+        "Noncombinational Area: 27,199.340\n"
+        "Critical Path Slack: 0.50\n"
+        "No. of Violating Paths: 0\n"
+    )
+    r2 = call_tool("parse_dc_pt_qor", {"report_text": real})
+    assert r2["ok"] is True, (r2.get("error"), r2.get("diagnostics"))
+    assert r2["data"]["leaf_cell_count"] == 74265
+    assert r2["data"]["timing_clean"] is True
+    assert r2.get("diagnostics") == []
+
+    # 完全空输入仍然拒绝
+    r3 = call_tool("parse_dc_pt_qor", {"report_text": ""})
+    assert r3["ok"] is False
+
 def test_clean_netlist_for_pt() -> None:
     raw_v = """
 module sub_cfg (input clk, output [1:0] q_a, output q_b);
@@ -610,6 +647,7 @@ def test_run_yosys_lint_frontend_error_fail_closed(tmp_path: "Path") -> None:
 if __name__ == "__main__":
     test_parse_uvm_log_and_medians()
     test_parse_dc_pt_qor_and_pitfalls()
+    test_parse_dc_pt_qor_rejects_unparseable_text()
     test_parse_yosys_stat_rejects_unparseable_text()
     test_parse_yosys_stat_real_report_still_passes()
     test_success_path_warnings_are_not_dropped()
