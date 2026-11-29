@@ -176,6 +176,27 @@ _PCIE_PATS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("lanes",    re.compile(r"pcie_.*(?:cfg_)?(?:width|lanes)$", re.I)),
 )
 
+_UART_PATS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("txd", re.compile(r"(?:^|_)(?:uart_?)?txd?$", re.I)),
+    ("rxd", re.compile(r"(?:^|_)(?:uart_?)?rxd?$", re.I)),
+)
+
+_I2C_PATS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("scl", re.compile(r"(?:^|_)(?:i2c_?)?scl(?:_i|_o|_io)?$", re.I)),
+    ("sda", re.compile(r"(?:^|_)(?:i2c_?)?sda(?:_i|_o|_io)?$", re.I)),
+)
+
+_WB_PATS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("cyc",   re.compile(r"(?:^|_)wb?_?cyc(?:_o|_i)?$", re.I)),
+    ("stb",   re.compile(r"(?:^|_)wb?_?stb(?:_o|_i)?$", re.I)),
+    ("we",    re.compile(r"(?:^|_)wb?_?we(?:_o|_i)?$", re.I)),
+    ("ack",   re.compile(r"(?:^|_)wb?_?ack(?:_o|_i)?$", re.I)),
+    ("adr",   re.compile(r"(?:^|_)wb?_?adr(?:_o|_i)?$", re.I)),
+    ("dat_w", re.compile(r"(?:^|_)wb?_?dat(?:_o)?$", re.I)),
+    ("dat_r", re.compile(r"(?:^|_)wb?_?dat(?:_i)?$", re.I)),
+    ("sel",   re.compile(r"(?:^|_)wb?_?sel(?:_o|_i)?$", re.I)),
+)
+
 # Clock / reset naming. Anchored, so ``reset_done`` or ``clk_div2`` never match,
 # while every common prefix style (``s_axi_aresetn``, ``i_rst_n``, ``core_clk``) does.
 # 时钟名识别。旧正则 `^(?:[a-z0-9]+_)*(?:[ahps]?clk|clock)$` 要求时钟词出现在
