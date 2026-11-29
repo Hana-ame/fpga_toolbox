@@ -1,4 +1,4 @@
-# fpga_toolbox v0.6.0 — 融合版 AI Agent FPGA 验证工具箱
+# fpga_toolbox v0.11.0 — 融合版 AI Agent FPGA 验证工具箱
 
 将 **`fpga_toolbox`** 的 AI Agent / MCP 控制面与 **`agent/verilog`** 沉淀出的硬件验证与反静默通过护栏融为一体：
 
@@ -6,7 +6,7 @@
 - **验证与防假通过护栏**：支持 APB 协议分类、SV `interface/modport` 识别与可选 `slang` AST 后端、位域契约校验（兼容 `apb-regfile-spec/v2`）、三套静态反踩坑 Lint（时钟竞争 / AXI 握手 / 静默通过）、参数化变异测试（`try/finally` 强还原 + 残留拦截）、Verilator ≥ 5.040 封装与故障注入自审计。
 - **参考靶场（`examples/axi_apb_ref/`）**：完整保留原 `agent/verilog` 的 AXI4-Lite ↔ APB 串行/并发桥、25 个 Verilator 测试套件、VIP/UVM-lite 与 `regfile_spec.json` 作为跨库集成回归基准。
 
-## 18 个原子工具一览
+## 19 个原子工具一览
 
 | # | 工具 | 职责 |
 |---|---|---|
@@ -24,6 +24,7 @@
 | 12 | `clean_pt_netlist` | 清理 DC 网表中未解析的参数化黑盒（`RDBUS`/`CLKCROSSBUS`/`CLKCROSSDFF`）并插入标量 tie-off，使 PrimeTime `link_design` 可通过 |
 | 13 | `audit_harness` | 故障注入式自审计（A1–A22），证明验证护栏出错时不会静默通过 |
 | 14–17 | `parse_uvm_log` / `parse_dc_pt_qor` / `aggregate_seed_medians` / `generate_remote_run_script` | 商业 EDA 日志解析（VCS/UVM、DC/PT QoR）、多 seed 中位数聚合、远端启动脚本生成 —— 均无需 EDA 许可证 |
+| 18 | `suggest_mutations` | 自动生成变异规格：解析 RTL 按结构产出 `mutation_runner` 可直接消费的变异（比较/边界/逻辑/位运算算子），解决手写 `mutations.yaml` 成本高 |
 
 ### 多总线原生测试台（`protocol=`）
 
