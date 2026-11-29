@@ -83,6 +83,23 @@ def _add_schema_args(parser: argparse.ArgumentParser, schema: Dict[str, Any]) ->
                 default=None,
                 help=f"JSON 对象参数 {name}（支持 @file.json 或行内 JSON）",
             )
+        elif ptype in ("integer", "number"):
+            # 数值型必须按 schema 声明确实转成 int/float。旧实现把除
+            # boolean/array/object 之外的一切都当字符串，于是
+            #   run_formal --timeout 60
+            # 传下去的是 '60'，工具内部 subprocess.run(timeout='60') 会在
+            # `timeout + 某浮点` 处抛
+            #   TypeError: unsupported operand type(s) for +: 'float' and 'str'
+            # —— CLI 直接给出无意义的内部异常，而不是正常执行。
+            # 用 type= 让 argparse 自己转换并在非法输入时报可读错误。
+            parser.add_argument(
+                *flags,
+                dest=name,
+                type=(int if ptype == "integer" else float),
+                required=is_req,
+                default=None,
+                help=f"{'整数' if ptype == 'integer' else '浮点'}参数 {name}",
+            )
         else:
             parser.add_argument(
                 *flags,

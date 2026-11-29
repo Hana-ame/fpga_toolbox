@@ -31,6 +31,68 @@ from fpga_toolbox.registry import call_tool  # noqa: E402
 from fpga_toolbox.visual_renderer import tool_render_visual_report  # noqa: E402
 
 
+def test_cli_numeric_flags_are_coerced() -> None:
+    """CLI 必须把 schema 的 integer/number 参数真正转成 int/float。
+
+    实测缺陷：`_add_schema_args` 只对 boolean/array/object 特判，其余一律当
+    `type=str`，于是 `run_formal --timeout 60` 传下去的是 `'60'`，工具内部
+    `subprocess.run(timeout='60')` 在 `timeout + 浮点` 处抛
+        TypeError: unsupported operand type(s) for +: 'float' and 'str'
+    —— 用户看到无意义的内部异常而不是正常执行。
+
+    同时锁 registry 侧：数字参数允许「可解析为数字的字符串」（MCP 客户端常把
+    JSON number 序列化成 str），但**不可解析的字符串必须当场拒绝**并给出可读
+    错误，不能漏到下游变成 TypeError。
+    """
+    import argparse
+
+    from fpga_toolbox import TOOL_REGISTRY
+    from fpga_toolbox.cli import _add_schema_args, _extract_params
+    from fpga_toolbox.registry import call_tool
+
+    # 1) CLI 层：所有 numeric 参数都必须转成数值类型
+    bad = []
+    for tool, meta in sorted(TOOL_REGISTRY.items()):
+        schema = meta.get("inputSchema") or {}
+        props = schema.get("properties") or {}
+        for pname, pmeta in props.items():
+            t = pmeta.get("type")
+            if t not in ("integer", "number"):
+                continue
+            argv = []
+            for r in schema.get("required") or []:
+                if r == pname:
+                    continue
+                rt = props[r].get("type", "string")
+                argv += [f"--{r.replace('_', '-')}"]
+                if rt != "boolean":
+                    argv += ["x"]
+            argv += [f"--{pname.replace('_', '-')}", "5"]
+            par = argparse.ArgumentParser()
+            _add_schema_args(par, schema)
+            try:
+                ns = par.parse_args(argv)
+            except SystemExit:
+                continue
+            v = _extract_params(ns, schema).get(pname)
+            want = int if t == "integer" else (int, float)
+            if isinstance(v, bool) or not isinstance(v, want):
+                bad.append(f"{tool}.{pname}={v!r} ({t})")
+    assert not bad, f"CLI 未把数值参数转成数值类型: {bad}"
+
+    # 2) registry 层：数字字符串（MCP 序列化常见）放行并转换
+    ok = call_tool("run_formal", {"rtl_file": "/nonexistent_x.sv", "timeout": "60"})
+    assert "unsupported operand" not in (ok.get("error") or ""), ok
+
+    # 3) 不可解析的字符串必须给出可读的参数错误，不是下游 TypeError
+    for bad_val in ("abc", "", "not_a_number"):
+        r = call_tool("run_formal", {"rtl_file": "/nonexistent_x.sv", "timeout": bad_val})
+        assert r["ok"] is False, r
+        err = (r.get("error") or "")
+        assert "unsupported operand" not in err, f"漏到下游 TypeError: {err}"
+        assert "not a valid number" in err, err
+
+
 def test_cli_in_process_all_paths() -> None:
     print("coverage: cli.py in-process (_parse_json_or_file, _add_schema_args, _extract_params, run_single_tool, main)")
     # _parse_json_or_file: inline JSON + @file UTF-8 + @file non-UTF-8
@@ -595,6 +657,7 @@ def test_netlist_cleaner_ties_off_blackbox_outputs() -> None:
 
 
 def main() -> int:
+    test_cli_numeric_flags_are_coerced()
     test_cli_in_process_all_paths()
     test_cli_atfile_errors_structured()
     test_tool_schema_descriptions_match_signature_defaults()

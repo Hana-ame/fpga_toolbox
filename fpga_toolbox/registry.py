@@ -470,7 +470,22 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
             # run_sim(timeout_sec="1700") 曾可用，加严后变成 Invalid type。
             # 因此只对「非数字类型」严格，数字类放行给下游自行解析。
             if ptype in ("integer", "number") and isinstance(val, str):
-                continue
+                # 放行的前提是**这个字符串确实能解析成数字**。旧实现无条件
+                # `continue`，于是 timeout="abc" 一路漏到下游
+                # subprocess.run(timeout="abc")，报出与参数无关的内部异常
+                #   TypeError: unsupported operand type(s) for +: 'float' and 'str'
+                # 调用方看不出是 timeout 传错了。这里当场校验并转成数值。
+                _s = val.strip()
+                try:
+                    params[pname] = int(_s) if ptype == "integer" else float(_s)
+                    continue
+                except (TypeError, ValueError):
+                    return err_result(
+                        tool_name,
+                        f"Invalid value for parameter '{pname}' of tool "
+                        f"'{tool_name}': expected a {ptype}, got {val!r} "
+                        "which is not a valid number.",
+                    )
             # boolean 同理：MCP/JSON 客户端常把 bool 序列化成字符串。
             # 实测 run_sim(waveform="true") 曾被 Invalid type 拒绝，而
             # timeout_sec="300"（数字字符串）是接受的 —— 同一调用方的两种参数
