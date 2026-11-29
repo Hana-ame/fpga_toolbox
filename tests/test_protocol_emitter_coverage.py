@@ -1836,6 +1836,53 @@ def test_native_emitters_generate_clock(tmp_path: Path):
             f"{proto} TB 没有时钟产生 (always #N <clk> = ~<clk>;) -> 仿真会挂死")
 
 
+def test_ahb_lite_template_structural_soundness(tmp_path: Path):
+    """v0.15.5: ahb_lite 模板端到端扫描的结构断言。
+
+    ahb_lite 是最后一个只 emit+lint、没有真实 Verilator 端到端跑通的协议。
+    用一份合法 AHB-Lite 从机（HREADYOUT 输出 + 单调 HREADY 输入）实测：
+    模板能编译、能跑完（$finish 正常触发）。这里把那次扫描的结论固化成
+    不依赖 Verilator 的结构断言：
+      * 含自由运行时钟（否则挂死 —— 同 uart 类缺陷）；
+      * 含 ahb_write/ahb_read 两个 task，且 read 用 HREADY 握手；
+      * HREADY 是 TB 驱动的输入、HREADYOUT 是从机输出 —— 两者必须区分，
+        否则标准从机（同时有 HREADY+HREADYOUT）会被误判方向不符而拒绝。
+    """
+    rtl = tmp_path / "ahb_slave.sv"
+    rtl.write_text(
+        "module ahb_slave (\n"
+        "  input  logic        hclk,\n"
+        "  input  logic        hresetn,\n"
+        "  input  logic        hsel,\n"
+        "  input  logic [1:0]  htrans,\n"
+        "  input  logic        hwrite,\n"
+        "  input  logic [2:0]  hsize,\n"
+        "  input  logic [9:0]  haddr,\n"
+        "  input  logic [31:0] hwdata,\n"
+        "  output logic        hreadyout,\n"
+        "  output logic [31:0] hrdata,\n"
+        "  output logic [1:0]  hresp\n"
+        ");\n"
+        "  assign hreadyout = 1'b1;\n"
+        "  assign hresp = 2'b00;\n"
+        "  assign hrdata = 32'h0;\n"
+        "endmodule\n", encoding="utf-8")
+    res = emit_protocol_testbench(str(rtl), str(tmp_path / "out"), protocol="ahb_lite")
+    assert res["ok"], str(res.get("error"))[:300]
+    tb = Path(res["data"]["artifacts"]["sv_testbench"]).read_text(encoding="utf-8")
+    # 自由运行时钟（否则挂死，同 uart 类缺陷）
+    assert re.search(r"always\s+#\d+\s+(\w+)\s*=\s*~\s*\1\s*;", tb), (
+        "ahb_lite TB 没有时钟产生 -> 仿真会挂死")
+    # write/read 两个 task，read 用 HREADY 握手
+    assert "task automatic ahb_write" in tb, "缺 ahb_write task"
+    assert "task automatic ahb_read" in tb, "缺 ahb_read task"
+    assert re.search(r"while\s*\(\s*!\s*\w*hready", tb), (
+        "ahb read/write 未用 HREADY 握手")
+    # HREADYOUT 优先于 HREADY 作为从机 ready 端口名（标准 AHB-Lite 从机
+    # 同时有 HREADY 输入 + HREADYOUT 输出，混用会误判方向不符）
+    assert "hreadyout" in tb, "模板未优先取 HREADYOUT 作为从机 ready 端口"
+
+
 def test_wishbone_read_has_output_arg(tmp_path: Path):
     """v0.15.4: wishbone 模板的 wb_read 调用必须传 output 实参。
 

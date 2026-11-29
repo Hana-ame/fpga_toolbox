@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.15.5] — ahb_lite 模板结构断言（最后一个 emit+lint 盲区补防）
+
+### Tests
+- 新增 `test_ahb_lite_template_structural_soundness`：`ahb_lite` 是最后一个只 emit+lint、
+  没有真实 Verilator 端到端跑通的协议。用一份合法 AHB-Lite 从机（HREADYOUT 输出 +
+  单调 HREADY 输入）端到端实测：模板能编译、能跑完（`$finish` 正常触发，无非法 SV）。
+  把该结论固化成不依赖 Verilator 的结构断言：
+  - 含自由运行时钟（否则挂死 —— 同 uart 类缺陷）；
+  - 含 `ahb_write`/`ahb_read` 两个 task，且用 HREADY 握手；
+  - HREADYOUT 优先于 HREADY 作为从机 ready 端口名（标准 AHB-Lite 从机同时有
+    HREADY 输入 + HREADYOUT 输出，混用会被误判方向不符而拒绝 emit）。
+
+### Verified
+- 端到端扫描收尾：全部 12 个 TB 发射器都确认含自由运行时钟（`always #N <clk> = ~<clk>;`），
+  无 uart 类「缺时钟 -> 挂死」残留；无 wishbone 类空实参、无 i2c 类窄位宽字面量。
+  本轮**未发现新缺陷** —— ahb_lite 模板结构健全，扫描中的 FAIL 均为最小 stub DUT 的
+  时序/寄存器实现问题，非模板缺陷。
+
 ## [0.15.4] — wishbone/i2c 模板编译不过（端到端扫描发现）
 
 对全部 15 个协议发射器做端到端 Verilator 扫描（此前只有 3 个协议有真实跑通，
