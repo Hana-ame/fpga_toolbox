@@ -624,6 +624,62 @@ def test_detect_cdc_ignores_gated_clock_derived_from_same_source() -> None:
         assert "E092" in {x["code"] for x in r2.get("diagnostics", [])}, r2
 
 
+def test_detect_cdc_mixed_real_design() -> None:
+    """混合真实设计：危险单级采样 + 安全同步器 + 门控时钟，必须各自判对。
+
+    这是 CDC 工具的**集成验收**：同一设计里同时存在
+      * 单级跨域采样（必须 HIGH + E092）
+      * 两级同步器（必须 LOW + 不告警）
+      * 门控时钟（必须归入 same_source、不告警）
+    三种模式若不能同时区分，工具在实际工程里就没有使用价值。
+    """
+    print("coverage: detect_cdc 混合真实设计（危险/同步器/门控并存）")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "real_cdc.sv"
+        f.write_text(
+            "module real_cdc(\n"
+            "  input logic clk_sys, clk_usb, clk_ddr, arst_n,\n"
+            "  input logic [31:0] data_in, input logic sync_in,\n"
+            "  output logic [31:0] data_out, output logic status);\n"
+            "  logic [31:0] sys_data;\n"
+            "  always_ff @(posedge clk_sys or negedge arst_n)\n"
+            "    if(!arst_n) sys_data <= 0; else sys_data <= data_in;\n"
+            "  always_ff @(posedge clk_usb or negedge arst_n)\n"
+            "    if(!arst_n) data_out <= 0; else data_out <= sys_data;\n"
+            "  logic s1, s2, sync_meta;\n"
+            "  always_ff @(posedge clk_sys or negedge arst_n)\n"
+            "    if(!arst_n) s1 <= 0; else s1 <= sync_in;\n"
+            "  always_ff @(posedge clk_ddr or negedge arst_n)\n"
+            "    if(!arst_n) begin sync_meta <= 0; s2 <= 0; end\n"
+            "    else begin sync_meta <= s1; s2 <= sync_meta; end\n"
+            "  logic gclk, g1;\n"
+            "  assign gclk = clk_ddr & s2;\n"
+            "  always_ff @(posedge gclk or negedge arst_n)\n"
+            "    if(!arst_n) g1 <= 0; else g1 <= s2;\n"
+            "  assign status = g1;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(f), "top": "real_cdc"})
+        assert r["ok"], r.get("error")
+        d = r["data"]
+        # 危险项必须被标 HIGH 并触发 E092
+        highs = [c for c in d["crossings"] if c["risk"] == "HIGH"]
+        assert len(highs) == 1, f"应恰好 1 个 HIGH 危险项: {d['crossings']}"
+        assert highs[0]["dest_clk"] == "clk_usb", highs[0]
+        assert highs[0]["sync_chain_depth"] == 1, highs[0]
+        assert "E092" in {x["code"] for x in r.get("diagnostics", [])}, r
+        # 同步器项必须 LOW、depth>=2
+        lows = [c for c in d["crossings"] if c["risk"] == "LOW"]
+        assert len(lows) == 1, f"应恰好 1 个安全同步器项: {d['crossings']}"
+        assert lows[0]["sync_chain_depth"] >= 2, lows[0]
+        # 门控时钟必须归入同源、不计入 crossings
+        assert len(d.get("same_source_clock_crossings") or []) == 1, d
+        assert d["unsynchronized_count"] == 1, d
+
+
 def test_slang_mutation_targets_cst_walk() -> None:
     """P1: slang_mutation_targets 遍历 slang CST 找出可变异 token 候选。
 
@@ -689,6 +745,7 @@ def main() -> int:
     test_detect_cdc_cross_domain_sampling()
     test_detect_cdc_distinguishes_synchronized_crossings()
     test_detect_cdc_ignores_gated_clock_derived_from_same_source()
+    test_detect_cdc_mixed_real_design()
     test_slang_mutation_targets_cst_walk()
     test_emit_testbench_iverilog_full_pass()
     print("\nALL EDA TOOL TESTS PASSED")
