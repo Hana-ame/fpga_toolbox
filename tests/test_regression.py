@@ -342,14 +342,14 @@ def test_subprocess_encoding_robust(tmp: Path) -> None:
           type(proc.stdout).__name__)
     check("replacement chars present", "\ufffd" in (proc.stdout or ""), repr(proc.stdout))
 
-    # sv_parser 里两个 slang 调用点都必须带显式编码
+    # slang 调用点都必须带显式编码（v0.9.0 拆分后 _run_slang 移到 slang_backend）
     import inspect
 
-    import fpga_toolbox.core.sv_parser as svp
-    src_sv = inspect.getsource(svp)
+    import fpga_toolbox.core.slang_backend as sb
+    src_sb = inspect.getsource(sb)
     check("sv_parser _run_slang sets encoding",
-          src_sv.count('encoding="utf-8", errors="replace"') >= 2,
-          f"found {src_sv.count(chr(101)+chr(110)+chr(99)+chr(111)+chr(100)+chr(105)+chr(110)+chr(103))} encoding occurrences")
+          src_sb.count('encoding="utf-8", errors="replace"') >= 2,
+          f"found {src_sb.count(chr(101)+chr(110)+chr(99)+chr(111)+chr(100)+chr(105)+chr(110)+chr(103))} encoding occurrences")
 
 
 def test_normalizer(tmp: Path) -> None:
