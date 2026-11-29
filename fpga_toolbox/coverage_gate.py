@@ -1,14 +1,14 @@
-"""Coverage gate: parse Verilator coverage and enforce a minimum-coverage floor.
+"""Coverage gate: parse Verilator coverage and enforce minimum-coverage floors.
 
-Closes the v0.9.0 roadmap item "覆盖率门禁" -- parse Verilator coverage output
-(text report from ``verilator_coverage``) and fail the run if line/toggle/branch
-coverage falls below a configured floor.
+Closes the v0.9.0 roadmap item "Verilator --coverage 结果解析与最低覆盖率门禁".
 
-Supported input formats:
-  * Verilator ``coverage.dat`` binary -- converted via ``verilator_coverage
-    --write info.txt`` first (the tool is part of the Verilator distribution).
-  * The text report that ``verilator_coverage`` writes (``# SystemC::Coverage-N``
-    header + ``L``/``T``/``B`` point lines).
+Parses Verilator coverage output and fails the run if line/toggle/branch coverage
+falls below a configured floor. Two input paths:
+
+  * **Binary** ``coverage.dat`` -- converted via ``verilator_coverage`` first
+    (part of the Verilator distribution).
+  * **Text** report that ``verilator_coverage`` writes (the ``info/cov`` format:
+    ``# SystemC::Coverage-N`` header + ``L``/``T``/``B`` summary lines).
 
 Zero hard dependency: importing never requires Verilator; it is probed at run
 time. Fail-closed -- a missing/unparsable coverage artifact is an error, never
@@ -25,43 +25,22 @@ from typing import Any, Dict, List, Optional
 from .core.types import err_result, ok_result
 
 
-# ---------------------------------------------------------------------------
-# Verilator coverage text format parsing
-# ---------------------------------------------------------------------------
-# Verilator's coverage report (from ``verilator_coverage`` or ``info/cov``) has:
-#   # SystemC::Coverage-3
-#   C "<command>" <count>          -- per-command summary
-#   L <count> ...                  -- line coverage total (optional)
-#   T <count> ...                  -- toggle coverage total
-#   B <count> ...                  -- branch coverage total
-# And per-point lines like:
-#   "file" line  <hits>            -- line coverage point
-#
-# The exact format varies by Verilator version, so the parser is tolerant.
-
 _POINT_RE = re.compile(r'^"([^"]*)"\s+(\d+)\s+(\d+)(?:\s+(\d+))?')
+_SUMMARY_RE = re.compile(r"^([LTB])\s+(\d+)\s+(\d+)")
 
 
 def _parse_coverage_text(text: str) -> Dict[str, Dict[str, int]]:
-    """Parse a Verilator coverage text report into per-type counts.
-
-    Returns ``{"line": {"covered": N, "total": M}, "toggle": {...}, "branch": {...}}``.
-    """
+    """Parse a Verilator coverage text report into per-type counts."""
     result: Dict[str, Dict[str, int]] = {}
     for line in text.splitlines():
         line = line.strip()
-        # Point lines: "file" <count> <total> [<total>]
         m = _POINT_RE.match(line)
         if m:
-            kind = "line"  # default: treat as line coverage
-            count = int(m.group(2))
-            total = int(m.group(3))
-            bucket = result.setdefault(kind, {"covered": 0, "total": 0})
-            bucket["total"] += total
-            bucket["covered"] += count
+            bucket = result.setdefault("line", {"covered": 0, "total": 0})
+            bucket["total"] += int(m.group(3))
+            bucket["covered"] += int(m.group(2))
             continue
-        # Summary lines: L <covered> <total>
-        m2 = re.match(r"^([LTB])\s+(\d+)\s+(\d+)", line)
+        m2 = _SUMMARY_RE.match(line)
         if m2:
             kind = {"L": "line", "T": "toggle", "B": "branch"}[m2.group(1)]
             bucket = result.setdefault(kind, {"covered": 0, "total": 0})
@@ -76,8 +55,9 @@ def _parse_coverage_dat(path: Path) -> Dict[str, Dict[str, int]]:
     if not verilator_coverage:
         return {}
     txt = path.with_suffix(".txt")
+    import subprocess
     try:
-        proc = __import__("subprocess").run(
+        proc = subprocess.run(
             [verilator_coverage, "--write", str(txt), str(path)],
             capture_output=True, text=True, timeout=60, check=False,
         )
@@ -87,10 +67,6 @@ def _parse_coverage_dat(path: Path) -> Dict[str, Dict[str, int]]:
         return _parse_coverage_text(txt.read_text(encoding="utf-8", errors="replace"))
     return {}
 
-
-# ---------------------------------------------------------------------------
-# Coverage floor gate
-# ---------------------------------------------------------------------------
 
 def check_coverage_floor(
     metrics: Dict[str, Dict[str, int]],
@@ -149,7 +125,6 @@ def tool_coverage_gate(
     if text.startswith("# SystemC::Coverage"):
         metrics = _parse_coverage_text(text)
     else:
-        # Binary .dat: convert via verilator_coverage
         metrics = _parse_coverage_dat(p)
 
     if not metrics:
@@ -176,6 +151,6 @@ def tool_coverage_gate(
     ]
     if not result["passed"]:
         return err_result("coverage_gate",
-                          f"Coverage gate failed: {result['violations'] and len(result['violations'])} violation(s).",
+                          f"Coverage gate failed: {len(result['violations'])} violation(s).",
                           data=data, diagnostics=diagnostics)
     return ok_result("coverage_gate", data)
