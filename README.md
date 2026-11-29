@@ -1,4 +1,4 @@
-# fpga_toolbox v0.16.11 — 融合版 AI Agent FPGA 验证工具箱
+# fpga_toolbox v0.16.12 — 融合版 AI Agent FPGA 验证工具箱
 
 将 **`fpga_toolbox`** 的 AI Agent / MCP 控制面与 **`agent/verilog`** 沉淀出的硬件验证与反静默通过护栏融为一体：
 

@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.16.12] — 评审修复：无 pytest 运行、stdout leak 捕获、陈旧计数/死代码清理
+
+外部评审发现并本机复现确认的 4 处问题修复（P1×1 / P3×3）。
+
+### Fixed
+- **P1 — `test_regression.py` 无 pytest 环境下 ModuleNotFoundError**（违背文件头
+  "Dependency-free regression suite" 与 pyproject 仅声明 pyyaml 的口径）：
+  - 改为 `try: import pytest ... except ImportError`，`_HAS_PYTEST` 标志控制是否挂
+    `tmp` fixture；无 pytest 时套件仍可 `python tests/test_regression.py` 直跑。
+  - 本机复现确认：屏蔽 pytest 后原代码报 `ModuleNotFoundError: pytest`，修后
+    `ALL CHECKS PASSED`；有 pytest 时 23 项全过。
+- **P3 — `_call_tool` 的 stdout leak 捕获是死代码**：
+  - 旧实现 `sys.stdout = sys.stderr`（而非 trap），`trap.getvalue()` 恒为空 →
+    `out["_stdout_leak"]` 永远不出现。改为重定向到 trap，工具 `print()` 的泄漏
+    现在真能被捕获进诊断字段（实测含 print 的工具路径已捕获）。
+  - 删掉未使用的 `progress_token` 局部变量。
+- **P3 — 陈旧工具计数 docstring**：`mcp_server.py`（"13 个原子工具"）与
+  `registry.py`（"13 atomic tools"）改为从 `TOOL_REGISTRY` 派生（当前 25）。
+
+### Changed
+- 版本号 `0.16.11` → `0.16.12`。
+
 ## [0.16.11] — MCP Streamable HTTP 传输（第 26 个入口，零外部依赖）
 
 P2「MCP 远程部署」落地：`serve-mcp --http` 用 Streamable HTTP 传输（单端点

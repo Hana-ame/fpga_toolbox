@@ -23,13 +23,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fpga_toolbox import call_tool  # noqa: E402
 
-import pytest
+# 这个文件同时支持两种运行方式：
+#   * `python -m pytest tests/test_regression.py`  —— 正常 pytest 收集，
+#     ``tmp`` 用 pytest 自带的 ``tmp_path`` fixture（下方第一处定义生效）。
+#   * `python tests/test_regression.py`            —— **无 pytest 也能跑**。
+#     此时用下面的内置桩提供 ``tmp``，避免为跑一组回归就硬依赖 pytest
+#     （文件头「零依赖回归套件」的口径就是这么守的；pyproject 只声明 pyyaml）。
+try:
+    import pytest
+    _HAS_PYTEST = True
+except ImportError:  # pragma: no cover - 仅在无 pytest 的环境触发
+    pytest = None
+    _HAS_PYTEST = False
 
 
-@pytest.fixture
-def tmp(tmp_path: Path) -> Path:
-    """Alias for tmp_path — the tests in this file use `tmp` as the fixture name."""
-    return tmp_path
+if _HAS_PYTEST:
+    @pytest.fixture
+    def tmp(tmp_path: Path) -> Path:
+        """Alias for tmp_path — the tests in this file use `tmp` as the fixture name."""
+        return tmp_path
 
 
 RTL = """`include "defs.svh"

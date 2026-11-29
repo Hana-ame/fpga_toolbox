@@ -1,4 +1,4 @@
-"""Central tool registry, MCP JSON Schema exporter, and uniform dispatcher (13 atomic tools)."""
+"""Central tool registry, MCP JSON Schema exporter, and uniform dispatcher (tool set derived from TOOL_REGISTRY; see len(TOOL_REGISTRY))."""
 
 from __future__ import annotations
 

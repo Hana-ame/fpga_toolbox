@@ -11,7 +11,8 @@ MCP 是 Agent 客户端（Claude Desktop / IDE 插件 / 自研 agent）连接工
 实现的方法（MCP 2024-11-05 核心子集）：
   * ``initialize``            握手，返回 protocolVersion / serverInfo / capabilities
   * ``notifications/initialized``  客户端就绪通知（无响应）
-  * ``tools/list``            列出 13 个原子工具的 name/description/inputSchema
+  * ``tools/list``            列出全部原子工具的 name/description/inputSchema（数量从
+                              registry 派生，当前 25 个；改用 ``list_tool_schemas`` 取）
   * ``tools/call``            调用工具，把 ``ToolResult`` 信封放进 content
   * ``ping``                  健康检查
   * ``shutdown`` / ``exit``   优雅退出
@@ -228,8 +229,10 @@ class McpServer:
         if not isinstance(raw_args, dict):
             raise _RpcError(INVALID_PARAMS, "'arguments' must be a JSON object")
 
-        # 关键：工具执行期间 stdout 必须干净。把 sys.stdout 临时换到 stderr，
-        # 任何 print 都落到 stderr（客户端看不到，但本地日志保留）。
+        # 关键：工具执行期间 stdout 必须干净。把 sys.stdout 临时换到 **trap**
+        # 缓冲区：工具 print 的内容既不会污染协议流（客户端看不到），又能被
+        # 捕获下来放进 out["_stdout_leak"] 供诊断（旧实现把它换到 stderr，
+        # 导致 trap 永远空、leak 检测是死代码 —— 见下文 finally）。
         real_stdout = sys.stdout
         trap = io.StringIO()
         result: Dict[str, Any]
@@ -238,13 +241,12 @@ class McpServer:
         # serve() 装进 self.emit 直接写 stdout 并 flush。没有 emit 出口（纯函数式
         # 单测）或工具不消费 _progress 时静默跳过 —— 不影响任何既有调用。
         token = f"{name}-{next(self._call_seq)}"
-        progress_token = {"progressToken": token}
         cb = self._make_progress_cb(token) if self.emit is not None else None
         call_args = dict(raw_args)
         if cb is not None:
             call_args["_progress"] = cb
         try:
-            sys.stdout = sys.stderr
+            sys.stdout = trap
             result = call_tool(name, call_args)
         finally:
             sys.stdout = real_stdout
