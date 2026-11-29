@@ -1799,6 +1799,43 @@ def test_uart_i2c_wishbone_emitters_emit_and_lint() -> None:
             )
 
 
+def test_native_emitters_generate_clock(tmp_path: Path):
+    """v0.15.3: uart/i2c/wishbone TB 必须真正产生时钟。
+
+    缺陷：uart 模板声明 `logic clk = 0` 但从不翻转，而 TB 里全是
+    `always @(posedge clk)` / `repeat (N) @(posedge clk)` -> 时钟永不跳变，
+    这些语句永久阻塞，`$finish` 永不执行 -> 仿真**挂死**（实测 obj_uart
+    二进制 100% CPU 跑不完）。i2c/wishbone 都有 `always #5 clk = ~clk;`，
+    唯独 uart 漏了。这里三个协议都断言 TB 含自由运行时钟，纯结构断言、
+    不依赖 Verilator。
+    """
+    rtls = {
+        "uart": "(input logic clk, input logic rst_n,"
+                " input logic uart_rxd, output logic uart_txd);"
+                " assign uart_txd = uart_rxd; endmodule",
+        "i2c": "(input logic clk, input logic rst_n,"
+               " input wire i2c_scl, inout wire i2c_sda);"
+               " assign i2c_sda = 1'bz; endmodule",
+        "wishbone": "(input logic clk, input logic rst_n,"
+                    " input wire wb_cyc, input wire wb_stb, input wire wb_we,"
+                    " input wire [15:0] wb_adr, input wire [31:0] wb_dat_w,"
+                    " input wire [3:0] wb_sel, output wire wb_ack,"
+                    " output wire [31:0] wb_dat_r);"
+                    " assign wb_ack = wb_cyc; assign wb_dat_r = 32'h0; endmodule",
+    }
+    for proto, body in rtls.items():
+        rtl = tmp_path / f"{proto}.v"
+        rtl.write_text(f"module {proto}_dut {body}\n", encoding="utf-8")
+        res = emit_protocol_testbench(str(rtl), str(tmp_path / proto), protocol=proto)
+        assert res["ok"], f"{proto} emit failed: {res}"
+        tb = Path(res["data"]["artifacts"]["sv_testbench"]).read_text(encoding="utf-8")
+        # 自由运行时钟（对时钟取反），否则 TB 挂死。时钟名跟 DUT 走
+        # （可能是 clk/aclk/...），用反向引用匹配 `always #N <clk> = ~<clk>;`
+        import re
+        assert re.search(r"always\s+#\d+\s+(\w+)\s*=\s*~\s*\1\s*;", tb), (
+            f"{proto} TB 没有时钟产生 (always #N <clk> = ~<clk>;) -> 仿真会挂死")
+
+
 def test_suggest_mutations_generates_valid_spec(tmp_path: Path):
     """v0.9.0: suggest_mutations 自动生成变异规格（解决手写 mutations.yaml 成本高）。
 

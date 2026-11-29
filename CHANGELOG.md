@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.15.3] — uart 模板缺失时钟产生（仿真挂死）
+
+### Fixed
+- **`uart` 模板 TB 从不产生时钟 -> 仿真永久挂死**：
+  - 模板声明 `logic clk = 0` 但从不翻转，而 TB 全是 `always @(posedge clk)` /
+    `repeat (N) @(posedge clk)` -> 时钟永不跳变，这些语句永久阻塞，`$finish`
+    永不执行 -> `obj_uart` 二进制 100% CPU 跑不完（实测挂死）。
+  - `i2c`/`wishbone` 模板都有 `always #5 clk = ~clk;`，**唯独 uart 漏了**。
+  - 补上自由运行时钟 `always #5 clk = ~clk;`（时钟名跟 DUT 走，可能是 clk/aclk）。
+  - 改后 uart 仿真正常终止（此前是无限挂起）。
+
+### Tests
+- 新增 `test_native_emitters_generate_clock`：不依赖 Verilator 的结构断言，
+  对 uart/i2c/wishbone 三协议都断言 TB 含自由运行时钟（`always #N <clk> = ~<clk>;`，
+  反向引用匹配任意时钟名）。
+
 ## [0.15.2] — coverage_gate 解析真实 Verilator 点格式 + axi4_stream 非法 disable
 
 ### Fixed

@@ -68,6 +68,11 @@ module tb_{mod}_uart;
     tb_tx[2] = 8'h{loop_bytes[2]:02X};
   end
 
+  // 时钟产生：本 TB 用 {clk} 直接当波特时钟，必须真正翻转，否则所有
+  // `@(posedge {clk})` 永久阻塞 -> $finish 永不执行 -> 仿真挂死。
+  // 与 i2c/wishbone 模板一致用自由运行时钟。
+  always #5 {clk} = ~{clk};
+
   // ---- 监测 TXD：起始位下降沿触发，按位周期采样 8 数据位 + 停止位 ----
   logic        txd_prev = 1'b1;
   int          bit_idx = 0;
