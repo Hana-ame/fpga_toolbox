@@ -80,10 +80,64 @@ _SAFE_CMPOPS = {
 
 
 def strip_comments(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.DOTALL)
-    src = re.sub(r"//[^\n]*", "", src)
-    src = re.sub(r"(?m)^[ \t]*`[^\n]*", "", src)
-    return src
+    """剥离 SV 注释与编译器指令，保留换行以免行号错位。
+
+    **必须单遍扫描、识别字符串字面量**，不能分几条正则依次替换。两个实测缺陷：
+
+    1) 先剥 `/*...*/` 再剥 `//`：`// FIXME: removed /* old comment` 里的 `/*`
+       会与**后面一处独立块注释的 `*/`** 跨行配对，把中间的
+       `assign y = a & b;` 整段吞掉 —— 解析器看到的 RTL 与真实文件不同，
+       而且是**静默数据丢失**（实测确认）。
+
+    2) 不认字符串字面量：`$display("http://x")` 里的 `//` 被当成注释，
+       代码被截成 `$display("http:` —— 语法直接损坏。
+
+    正确做法：一次线性扫描，遇到 `"` 进入字符串态（处理 `\"` 转义），
+    遇到 `//` 吃到行尾，遇到 `/*` 找到配对的 `*/`（找不到则吃到文件尾，
+    与编译器一致）。块注释内的换行保留，保证后续行号仍准确。
+    """
+    out: List[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        # 字符串字面量：整段原样保留（注释符在字符串里没有语义）
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        # 行注释
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            j = src.find("\n", i)
+            if j == -1:
+                break
+            i = j  # 保留换行
+            continue
+        # 块注释
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            j = src.find("*/", i + 2)
+            end = n if j == -1 else j + 2
+            out.append("\n" * src[i:end].count("\n"))
+            i = end
+            continue
+        # 编译器指令行（`timescale 等）：整行剥掉
+        if c == "`" and (not out or out[-1].endswith("\n")):
+            j = src.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        out.append(c)
+        i += 1
+    text = "".join(out)
+    text = re.sub(r"(?m)^[ \t]*`[^\n]*", "", text)
+    return text
 
 
 def sv_tokenize(src: str) -> List[SVToken]:

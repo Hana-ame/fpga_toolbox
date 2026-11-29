@@ -96,6 +96,50 @@ def test_s1_sv_literal_constant_stub() -> None:
         codes = _scan(body)
         assert "S1" not in codes, (body, codes)
 
+def test_strip_comments_single_pass_and_string_aware() -> None:
+    """注释剥离必须单遍扫描并识别字符串字面量。
+
+    两个实测缺陷（都会**静默**改变解析器看到的 RTL）：
+
+    1) 先剥 `/*...*/` 再剥 `//`：`// FIXME: removed /* legacy` 里的 `/*`
+       会与后面一处独立块注释的 `*/` **跨行配对**，把中间的
+       `assign y = a & b;` 整段吞掉 —— 解析器看到的代码与真实文件不同。
+
+    2) 不认字符串：`$display("http://x")` 里的 `//` 被当注释，代码被截成
+       `$display("http:`，语法直接损坏。
+    """
+    from fpga_toolbox.core.lexer import strip_comments, sv_tokenize
+
+    # 1) 跨配对不得吞掉中间语句
+    src = ("module m;\n"
+           "  // FIXME: removed /* legacy\n"
+           "  assign y = a & b;\n"
+           "  /* real block comment */\n"
+           "  assign z = c;\n"
+           "endmodule\n")
+    out = strip_comments(src)
+    assert "assign y = a & b;" in out, f"语句被跨配对注释吞掉: {out!r}"
+    assert "assign z = c;" in out, out
+    toks = [t.value for t in sv_tokenize(src)]
+    assert toks.count("assign") == 2, f"token 流丢了 assign: {toks}"
+
+    # 2) 字符串里的注释符必须保留
+    src2 = 'module m; initial $display("http://example.com/x"); endmodule\n'
+    assert "http://example.com/x" in strip_comments(src2), strip_comments(src2)
+    src3 = 'module m; initial $display("a /* b */ c"); endmodule\n'
+    assert "a /* b */ c" in strip_comments(src3), strip_comments(src3)
+
+    # 3) 字符串里的转义引号不能让扫描器误判字符串结束
+    src4 = 'module m; initial $display("he said \\"hi\\" // not a comment"); endmodule\n'
+    assert "// not a comment" in strip_comments(src4), strip_comments(src4)
+
+    # 4) 真正的注释仍然被剥掉（别为了修漏洞而不剥注释）
+    src5 = "module m; /* gone */ assign y = a; // trailing\nendmodule\n"
+    o5 = strip_comments(src5)
+    assert "gone" not in o5 and "trailing" not in o5, o5
+    assert "assign y = a;" in o5, o5
+
+
 def test_sv_parser_tokenizer_and_header_fixes() -> None:
     """Defect 130: builtin SV 解析器的 5 处缺陷（分词器 / header / 多维位宽）。
 
@@ -874,6 +918,7 @@ def test_power_on_reset_names_detected() -> None:
 def main() -> int:
     test_sv_parser_non_ansi_and_bitfield_width()
     test_s1_sv_literal_constant_stub()
+    test_strip_comments_single_pass_and_string_aware()
     test_sv_parser_tokenizer_and_header_fixes()
     test_typedef_port_width_placeholders_are_legal()
     test_unexpanded_sv_interface_ports_are_reported()
