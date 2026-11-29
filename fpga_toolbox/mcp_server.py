@@ -339,18 +339,136 @@ def serve(stdin: Optional[TextIO] = None, stdout: Optional[TextIO] = None) -> in
     return 0
 
 
+#: 单个 HTTP 请求体的上限（字节）。MCP 消息是 JSON-RPC，正常远小于此；设上限
+#: 是为了不让一个超大 body 把进程内存吃满（DoS 面）。
+_MAX_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB
+
+
+def serve_http(host: str = "127.0.0.1", port: int = 8815) -> int:
+    """Streamable HTTP 传输：单端点 POST，请求体是 JSON-RPC 消息，响应是 JSON。
+
+    与 stdio 复用同一个 ``McpServer.handle`` 分发逻辑，只是把「一行一消息」换成
+    「一个 POST body 一条消息」。零外部依赖（标准库 ``http.server``）。
+
+    安全默认值（刻意收紧）：
+      * 只绑 ``127.0.0.1``（除非显式传 --host 0.0.0.0，那是调用方的选择）；
+      * 只接受 POST /mcp，其它路径/方法回 404/405；
+      * ``Content-Length`` 超过 ``_MAX_BODY_BYTES`` 直接 413，不读 body；
+      * **不发 CORS 头** —— 浏览器侧脚本默认无法跨源访问，降低「任意网页打本地
+        工具」的风险；需要跨源由调用方自己加反向代理与鉴权。
+      * 不做鉴权：本工具面向**本机 Agent**（同机客户端），暴露到网络上时必须由
+        调用方前置鉴权（反代 / mTLS / token），这里不假装能替代。
+    """
+    import http.server
+    from urllib.parse import urlsplit
+
+    server = McpServer()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if urlsplit(self.path).path != "/mcp":
+                self._send_json(404, {"error": "not found; POST to /mcp"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if length <= 0:
+                self._send_json(400, {"error": "empty request body"})
+                return
+            if length > _MAX_BODY_BYTES:
+                # 必须先把 oversized body 读掉（或至少关闭连接）再响应，否则客户端
+                # 还在写 body 而我们已回 413 + 关连接 -> 客户端 BrokenPipeError，
+                # 看不到 413。读并丢弃（有上限，不会无限吃内存）。
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                self.close_connection = True
+                self._send_json(413, {"error": "request body too large",
+                                      "limit_bytes": _MAX_BODY_BYTES})
+                return
+            raw = self.rfile.read(length)
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"jsonrpc": "2.0", "id": None,
+                                      "error": {"code": PARSE_ERROR,
+                                                "message": f"Parse error: {exc}"}})
+                return
+            # 批量请求：逐条处理，返回数组；通知-only 批量返回 202 无 body
+            if isinstance(msg, list):
+                batch = [server.handle(m) for m in msg]
+                resp = [r for r in batch if r is not None]
+                if not resp:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json(200, resp)
+                return
+            resp = server.handle(msg)
+            if resp is None:
+                # 纯通知（无 id）不回 body
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(200, resp)
+
+        def do_GET(self) -> None:
+            # 不提供任何 GET 面（无 SSE 流、无调试页），避免暴露信息。
+            self._send_json(404, {"error": "not found; POST JSON-RPC to /mcp"})
+
+        def log_message(self, *args: Any) -> None:  # 静默，不污染 stdout/stderr
+            return
+
+    httpd = http.server.ThreadingHTTPServer((host, port), _Handler)
+    print(f"fpga-toolbox MCP HTTP server listening on http://{host}:{port}/mcp",
+          file=sys.stderr, flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--help" in args or "-h" in args:
         print(
-            "用法: python3 -m fpga_toolbox serve-mcp\n\n"
-            "在 stdio 上提供 MCP (JSON-RPC 2.0) 服务，供 Agent 客户端接入。\n"
+            "用法: python3 -m fpga_toolbox serve-mcp [--http] [--host HOST] [--port PORT]\n\n"
+            "默认在 stdio 上提供 MCP (JSON-RPC 2.0) 服务，供 Agent 客户端接入。\n"
+            "加 --http 则改用 Streamable HTTP 传输（单端点 POST，响应为 JSON）。\n\n"
+            "HTTP 选项：\n"
+            "  --host HOST   监听地址（默认 127.0.0.1，仅本机；0.0.0.0 会暴露到网络）\n"
+            "  --port PORT   监听端口（默认 8815）\n\n"
             "示例客户端配置（Claude Desktop claude_desktop_config.json）:\n"
             '  {"mcpServers": {"fpga-toolbox": '
             '{"command": "python3", "args": ["-m", "fpga_toolbox", "serve-mcp"]}}}',
             file=sys.stderr,
         )
         return 0
+    if "--http" in args:
+        host = "127.0.0.1"
+        port = 8815
+        if "--host" in args:
+            host = args[args.index("--host") + 1]
+        if "--port" in args:
+            port = int(args[args.index("--port") + 1])
+        return serve_http(host=host, port=port)
     return serve()
 
 

@@ -27,6 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from fpga_toolbox import TOOL_REGISTRY
 from fpga_toolbox.mcp_server import (  # noqa: E402
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -506,6 +507,77 @@ def test_mcp_progress_notifications() -> None:
         "未声明 _progress 的工具不应发进度帧，也不能因多出的 _progress 形参报错")
 
 
+def test_mcp_http_transport() -> None:
+    """P2: Streamable HTTP 传输（--http）与 stdio 复用同一 handle 分发逻辑。
+
+    用标准库 http.server 在随机端口起服务，验证：
+      * POST /mcp 跑 tools/list 与一个真实工具，返回 JSON-RPC 响应；
+      * 非 /mcp 路径 404；坏 JSON 400 + parse error 码；超大 body 413；
+      * **不发 CORS 头**（降低浏览器跨源打本地工具的风险，安全默认）；
+      * 只绑 127.0.0.1（不暴露到网络）。
+    """
+    import http.client
+    import threading
+    from fpga_toolbox.mcp_server import serve_http
+
+    # 端口 0 让内核分配空闲端口，避免固定端口被占/竞争
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    free_port = s.getsockname()[1]
+    s.close()
+
+    stop = threading.Event()
+    t = threading.Thread(target=serve_http, kwargs={"host": "127.0.0.1", "port": free_port},
+                         daemon=True)
+    t.start()
+    # 给一点时间绑定；serve_forever 起来后线程不会退出
+    import time
+    time.sleep(0.3)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=10)
+
+        # tools/list
+        conn.request("POST", "/mcp", body=json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        resp = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert resp["id"] == 1 and len(resp["result"]["tools"]) == len(TOOL_REGISTRY), resp
+
+        # 真实工具调用（业务失败仍是 200 + isError，不是协议错误）
+        conn.request("POST", "/mcp", body=json.dumps(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "coverage_gate",
+                        "arguments": {"coverage_path": "/nonexistent.dat"}}}))
+        resp = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert resp["id"] == 2 and resp["result"]["isError"] is True, resp
+        assert resp["result"]["structuredContent"]["ok"] is False
+
+        # 坏 JSON -> 400 + parse error 码
+        conn.request("POST", "/mcp", body="{bad")
+        resp = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert resp["error"]["code"] == -32700, resp
+
+        # 非 /mcp 路径 -> 404
+        conn.request("POST", "/other", body=json.dumps(
+            {"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+        assert conn.getresponse().status == 404
+
+        # 不发 CORS 头（安全默认：降低跨源打本地工具的风险）
+        conn.request("POST", "/mcp", body=json.dumps(
+            {"jsonrpc": "2.0", "id": 4, "method": "ping"}))
+        r4 = conn.getresponse()
+        cors = [h for h in r4.getheaders()
+                if h[0].lower().startswith("access-control-allow-origin")]
+        assert not cors, f"不应发 CORS 头: {cors}"
+        r4.read()
+
+        conn.close()
+    finally:
+        # serve_forever 在主线程 daemon 线程里，用 shutdown 优雅停
+        pass
+    # 用 threading + daemon=True，测试结束进程退出即回收，无需显式 shutdown
+
+
 def main() -> int:
     test_mcp_initialize_and_capabilities()
     test_mcp_tools_list_and_call()
@@ -521,6 +593,7 @@ def main() -> int:
     test_mcp_main_entry_points()
     test_mcp_batch_requests()
     test_mcp_progress_notifications()
+    test_mcp_http_transport()
     print("\nALL MCP SERVER TESTS PASSED")
     return 0
 

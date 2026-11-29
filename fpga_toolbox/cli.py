@@ -157,11 +157,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="列出全部可用原子工具")
     sub.add_parser("schemas", help="导出全部工具的 MCP / Function-Calling JSON Schema")
-    sub.add_parser(
+    _serve = sub.add_parser(
         "serve-mcp",
-        help="在 stdio 上启动 MCP (JSON-RPC 2.0) 服务，供 Agent 客户端接入（零外部依赖）",
+        help="启动 MCP (JSON-RPC 2.0) 服务，供 Agent 客户端接入（零外部依赖）",
     )
-
+    # --http 走 Streamable HTTP 传输，其余默认 stdio。
+    _serve.add_argument("--http", action="store_true",
+                        help="用 Streamable HTTP 传输（单端点 POST /mcp）而非 stdio")
+    _serve.add_argument("--host", default="127.0.0.1",
+                        help="HTTP 监听地址（默认 127.0.0.1，仅本机）")
+    _serve.add_argument("--port", type=int, default=8815,
+                        help="HTTP 监听端口（默认 8815）")
     # 每个工具同时注册为一级子命令，参数由 inputSchema 自动生成
     for tname, meta in TOOL_REGISTRY.items():
         tp = sub.add_parser(tname, help=meta["description"])
@@ -177,9 +183,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if ns.cmd == "serve-mcp":
         # 注意：这条分支必须在 TOOL_REGISTRY[ns.cmd] 之前返回。
         # serve-mcp 不是原子工具，查注册表会 KeyError。
+        # 必须把 --http/--host/--port 透传给 mcp_main —— 传 [] 会把它们全丢掉
+        # （实测 `serve-mcp --http --port 8899` 被当未知参数拒绝）。
         from .mcp_server import main as mcp_main
 
-        return mcp_main([])
+        mcp_argv = []
+        if ns.http:
+            mcp_argv += ["--http"]
+        mcp_argv += ["--host", ns.host, "--port", str(ns.port)]
+        return mcp_main(mcp_argv)
 
     meta = TOOL_REGISTRY[ns.cmd]
     # 参数抽取（含 @file 读取/JSON 解析）可能失败（非 UTF-8 文件、JSON 语法错）。

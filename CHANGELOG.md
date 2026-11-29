@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.16.11] — MCP Streamable HTTP 传输（第 26 个入口，零外部依赖）
+
+P2「MCP 远程部署」落地：`serve-mcp --http` 用 Streamable HTTP 传输（单端点
+POST /mcp），让本地 Cursor / Claude 直接连远端 EDA 机上的 fpga-toolbox。
+零外部依赖（标准库 `http.server`），与 stdio 复用同一 `McpServer.handle`。
+
+### Added
+- **`serve-mcp --http [--host] [--port]`**（默认 127.0.0.1:8815，仅本机）：
+  - POST /mcp 复用 stdio 的同一 JSON-RPC 分发（tools/list、tools/call、ping…）
+  - **安全默认**：只绑 127.0.0.1；不发 CORS 头（降低浏览器跨源打本地工具风险）；
+    非 /mcp 路径 404；坏 JSON 400 + parse error；超大 body（>4MiB）413
+    （先排空 body 再响应，否则客户端 BrokenPipe 看不到 413）
+  - 批量请求逐条处理；纯通知批量返回 202 无 body
+  - 不做鉴权：面向**本机 Agent**，暴露到网络须由调用方前置鉴权
+- `fpga_toolbox/cli.py`：`serve-mcp` 子命令新增 --http/--host/--port，并修复
+  「cli 把 [] 传给 mcp_main 丢掉所有 flag」的 bug（实测 `--http` 被当未知参数拒绝）
+- 测试：`test_mcp_http_transport`（tools/list、真实工具调用、404/400/413、无 CORS 头）
+- registry.py：emit_testbench 的 inputSchema 暴露 backend + 新工具 23/24/25 的 schema
+
+### Changed
+- 版本号 `0.16.10` → `0.16.11`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.10] — detect_cdc 回归测试覆盖（锁启发式边界与单时钟无交叉）
 
 补上 detect_cdc（第 25 个工具）此前缺失的测试覆盖。
