@@ -443,6 +443,44 @@ def test_emit_testbench_iverilog_backend() -> None:
         assert "Net data type requires SystemVerilog" not in combined, combined[-400:]
 
 
+def test_slang_mutation_targets_cst_walk() -> None:
+    """P1: slang_mutation_targets 遍历 slang CST 找出可变异 token 候选。
+
+    历史 bug：_iter_cst_nodes 里 `node.get("kind") == kind` 在 kind=None 时只
+    命中顶层无 kind 的根节点，整棵树被漏掉（实测只返回 1 个节点 → 0 候选）。
+    修后必须能从真实 RTL 拿到操作符/标识符/字面量候选。
+    同时锁：slang 不可用返回 None（不是 []）；CST 用精确 text，不含注释与空白。
+    """
+    print("coverage: slang_mutation_targets CST 变异候选发现")
+    if not shutil.which("slang"):
+        print("  (skipped: slang not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        rtl = Path(td) / "fsm.sv"
+        rtl.write_text(
+            "module fsm(input logic clk, input logic rst, output logic [1:0] y);\n"
+            "  typedef enum logic[1:0] {IDLE, RUN, DONE} state_t;\n"
+            "  state_t state;\n"
+            "  always_ff @(posedge clk) begin\n"
+            "    if (!rst) state <= IDLE;\n"
+            "    else if (state == RUN) state <= DONE;\n"
+            "    else state <= RUN;\n"
+            "  end\n"
+            "endmodule\n", encoding="utf-8")
+        from fpga_toolbox.core.slang_backend import slang_mutation_targets
+        r = slang_mutation_targets(rtl)
+        assert r is not None, "slang 可用时必须返回列表，不能返回 None"
+        # 必须能找到操作符与标识符/字面量候选（这是本次修复的核心断言）
+        assert len(r) >= 5, f"候选太少，说明 CST 遍历仍未修好: {r}"
+        # 操作符 <= 必须被捕获（CST token kind LessThanEquals 自带 text）
+        assert any("<=" in t for t in r), f"操作符 <= 未被捕获: {r}"
+        # 标识符必须出现（fsm/clk/rst/state 等）
+        assert any(t in ("clk", "rst", "state") for t in r), f"标识符未捕获: {r}"
+        # 不含空白/注释（CST text 天然干净）
+        assert all(t == t.strip() for t in r), f"候选含空白: {r}"
+
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_parse_uvm_log_fixtures()
@@ -454,6 +492,7 @@ def main() -> int:
     test_emit_testbench_iverilog_backend()
     test_run_yosys_lint_live()
     test_detect_cdc_cross_domain_sampling()
+    test_slang_mutation_targets_cst_walk()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 

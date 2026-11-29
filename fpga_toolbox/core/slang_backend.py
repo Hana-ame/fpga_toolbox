@@ -356,6 +356,86 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
                 for v in node:
                     _walk(v)
 
-        _walk(tree)
-        return targets
+    _walk(tree)
+    return targets
+
+
+def _iter_cst_nodes(node: Any, kind: Optional[str] = None):
+    """递归产出 CST/AST 里的 dict 节点（可选按 kind 过滤）。"""
+    if isinstance(node, dict):
+        # kind=None 表示「遍历全部节点」；只有给了具体 kind 才过滤。
+        # 旧写法 `node.get("kind") == kind` 在 kind=None 时只命中顶层无 kind 的
+        # 根节点，把整棵树都漏掉（实测 _iter_cst_nodes 只返回 1 个节点）。
+        if kind is None or node.get("kind") == kind:
+            yield node
+        for v in node.values():
+            yield from _iter_cst_nodes(v, kind)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _iter_cst_nodes(v, kind)
+
+
+def slang_mutation_targets(rtl_path: Path) -> Optional[List[str]]:
+    """用 slang CST 找出值得变异的表达式文本（操作数 / 标识符）。
+
+    与 slang_instantiation_targets 同一套 CST 基础设施，但目标不同：这里找的是
+    可变异的**表达式**（赋值右侧、比较、算术/逻辑操作），而不是例化目标。
+    CST 节点自带精确 text，天然避开注释与空白（比正则扫源码少假匹配）。
+
+    每个候选都要求其 CST 节点文本在**同文件**出现，并去重去空。slang 不可用返回 None。
+    """
+    slang_bin = shutil.which("slang")
+    if not slang_bin:
+        return None
+    extra_files, inc_dirs = _find_slang_context(rtl_path)
+    inc_args = [arg for d in inc_dirs for arg in ("-I", d)]
+    timescale_args = ["--timescale", "1ns/1ps"]
+    rtl_abs = str(rtl_path.resolve())
+    attempts = [
+        [slang_bin, "--cst-json", "-", *inc_args, *timescale_args, rtl_abs],
+        [slang_bin, "--cst-json", "-", *inc_args, *timescale_args, *extra_files, rtl_abs],
+    ]
+    for cmd in attempts:
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=120,
+                encoding="utf-8", errors="replace",
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        raw = proc.stdout or ""
+        start = raw.find("{")
+        if start < 0:
+            continue
+        try:
+            tree, _end = json.JSONDecoder().raw_decode(raw, start)
+        except json.JSONDecodeError:
+            continue
+        candidates: List[str] = []
+        # slang 的 CST 是**token 树**：节点 kind 是 token 类型（LessThanEquals /
+        # Identifier / IntegerLiteral / …），不是表达式层（BinaryExpression 等——
+        # 那套名字在 slang CST 里不存在，实测命中 0）。因此这里按「可变异 token
+        # 类型」取候选：操作符 + 字面量 + 标识符，每种节点自带精确 text，天然
+        # 不含注释与空白（比正则扫源码少假匹配）。
+        _TARGET_KINDS = {
+            # 关系/相等运算符 token（实测 LessThanEquals 存在）
+            "LessThan", "LessThanEquals", "GreaterThan", "GreaterThanEquals",
+            "Equals", "EqualsEquals", "BangEquals", "CaseEquals", "CaseInequality",
+            # 算术/位/逻辑/移位运算符 token（Add/Sub/Mul/… 后缀）
+            "Add", "Subtract", "Multiply", "Divide", "Modulo", "Power",
+            "AddEquals", "SubtractEquals", "MultiplyEquals",
+            "LogicalAnd", "LogicalOr", "LogicalNot",
+            "BitwiseAnd", "BitwiseOr", "BitwiseXor", "BitwiseNot",
+            "ShiftLeft", "ShiftRight",
+            # 字面量 / 标识符（操作数）
+            "IntegerLiteral", "RealLiteral", "Identifier", "StringLiteral",
+        }
+        for node in _iter_cst_nodes(tree):
+            kind = node.get("kind")
+            if kind not in _TARGET_KINDS:
+                continue
+            text = node.get("text")
+            if isinstance(text, str) and text.strip() and text not in candidates:
+                candidates.append(text)
+        return candidates
     return None

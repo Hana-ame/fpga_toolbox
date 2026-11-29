@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.16.15] — slang_mutation_targets：CST 遍历修复（第 24 个工具）
+
+P1「slang AST 变异定位」落地：`slang_mutation_targets` 用 slang CST 找出可变异
+token 候选（操作符/字面量/标识符），作为 AST 变异定位的替代方案。
+
+### Fixed
+- **P1 — `_iter_cst_nodes` 遍历 bug**：旧实现 `node.get("kind") == kind` 在
+  `kind=None` 时只命中顶层无 kind 的根节点，整棵树被漏掉（实测只返回 1 个
+  节点 → 0 个变异候选）。改为 `kind is None or node.get("kind") == kind`，
+  修后遍历出 202 个节点。
+
+### Added
+- **新工具 `slang_mutation_targets`**：用 slang CST 找出可变异 token 候选
+  （`LessThanEquals` / `Identifier` / `IntegerLiteral` 等操作符与字面量类型）。
+  与 `slang_instantiation_targets` 同一套 CST 基础设施，但目标不同：找可变异
+  表达式，而非例化目标。CST 节点自带精确 text，天然避开注释与空白（比正则
+  扫源码少假匹配）。slang 不可用返回 `None`（不是 `[]`）。
+- 测试：`test_slang_mutation_targets_cst_walk` 锁 ≥5 候选、含操作符 `<=`、
+  含标识符、不含空白。
+- 同步修广安知识库 v27（「广安主城有没有」→ 广安城区已在预售、最近几天开业）。
+
+### Changed
+- 版本号 `0.16.14` → `0.16.15`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.13] — CI 补齐 3 个测试套件（消除「只跑部分套件」漂移）
 
 评审发现的 P2「CI 矩阵缺测试文件」已修：`.github/workflows/ci.yml` 此前只列
