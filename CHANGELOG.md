@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.16.3] — MCP 进度通知（notifications/progress）避免长任务误判超时
+
+P2「进度通知与取消机制」首个落地项。
+
+### Added
+- **`notifications/progress`**：长任务工具（`run_mutation`）跑几分钟时给客户端发
+  MCP 进度帧，每跑完一个变异回调一次（带 `progressToken`/`progress`/`total`/
+  `message`）。
+  - `mutation_runner.py`：`tool_run_mutation` 新增 `_progress(done, total, id)` 可选
+    回调；进度回调异常绝不影响主流程。
+  - `registry.py`：以 `_` 开头的参数视为**传输层参数**，跳过 inputSchema 参数名/类型
+    校验，且只传给**签名里声明了该形参**的工具（否则 `audit_harness` 等未声明
+    `_progress` 的工具会收到多余形参，实测 8 项全红）。
+  - `mcp_server.py`：`McpServer.emit` 出口 + `_make_progress_cb`；`serve()` 把写
+    stdout 并 flush 绑进 `emit`，`_call_tool` 给声明了 `_progress` 的工具注入回调。
+- `verify_invariants.py`：Layer 1 bijection 排除 `_` 前缀形参（传输层参数故意不进
+  inputSchema，否则会误判成 schema↔签名不一致）。
+
+### Changed
+- 版本号 `0.16.2` → `0.16.3`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.2] — Wishbone 契约生成（emit_testbench 补齐 APB 之外的协议覆盖）
 
 P0「补齐 emit_testbench 契约路径的协议覆盖」完成 APB（0.16.1）后的 Wishbone 落地。
