@@ -541,6 +541,10 @@ def parse_yosys_lint(log_text: str) -> Dict[str, Any]:
       ``$_DLATCH_*`` / ``$dlatch`` cell）。组合逻辑缺 else/default 分支就会推断出
       锁存器，仿真可能碰巧通过，综合后行为不确定且不可时序收敛。
     * **组合环** —— ``Found a combinational loop`` / ``feedback path`` 行。
+      **实测边界（Yosys 0.33）**：反馈环（如 `always @* q = d & fb; assign fb = q;`）
+      Yosys **报成 "Latch inferred"**（走 E070），不是 comb-loop；纯反相器环会被
+      opt 直接优化掉、不报错。所以 E071 是防御性兜底（覆盖会打印 comb-loop 的
+      Yosys 版本/后端），**live 检测路径实际走 E070** —— 别指望 E071 在真日志里触发。
 
     fail-closed：发现任一隐患即 ok=False（与 coverage_gate 口径一致），绝不隐式通过。
     无 latch 也无 loop 时 ok=True（那是「综合干净」的正向结论，不是缺失数据）。
