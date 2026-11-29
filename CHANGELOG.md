@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.13.0] — 覆盖率门禁（coverage_gate，Verilator 覆盖率闭环）
+
+### Added
+- **新工具 `coverage_gate`（第 20 个原子工具）**，落地 v0.9.0 roadmap「Verilator --coverage 结果解析与最低覆盖率门禁」：
+  - 解析 Verilator 覆盖率产物（`coverage.dat` 二进制 或 `verilator_coverage` 文本报告）为统一的 `line`/`toggle`/`branch` 指标。
+  - 最低覆盖率门禁（`min_line`/`min_toggle`/`min_branch`），**fail-closed**：缺失或无法解析的指标即报错，绝不隐式通过。
+  - 零硬依赖：import 本模块不需要 Verilator；仅当读二进制 `.dat` 时才调 `verilator_coverage`（运行时探测）。
+  - 这是 v0.9.0 roadmap「覆盖率驱动变异」的另一半——`suggest_mutations`（变异推荐）+ `coverage_gate`（覆盖率门禁）双工具闭环。
+
+### Changed
+- 版本号 `0.12.0` → `0.13.0`（`pyproject.toml`）。工具总数 19 → 20。
+
+### Tests
+- 全套 161 项通过（1 项为 Verilator 依赖的既有失败）。
+
 ## [0.12.0] — self_auditor 覆盖 suggest_mutations（A23/A24）
 
 ### Added

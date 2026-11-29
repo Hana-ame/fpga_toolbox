@@ -13,6 +13,7 @@ from .eda_campaign import (
     tool_parse_uvm_log,
 )
 from .iface_extractor import tool_extract_interfaces
+from .coverage_gate import tool_coverage_gate
 from .mutation_runner import tool_run_mutation
 from .repo_indexer import tool_index_repo, tool_resolve_deps
 from .suggest_mutations import tool_suggest_mutations
@@ -288,6 +289,21 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "required": ["waveform_path"],
             "additionalProperties": False
             },
+    },
+    "coverage_gate": {
+        "fn": tool_coverage_gate,
+        "description": "Parse Verilator coverage (coverage.dat or text report) and enforce minimum line/toggle/branch coverage floors. Fail-closed: missing/unparsable data is an error, never an implicit pass.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "coverage_path": {"type": "string", "description": "Path to Verilator coverage output (coverage.dat or text report)."},
+                "min_line": {"type": "number", "description": "Minimum line coverage percent (e.g. 90)."},
+                "min_toggle": {"type": "number", "description": "Minimum toggle coverage percent."},
+                "min_branch": {"type": "number", "description": "Minimum branch coverage percent."},
+            },
+            "required": ["coverage_path"],
+            "additionalProperties": False
+        },
     },
 }
 
