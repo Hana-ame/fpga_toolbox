@@ -9,6 +9,7 @@ from .core.types import err_result
 from .eda_campaign import (
     tool_aggregate_seed_medians,
     tool_clean_pt_netlist,
+    tool_detect_cdc,
     tool_generate_remote_run_script,
     tool_parse_dc_pt_qor,
     tool_parse_uvm_log,
@@ -287,6 +288,19 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "properties": {
                 "rtl_file": {"type": "string", "description": "Path to the RTL (.v/.sv) file to synthesize and lint."},
                 "timeout": {"type": "integer", "description": "Seconds before the Yosys run is treated as timed out (default 120)."},
+                "top": {"type": "string", "description": "Optional top module name; if omitted Yosys auto-infers the hierarchy."},
+            },
+            "required": ["rtl_file"],
+            "additionalProperties": False
+        },
+    },
+    "detect_cdc": {
+        "fn": tool_detect_cdc,
+        "description": "Detect cross-clock-domain (CDC) sampling hazards: a register clocked in domain Y whose data input comes from a register in domain X (X != Y). Uses Yosys write_rtlil to attribute each register to its driving clock, then flags crossings. HEURISTIC: marks D-from-another-domain sampling, which is not proof of metastability (a synchronizer may already exist). Requires Yosys on PATH.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rtl_file": {"type": "string", "description": "Path to the RTL (.v/.sv) file to analyze."},
                 "top": {"type": "string", "description": "Optional top module name; if omitted Yosys auto-infers the hierarchy."},
             },
             "required": ["rtl_file"],

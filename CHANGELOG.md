@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.16.9] — detect_cdc 跨时钟域采样隐患检测（第 25 个工具）
+
+P2「CDC 隐患」落地：用 Yosys `write_rtlil` 归属每个寄存器的驱动时钟，标出
+「D 来自时钟域 X、但本寄存器在时钟域 Y（X != Y）」的交叉采样。
+
+### Added
+- **新工具 `detect_cdc`**（第 25 个）：
+  - `_parse_rtlil_dff_domains`：从 Yosys write_rtlil 输出提取
+    `{Q 寄存器: 驱动它的 CLK}`（每个 `$dff` cell 的 `connect \CLK` / `\Q`）。
+  - 再扫一遍找「D 来自另一时钟域寄存器」的交叉，标出 `source_reg`/`source_clk`/
+    `dest_clk`。
+  - **启发式**：仅标记跨域采样，不代表必然亚稳态（可能已有同步器），需人工确认
+    —— 返回体里带 note 说明这一边界，绝不假称「有 CDC 必有亚稳态」。
+  - 无多时钟域时 `ok=True` + 空 crossings（那是「无 CDC 交叉」，不是缺失数据）。
+  - Yosys 不在 PATH -> E020；前端非零退出 -> E072；超时 -> E052。
+- `registry.py`：注册为第 25 个工具（并补 `tool_detect_cdc` import）。
+- USER_MANUAL：新增第 25 行工具说明。
+
+### Changed
+- 版本号 `0.16.8` → `0.16.9`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.8] — run_yosys_lint 可执行综合 lint（第 24 个工具）
 
 P2「可综合性与 Lint 门禁」可执行侧：parse_yosys_lint 只解析已有日志，现在

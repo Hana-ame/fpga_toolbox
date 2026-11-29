@@ -1307,6 +1307,127 @@ def tool_run_yosys_lint(
     return out
 
 
+def _parse_rtlil_dff_domains(rtlil_text: str) -> Dict[str, str]:
+    """从 Yosys write_rtlil 输出提取每个寄存器 -> 驱动它的时钟。
+
+    每个 ``$dff`` cell 的形状：
+
+        cell $dff $procdff$N
+          parameter \\CLK_POLARITY 1'1
+          connect \\CLK \\clkB
+          connect \\D \\q1
+          connect \\Q \\q2
+        end
+
+    返回 {Q 信号名: CLK 信号名}，用于判断跨时钟域采样。
+    """
+    domain: Dict[str, str] = {}
+    cur: Optional[Dict[str, str]] = None
+    for line in rtlil_text.splitlines():
+        s = line.strip()
+        if re.match(r"cell\s+\$dff\s+\S+", s):
+            cur = {}
+            continue
+        if cur is None:
+            continue
+        mc = re.match(r"connect\s+\\CLK\s+\\(\S+)", s)
+        if mc:
+            cur["clk"] = mc.group(1)
+        mq = re.match(r"connect\s+\\Q\s+\\(\S+)", s)
+        if mq:
+            cur["q"] = mq.group(1)
+        if s == "end":
+            if "q" in cur and "clk" in cur:
+                domain[cur["q"]] = cur["clk"]
+            cur = None
+    return domain
+
+
+def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
+    """检测跨时钟域（CDC）采样隐患：一个时钟域的寄存器被另一个域的寄存器采样。
+
+    P2「基础 CDC 隐患」：用 Yosys ``write_rtlil`` 提取每个寄存器的驱动时钟，
+    找出「D 来自时钟域 X、但本寄存器在时钟域 Y (X != Y)」的交叉 —— 这类采样
+    没有同步器就可能产生亚稳态。
+
+    需要本机 Yosys（缺则 E020）。``top`` 可选，给了走 ``hierarchy -top``。
+    无多时钟域时返回 ok=True + 空 crossings（那是「无 CDC 交叉」，不是缺失数据）。
+    """
+    import shutil as _sh
+    if _sh.which("yosys") is None:
+        return err_result(
+            "detect_cdc",
+            "Yosys is not installed (or not on PATH); it is required for CDC analysis.",
+            diagnostics=[{"severity": "ERROR", "code": "E020", "path": "eda_env.yosys",
+                          "message": "yosys not found on PATH"}],
+        )
+    p = Path(rtl_file)
+    if not p.is_file():
+        return err_result("detect_cdc", f"RTL file not found: {rtl_file}")
+
+    import subprocess
+    top_cmd = f"hierarchy -check -top {shlex_quote(top)};" if top else "hierarchy -check;"
+    script = f"read_verilog -sv {shlex_quote(str(p))}; {top_cmd} proc; opt; write_rtlil"
+    try:
+        proc = subprocess.run(["yosys", "-p", script], capture_output=True, text=True,
+                              timeout=120, check=False)
+    except subprocess.TimeoutExpired:
+        return err_result("detect_cdc",
+                          "Yosys CDC analysis timed out after 120s.",
+                          diagnostics=[{"severity": "ERROR", "code": "E052",
+                                        "path": "cdc", "message": "yosys run timed out"}])
+    if proc.returncode != 0 and "Number of cells" not in (proc.stdout or ""):
+        return err_result("detect_cdc",
+                          f"Yosys exited {proc.returncode} (front-end error).",
+                          diagnostics=[{"severity": "ERROR", "code": "E072",
+                                        "path": "cdc",
+                                        "message": f"Yosys exited non-zero ({proc.returncode})."}])
+    rtlil = (proc.stdout or "")
+    domain = _parse_rtlil_dff_domains(rtlil)
+
+    crossings: List[Dict[str, str]] = []
+    cur: Optional[Dict[str, str]] = None
+    for line in rtlil.splitlines():
+        s = line.strip()
+        if re.match(r"cell\s+\$dff\s+\S+", s):
+            cur = {}
+            continue
+        if cur is None:
+            continue
+        md = re.match(r"connect\s+\\D\s+\\(\S+)", s)
+        if md:
+            src = md.group(1)
+            cur["d"] = src
+            cur["d_domain"] = domain.get(src) or ""
+        mq = re.match(r"connect\s+\\Q\s+\\(\S+)", s)
+        if mq:
+            cur["q"] = mq.group(1)
+        mc = re.match(r"connect\s+\\CLK\s+\\(\S+)", s)
+        if mc:
+            cur["clk"] = mc.group(1)
+        if s == "end":
+            if cur.get("d_domain") and cur.get("clk") and cur["d_domain"] != cur["clk"]:
+                crossings.append({
+                    "dff": cur.get("q", ""),
+                    "dest_clk": cur["clk"],
+                    "source_reg": cur["d"],
+                    "source_clk": cur["d_domain"],
+                })
+            cur = None
+
+    clocks = sorted(set(domain.values()))
+    data = {
+        "clock_domains": clocks,
+        "multi_clock": len(clocks) > 1,
+        "crossings": crossings,
+        "crossing_count": len(crossings),
+        "note": ("CDC 检测为**启发式**：仅标记「D 来自另一时钟域寄存器」的采样，"
+                 "不代表存在真正的亚稳态风险（可能已有同步器或该路径无害）。"
+                 "需人工确认是否需要同步器。"),
+    }
+    return ok_result("detect_cdc", data)
+
+
 def tool_aggregate_seed_medians(runs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Aggregate multi-seed QoR runs into medians (seeds must be >= 3 to be meaningful)."""
     if runs is None:
