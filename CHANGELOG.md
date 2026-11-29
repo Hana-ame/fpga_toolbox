@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.16.10] — detect_cdc 回归测试覆盖（锁启发式边界与单时钟无交叉）
+
+补上 detect_cdc（第 25 个工具）此前缺失的测试覆盖。
+
+### Added
+- `tests/test_eda_tools.py::test_detect_cdc_cross_domain_sampling`：
+  - 多时钟设计（q1 在 clkA、q2 在 clkB 采样 q1）-> 报出跨域交叉，且每条
+    crossing 都 `source_clk != dest_clk`。
+  - 单时钟设计 -> `multi_clock=False` + 空 crossings（「无 CDC 交叉」是正向结论）。
+  - 返回体必带 note（启发式边界说明，不代表必然亚稳态，需人工确认同步器）。
+  - RTL 文件不存在 -> 结构化报错（fail-closed）。
+- `main()` 注册新测试，与 pytest 收集口径一致。
+
+### Changed
+- 版本号 `0.16.9` → `0.16.10`。
+
 ## [0.16.9] — detect_cdc 跨时钟域采样隐患检测（第 25 个工具）
 
 P2「CDC 隐患」落地：用 Yosys `write_rtlil` 归属每个寄存器的驱动时钟，标出

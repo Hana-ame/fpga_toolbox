@@ -453,6 +453,7 @@ def main() -> int:
     test_run_sim_iverilog_backend_real_run()
     test_emit_testbench_iverilog_backend()
     test_run_yosys_lint_live()
+    test_detect_cdc_cross_domain_sampling()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
@@ -497,4 +498,51 @@ def test_run_yosys_lint_live() -> None:
 
         # RTL 文件不存在 -> 结构化报错
         r3 = call_tool("run_yosys_lint", {"rtl_file": str(Path(td) / "nope.sv")})
+        assert r3["ok"] is False, r3
+
+
+def test_detect_cdc_cross_domain_sampling() -> None:
+    """P2: detect_cdc 标出「D 来自另一时钟域寄存器」的采样（启发式，非亚稳态判定）。
+
+    多时钟设计：q1 在 clkA，q2 在 clkB 采样 q1 -> 必须报出一个跨域交叉。
+    单时钟设计：无交叉，multi_clock=False。
+    均带 note 说明这是启发式（不代表必然亚稳态，需人工确认同步器）。
+    """
+    print("coverage: detect_cdc 跨时钟域采样隐患检测")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        multi = Path(td) / "cdc_multi.sv"
+        multi.write_text(
+            "module cdc_multi(input logic clkA, input logic clkB, input logic d,\n"
+            "  output reg q1, output reg q2);\n"
+            "  always @(posedge clkA) q1 <= d;\n"
+            "  always @(posedge clkB) q2 <= q1;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(multi)})
+        assert r["ok"], (r.get("error"), r.get("diagnostics"))
+        d = r["data"]
+        assert d["multi_clock"] is True, d
+        assert d["crossing_count"] >= 1, d
+        assert d["note"], "必须带启发式边界说明"
+        # 每条 crossing 都要标出源寄存器/源时钟/目标时钟
+        for c in d["crossings"]:
+            assert c["source_clk"] != c["dest_clk"], c
+
+        # 单时钟设计 -> 无交叉
+        single = Path(td) / "cdc_single.sv"
+        single.write_text(
+            "module cdc_single(input logic clk, input logic d,\n"
+            "  output reg q1, output reg q2);\n"
+            "  always @(posedge clk) q1 <= d;\n"
+            "  always @(posedge clk) q2 <= q1;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("detect_cdc", {"rtl_file": str(single)})
+        assert r2["ok"] and r2["data"]["multi_clock"] is False, r2
+        assert r2["data"]["crossings"] == [], r2["data"]
+
+        # RTL 文件不存在 -> 结构化报错
+        r3 = call_tool("detect_cdc", {"rtl_file": str(Path(td) / "nope.sv")})
         assert r3["ok"] is False, r3
