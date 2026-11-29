@@ -779,6 +779,42 @@ def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
                       f"raised={[_e_bt, _e_bc, _e_un]}",
         })
 
+        # ---- A25: suggest_mutations 生成的 spec 必须能被 mutation_runner 消费
+        # （v0.9.0 覆盖率驱动变异：生成的 spec 若不可加载，就是静默退化）。
+        from .suggest_mutations import tool_suggest_mutations
+        _sm_rtl = root / "sm_cnt.sv"
+        _sm_rtl.write_text(
+            "module sm_cnt(input logic clk, input logic a, input logic b, output logic y);\n"
+            "  always_comb y = (a == b) && a;\n"
+            "endmodule\n", encoding="utf-8")
+        _sm_spec = root / "sm_muts.yaml"
+        _r_sm = tool_suggest_mutations(str(_sm_rtl), seed=1, out_spec=str(_sm_spec))
+        _sm_ok = False
+        if _r_sm["ok"] and Path(_r_sm["data"]["out_spec"]).is_file():
+            try:
+                from .mutation_runner import load_mutations
+                _loaded = load_mutations(Path(_r_sm["data"]["out_spec"]))
+                _sm_ok = len(_loaded) >= 1 and all(
+                    set(m) >= {"id", "file", "old", "new"} for m in _loaded)
+            except Exception:
+                _sm_ok = False
+        checks.append({
+            "id": "A23_SUGGEST_MUTATIONS_ROUNDTRIP",
+            "passed": _sm_ok,
+            "detail": f"suggested={_r_sm.get('data', {}).get('suggested')} "
+                      f"loadable={_sm_ok}",
+        })
+
+        # ---- A24: suggest_mutations 必须确定性（同 RTL+seed 产出同 spec）
+        _r_sm2 = tool_suggest_mutations(str(_sm_rtl), seed=1)
+        _det_ok = (_r_sm["ok"] and _r_sm2["ok"]
+                   and _r_sm["data"]["mutations"] == _r_sm2["data"]["mutations"])
+        checks.append({
+            "id": "A24_SUGGEST_MUTATIONS_DETERMINISTIC",
+            "passed": _det_ok,
+            "detail": f"deterministic={_det_ok}",
+        })
+
     failed = [c for c in checks if not c["passed"]]
     data = {"total": len(checks), "passed": len(checks) - len(failed), "failed": len(failed), "checks": checks}
     if failed and strict:

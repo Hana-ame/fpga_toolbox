@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.12.0] — self_auditor 覆盖 suggest_mutations（A23/A24）
+
+### Added
+- **`audit_harness` 新增 2 项故障注入自审计（A22 → A24）**，把 v0.9.0 新增的 `suggest_mutations` 纳入护栏审计：
+  - `A23_SUGGEST_MUTATIONS_ROUNDTRIP` —— 生成的 spec 必须能被 `mutation_runner.load_mutations` 直接消费（若不可加载就是静默退化）。
+  - `A24_SUGGEST_MUTATIONS_DETERMINISTIC` —— 同 RTL + 同 seed 必须产出同 spec（失败可复现）。
+  - 自审计从 A1–A22 扩到 A1–A24（24 项）。
+
+### Changed
+- 版本号 `0.11.0` → `0.12.0`（`pyproject.toml`）。工具总数保持 19。
+
+### Tests
+- 全套 161 项通过（1 项为 Verilator 依赖的既有失败）。
+
 ## [0.11.0] — 自动生成变异规格（suggest_mutations，覆盖率驱动变异前半）
 
 ### Added
