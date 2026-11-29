@@ -278,6 +278,54 @@ def test_dc_pt_qor_clean_timing_without_violation_row() -> None:
     assert r4["data"]["timing_clean"] is None, r4["data"]
 
 
+def test_clean_netlist_does_not_short_input_ports() -> None:
+    """清理黑盒时绝不能把**输入端口** tie 到 0（会与上游驱动冲突）。
+
+    实测缺陷：旧实现用端口名前缀/后缀（"valid"/"out"/"q"）猜方向，于是黑盒
+    端口名 `.valid(in_valid)` 命中后缀 "valid"，产出
+    `assign in_valid = 1'b0;` —— 把**上游驱动的输入**短接到 0。PrimeTime
+    link_design 虽能过，但网表已功能错误。
+
+    修法：解析模块**真实的 input/output 声明**（ANSI 与非 ANSI 都要支持），
+    按「连接到的网线名」判方向，而不是黑盒端口名。input 端口一律不 tie；
+    output 端口 + 内部 wire（黑盒删除后悬空）都要 tie。
+    """
+    from fpga_toolbox.eda_campaign import clean_netlist_for_pt
+
+    cases = [
+        # (名称, 源, 必须 tie 的网, 绝不能 tie 的网)
+        ("非ANSI", (
+            "module t(clk, in_valid, out_q);\n"
+            "  input clk;\n  input in_valid;\n  output out_q;\n"
+            "  RDBUS u1 ( .valid(in_valid), .q(out_q) );\nendmodule\n"),
+         ["out_q"], ["in_valid", "clk"]),
+        ("ANSI 单行", (
+            "module t(input logic clk, input logic in_valid,"
+            " output logic data_out);\n"
+            "  RDBUS u1 ( .valid(in_valid), .dout(data_out) );\nendmodule\n"),
+         ["data_out"], ["in_valid", "clk"]),
+        ("ANSI 多行", (
+            "module t(\n  input  logic clk,\n  input  logic in_valid,\n"
+            "  output logic [7:0] data_out\n);\n"
+            "  RDBUS u1 ( .valid(in_valid), .dout(data_out) );\nendmodule\n"),
+         ["data_out"], ["in_valid", "clk"]),
+        ("内部 wire", (
+            "module top(clk, q, v);\n"
+            "  input clk; output [3:0] q; output v;\n"
+            "  wire [3:0] d; wire valid;\n"
+            "  RDBUS u1 ( .clk(clk), .q(d), .valid(valid) );\n"
+            "  assign q = d; assign v = valid;\nendmodule\n"),
+         ["d", "valid"], ["clk"]),
+    ]
+    for name, src, must_tie, must_not_tie in cases:
+        _cleaned, stats = clean_netlist_for_pt(src)
+        tied = stats["tied_off_nets"]
+        for n in must_tie:
+            assert n in tied, f"{name}: 应 tie {n!r}，实际 {tied}"
+        for n in must_not_tie:
+            assert n not in tied, f"{name}: 绝不能 tie 输入/时钟 {n!r}，实际 {tied}"
+
+
 def test_clean_netlist_for_pt() -> None:
     raw_v = """
 module sub_cfg (input clk, output [1:0] q_a, output q_b);
@@ -288,7 +336,12 @@ endmodule
 """
     cleaned, stats = clean_netlist_for_pt(raw_v)
     assert stats["removed_instances"] == 2
-    assert stats["tied_off_nets_count"] == 3
+    # 6 个网络都要 tie：黑盒被删后，它驱动的 **内部 wire**（n0/n1/n2）同样
+    # 悬空，PrimeTime link_design 对未驱动网络会报错。旧期望 3 只覆盖了
+    # 输出端口，漏掉内部 wire；旧实现用端口名启发式猜方向，恰好漏掉它们。
+    assert stats["tied_off_nets_count"] == 6, stats["tied_off_nets"]
+    assert set(stats["tied_off_nets"]) == {"n0", "n1", "n2", "q_a[1]", "q_a[0]", "q_b"}, \
+        stats["tied_off_nets"]
     assert "RDBUS u_rd0" not in cleaned and "CLKCROSSDFF u_cdc0" not in cleaned
     # Must emit scalar assigns (NOT assign {a,b}=0 which PT rejects)
     assert "assign q_a[1] = 1'b0;" in cleaned
@@ -753,6 +806,7 @@ if __name__ == "__main__":
     test_parse_yosys_stat_real_report_still_passes()
     test_success_path_warnings_are_not_dropped()
     test_clean_netlist_for_pt()
+    test_clean_netlist_does_not_short_input_ports()
     test_clean_netlist_param_and_comment_edges()
     test_aggregate_rejects_toolresult_envelope()
     test_aggregate_seed_medians_rejects_empty_runs()

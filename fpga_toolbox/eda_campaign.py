@@ -937,21 +937,103 @@ def clean_netlist_for_pt(
         block = m.group(1)
         mod_ties: List[str] = []
 
+        # 先解析本模块**真正的 output 端口名**，作为 tie-off 的权威判据。
+        # 只靠端口前缀/后缀猜方向会把输入端口误判成输出：实测黑盒端口名
+        # `.valid(in_valid)` 命中后缀 "valid"，于是产出
+        # `assign in_valid = 1'b0;` —— 把**上游驱动的输入**短接到 0，
+        # 是严重的功能性破坏（PrimeTime link_design 虽能过，但网表已错）。
+        # 声明形式覆盖 ANSI / 非 ANSI / `output reg` / `output wire` 及带位宽。
+        _out_ports: set = set()
+
+        def _collect_dir_ports(kw: str) -> set:
+            """收集 `output ...;` / `input ...;` 声明里的端口名。
+
+            要同时支持两种写法：
+              * ANSI：`module t(input logic clk, output logic y);` —— 声明在
+                模块头的括号里，以逗号分隔、方向词重复出现。
+              * 非 ANSI：`module t(clk, y); input clk; output y;` —— 声明是
+                模块体内独立的 `;` 结尾语句。
+
+            做法：**先提取模块头**（`module ... (...)` 括号内），按逗号切段并
+            记录每段的方向词；再从模块体（头之后）用语句级正则找声明。
+            不能对整块用 `\b{kw}\b[^;)]*[;)]` —— 模块头本身含 `)`，会在
+            第一个 `)` 处截断而完全匹配不到（实测）。
+            """
+            names: set = set()
+            mods = r"(?:reg|wire|logic|bit|signed|unsigned|var|tri|integer|int)"
+
+            def _take(seg: str, want: str) -> None:
+                if not re.search(rf"\b{want}\b", seg):
+                    return
+                b = re.sub(r"\[[^\[\]]*\]", " ", seg)
+                b = re.sub(rf"\b{mods}\b", " ", b)
+                b = re.sub(rf"\b{want}\b", " ", b)
+                # 去掉语句结尾的 `;` 与包裹的括号：非 ANSI 的
+                # `input clk;` 处理完是 " clk;"，尾分号会让标识符正则失配。
+                b = b.replace(";", " ")
+                for tok in b.split(","):
+                    nm = tok.strip().strip("()").split("=")[0].strip()
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_\$]*\Z", nm):
+                        names.add(nm)
+
+            # ANSI：模块头括号内按逗号切段
+            _hm = re.search(r"\bmodule\b\s*[A-Za-z0-9_\$]*\s*\(([^;]*?)\)\s*;", block, re.S)
+            if _hm:
+                for _seg in _hm.group(1).split(","):
+                    _take(_seg, kw)
+            # 非 ANSI：模块体里独立的声明语句（去掉模块头后再找，避免混淆）
+            _body = block[_hm.end():] if _hm else block
+            for _pm in re.finditer(rf"\b{kw}\b[^;]*;", _body):
+                _take(_pm.group(0), kw)
+            return names
+
+        _out_ports = _collect_dir_ports("output")
+        # **输入端口**集合：黑盒连接到的输入端口由外部驱动，绝不能 tie 到 0
+        # （会与上游驱动形成冲突）。但内部 wire（既非 input 也非 output 端口）
+        # 一旦黑盒被删就成悬空网络，**必须** tie —— 这正是 PrimeTime
+        # link_design 拒绝未驱动网络的场景。
+        _in_ports = _collect_dir_ports("input")
+
         def _strip_inst(im: re.Match[str]) -> str:
             nonlocal removed_instances
             removed_instances += 1
             body = im.group(1)
             for pm in port_re.finditer(body):
                 pname, conn = pm.group(1), pm.group(2)
-                _is_out = (
-                    any(pname.startswith(pref) for pref in output_port_prefixes)
-                    or any(pname.endswith(suf) for suf in output_port_suffixes)
-                )
-                if _is_out:
-                    for net in _flatten_nets(conn):
+                nets = _flatten_nets(conn)
+                # **必须按「连接到的网线名」判方向，不是黑盒端口名**。
+                # 黑盒端口（.valid / .q / .dout）与模块端口（in_valid / out_q）
+                # 是两套命名，拿 pname 去比对模块 output 名单永远不命中。
+                # 权威判据：网线名属于模块的 output 声明 -> 这个连接需要 tie。
+                if _out_ports or _in_ports:
+                    for net in nets:
+                        # 位选（o[3:0]）只保留基名
+                        base = net.split("[")[0].strip()
+                        if not re.match(r"^[A-Za-z_][A-Za-z0-9_\$]*\Z", base):
+                            continue  # 常量/表达式，不是可 tie 的网络名
+                        # 输入端口由外部驱动 -> 绝不 tie；其余（output 端口 +
+                        # 内部 wire）在黑盒删除后都需要 tie。
+                        if base in _in_ports:
+                            continue
                         if net not in mod_ties:
                             mod_ties.append(net)
-            return "// [fpga_toolbox:pt_clean] removed unresolved parameterized blackbox instance"
+                else:
+                    # 无方向声明可依据时退回端口名启发式（保守）
+                    _is_out = (
+                        any(pname.startswith(pref) for pref in output_port_prefixes)
+                        or any(pname.endswith(suf) for suf in output_port_suffixes)
+                    )
+                    if _is_out:
+                        for net in nets:
+                            if net not in mod_ties:
+                                mod_ties.append(net)
+            # 显式补一个换行再返回。实例行尾常带 `// comment`，它不在被掩掉的
+            # 范围内（_SKIP 掩的是注释内容，但实例正则只吃掉 `...;`，注释仍留在
+            # 原位）。若这里不补换行，产出的标记行会与那条注释拼在一起：
+            #   // [fpga_toolbox:pt_clean] ... // trailing comment
+            # 虽然仍是合法注释，但语义混乱、且掩盖了「实例已删除」这一信息。
+            return ("// [fpga_toolbox:pt_clean] removed unresolved "
+                    "parameterized blackbox instance\n")
 
         # **必须先掩掉注释与字符串再匹配实例**：旧实现直接在原文上跑
         # inst_re，于是注释里的 `// BUFX2 u_comment (...)` 也会被当成真实实例
@@ -972,6 +1054,18 @@ def clean_netlist_for_pt(
                 return mm.group(0)
             return _mask_store.pop(0)
         new_block = re.sub(r"\x00+", _unmask, _stripped)
+        if mod_ties:
+            # 只保留**尚未被驱动**的网络。原网表里可能已经存在
+            # `assign o = 1'b0;`（用户手写的 tie-off，或上一个黑盒的兜底），
+            # 再插一条就会形成**多驱动** —— PrimeTime `link_design` 对同一网络
+            # 多个连续赋值会报错，而清理黑盒本就是为了让 link_design 通过。
+            # 实测：源文件已有 `assign o = 1'b0;` 时，清理后输出两条
+            # `assign o = 1'b0;`（重复驱动）。
+            _existing_drivers = set()
+            for _dm in re.finditer(
+                    r"\bassign\s+([A-Za-z_][A-Za-z0-9_\$]*)\s*=", new_block):
+                _existing_drivers.add(_dm.group(1))
+            mod_ties = [n for n in mod_ties if n not in _existing_drivers]
         if mod_ties:
             tied_nets_total.extend(mod_ties)
             assigns = "\n".join(f"  assign {net} = 1'b0;" for net in mod_ties)
