@@ -130,12 +130,27 @@ def _from_xml(path: Path) -> Tuple[List[Dict[str, Any]], Optional[int]]:
             _re = int(str(root.get("errors") or "0").strip() or 0)
         except (TypeError, ValueError):
             _rf = _re = 0
-        if _rf or _re:
+        # **不要为聚合计数单独加一条 FAIL**：<testsuites> 的 failures/errors 是
+        # 其下所有 <testsuite> 计数的**汇总**，而 suite 级与 testcase 级已经
+        # 各自报过 FAIL。再报一次就是同一事实的第三次计数 —— 实测一个失败的
+        # testcase 在「root 有 failures 属性」时产出 3 条 FAIL，把
+        # summary.total 从 1 膨胀到 3（pass_rate 与报告可信度直接受损）。
+        # 只有当聚合计数**大于**逐层明细所反映的失败数时，才说明有"汇总说失败
+        # 但找不到对应明细"的不一致，那时才值得单独报一条。
+        _detail_fails = sum(
+            1 for c in checks
+            if c.get("status") == "FAIL"
+            and c.get("category") == "junit_suite_integrity"
+        )
+        if (_rf + _re) > _detail_fails:
             checks.append({
                 "rule_id": "TESTSUITES_TOTAL",
                 "category": "junit_suite_integrity",
                 "status": "FAIL",
-                "detail": f"<testsuites> aggregate reports failures={_rf}, errors={_re}.",
+                "detail": (f"<testsuites> aggregate reports failures={_rf}, "
+                           f"errors={_re}, but only {_detail_fails} detailed "
+                           "failure(s) were found in the suites/testcases "
+                           "(aggregate/detail mismatch)."),
             })
 
     for tc in root.iter("testcase"):
@@ -521,7 +536,11 @@ def tool_normalize_sim_result(
     if coverage_summary is not None:
         _cov = dict(coverage_summary) if isinstance(coverage_summary, dict) else {}
         for _k in ("line", "branch", "toggle", "fsm", "expr", "total"):
-            if _k in _cov and not isinstance(_cov[_k], (int, float)):
+            # bool 是 int 的子类：`isinstance(True, (int, float))` 为真，于是
+            # coverage_summary={"line": True} 会通过校验，报告里出现
+            # 「line 覆盖率 = True」。必须显式排除 bool。
+            if _k in _cov and (isinstance(_cov[_k], bool)
+                               or not isinstance(_cov[_k], (int, float))):
                 _diags.append({
                     "severity": "WARNING", "code": "W014",
                     "path": f"coverage_summary.{_k}",
@@ -534,7 +553,8 @@ def tool_normalize_sim_result(
         _mut = dict(mutation_summary) if isinstance(mutation_summary, dict) else {}
         for _k in ("mutation_score", "score", "killed", "survived",
                    "total", "evaluated"):
-            if _k in _mut and not isinstance(_mut[_k], (int, float)):
+            if _k in _mut and (isinstance(_mut[_k], bool)
+                               or not isinstance(_mut[_k], (int, float))):
                 _diags.append({
                     "severity": "WARNING", "code": "W014",
                     "path": f"mutation_summary.{_k}",

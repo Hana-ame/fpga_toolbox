@@ -22,6 +22,69 @@ from fpga_toolbox.registry import call_tool  # noqa: E402
 from fpga_toolbox.sim_runner import _fst_available  # noqa: E402
 
 
+def test_junit_no_triple_counting_and_bool_not_numeric() -> None:
+    """JUnit 失败不得被重复计数三次；bool 不得冒充数值覆盖率。
+
+    缺陷 A（JUnit 三重计数）：同一个失败会同时出现在
+      <testsuites failures=1>（聚合）、<testsuite failures=1>（套件）、
+      <testcase><failure/>（用例）
+    三层，旧实现**三层各加一条 FAIL**。实测一个失败的 testcase 产出 3 条，
+    把 summary.total 从 1 膨胀到 3 —— pass_rate 与报告可信度直接受损。
+
+    修法：聚合级只在「聚合计数 > 逐层明细失败数」时单独报（真正的
+    aggregate/detail 不一致），不重复报同一事实。套件级与用例级保留
+    （语义不同：一个是「套件没跑干净」，一个是「具体用例失败」）。
+
+    缺陷 B（bool 冒充数值）：`isinstance(True, (int, float))` 为真（bool 是
+    int 的子类），于是 coverage_summary={"line": True} 通过校验，
+    报告里出现「line 覆盖率 = True」。必须显式排除 bool。
+    """
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = _P(td)
+        # --- 缺陷 A ---
+        xml = ("<?xml version=\"1.0\"?>\n"
+               "<testsuites failures=\"1\" errors=\"0\">\n"
+               "  <testsuite name=\"apb\" tests=\"1\" failures=\"1\">\n"
+               "    <testcase name=\"tc_fail\" classname=\"tb\">\n"
+               "      <failure message=\"boom\">trace</failure>\n"
+               "    </testcase>\n"
+               "  </testsuite>\n"
+               "</testsuites>\n")
+        f = tdp / "r.xml"
+        f.write_text(xml, encoding="utf-8")
+        d = call_tool("normalize_sim_result",
+                      {"module_name": "dut", "cocotb_results_json": str(f)})["data"]
+        total = d["summary"]["total"]
+        assert total <= 2, (
+            f"单个失败 testcase 不应产生 3 条失败记录（聚合重复计数）: "
+            f"total={total}, rules={[x['rule_id'] for x in d['failed_rules']]}")
+        # 聚合级 TESTSUITES_TOTAL 不应与逐层明细重复
+        assert "TESTSUITES_TOTAL" not in {x["rule_id"] for x in d["failed_rules"]}, d["failed_rules"]
+        # 用例级失败必须在（别为了去重把真实失败丢了）
+        assert any(x["rule_id"] == "tc_fail" for x in d["failed_rules"]), d["failed_rules"]
+
+        # --- 缺陷 B ---
+        log = tdp / "v.log"
+        log.write_text("== sim: apb ==\nPASS: apb ok\n", encoding="utf-8")
+        for bad in ({"line": True}, {"line": False}):
+            rr = call_tool("normalize_sim_result",
+                           {"module_name": "dut", "verilator_log_path": str(log),
+                            "coverage_summary": bad})
+            cov = (rr["data"] or {}).get("coverage_summary") or {}
+            assert "line" not in cov, f"bool 不应通过数值校验: {cov}"
+            assert "W014" in {x["code"] for x in rr.get("diagnostics", [])}, rr
+        # 合法数值仍必须保留
+        ok = call_tool("normalize_sim_result",
+                       {"module_name": "dut", "verilator_log_path": str(log),
+                        "coverage_summary": {"line": 50}})
+        assert (ok["data"] or {}).get("coverage_summary", {}).get("line") == 50, ok
+
+
 def test_sim_runner_fst_probe() -> None:
     print("coverage: sim_runner._fst_available probe")
     # Missing binary must cleanly return (False, reason)
@@ -854,6 +917,7 @@ def main() -> int:
     test_json_results_unnamed_entries_are_not_pass_evidence()
     test_check_lines_and_suite_summary_precedence()
     test_suite_level_fail_is_sticky_against_later_pass()
+    test_junit_no_triple_counting_and_bool_not_numeric()
     test_empty_report_cannot_claim_pass()
     test_summary_payloads_are_type_checked()
     test_suite_verification_works_without_expected_list()
