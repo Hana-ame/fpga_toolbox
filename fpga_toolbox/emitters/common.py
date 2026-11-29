@@ -30,7 +30,21 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Tuple
 
-SUPPORTED_MULTI_PROTOCOLS = ("apb", "axi4", "axi4_stream", "ahb_lite", "ddr3", "ddr4", "ddr5", "hbm", "pcie", "spi", "ethernet")
+# 有原生自检 TB 模板的协议全集。
+#
+# **这张表是 orchestrator 的过滤依据**（auto 检测路径用它判断"有没有模板"），
+# 因此必须与实际模板一一对应。审计指出的漂移确实存在且用户可见：
+# uart / i2c / wishbone 三个模板在 emitters/ 里都有实现、显式
+# `--protocol uart` 也能成功 emit，但它们曾不在这张表里 —— 于是 `auto`
+# （**默认行为**）检测到这三个协议后，orchestrator 判定"没有模板"并拒绝：
+#     the RTL's bus protocol(s) ['uart'] were detected but this emitter has
+#     no testbench template for them
+# 实测三个协议 auto 全失败、显式全成功。补入本表即修复。
+SUPPORTED_MULTI_PROTOCOLS = (
+    "apb", "axi4", "axi4_stream", "ahb_lite",
+    "ddr3", "ddr4", "ddr5", "hbm", "pcie", "spi", "ethernet",
+    "uart", "i2c", "wishbone",
+)
 
 # 各协议 testbench 模板**实际硬连**的端口。分类器只需若干个信号就能认出协议
 # （APB 只需 4 个），但 TB 模板会连全部 9 个 —— 若 RTL 缺其中任何一个（如 APB3
@@ -93,6 +107,14 @@ REQUIRED_TB_PORTS: Dict[str, Tuple[str, ...]] = {
         "pcie_rx_tvalid", "pcie_rx_tready", "pcie_rx_tdata", "pcie_rx_tlast",
         "pcie_link_up", "pcie_cfg_speed", "pcie_cfg_lanes",
     ),
+
+    # uart / i2c / wishbone 模板硬连的端口（与 emitters/{uart,i2c,wishbone}.py
+    # 里的 `_pm(iface, k, ...)` 键一一对应）。分类器本身对不完整接口已会拒绝，
+    # 这条是第二道防线：若将来分类器放宽，缺端口仍会在这里 fail-fast，而不是
+    # 生成 `.sda(sda)` 连到不存在端口的坏 TB（Verilator PINNOTFOUND）。
+    "uart": ("txd", "rxd"),
+    "i2c": ("scl", "sda"),
+    "wishbone": ("cyc", "stb", "we", "ack", "adr", "dat_w", "dat_r", "sel"),
 }
 
 

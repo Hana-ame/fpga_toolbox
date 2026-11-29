@@ -1762,6 +1762,7 @@ def main() -> int:
         test_suggest_mutations_coverage_driven(_tdp)
         test_suggest_mutations_all_ops_bidirectional()
         test_suggest_mutations_ops_filter_is_honoured()
+        test_all_emittable_protocols_work_through_auto_detection()
         test_suggest_mutations_coverage_path_in_schema()
     print("ALL test_protocol_emitter_coverage.py TESTS PASSED")
     return 0
@@ -2176,6 +2177,68 @@ def test_suggest_mutations_ops_filter_is_honoured():
         r3 = call_tool("suggest_mutations", {"rtl_file": str(rtl)})
         assert {"eq_neq", "neq_eq", "and_or", "or_and"} <= set(r3["data"]["by_op"]), \
             r3["data"]["by_op"]
+
+
+def test_all_emittable_protocols_work_through_auto_detection():
+    """`SUPPORTED_MULTI_PROTOCOLS` 必须与实际模板一一对应，auto 路径不能漏。
+
+    实测缺陷（协议注册表漂移，用户可见）：uart / i2c / wishbone 三个模板在
+    emitters/ 里都有实现、显式 `--protocol uart` 也能成功 emit，但它们**不在**
+    SUPPORTED_MULTI_PROTOCOLS 里。orchestrator 用该表判断「有没有模板」，于是
+    `auto`（**默认行为**）检测到这三个协议后拒绝：
+
+        the RTL's bus protocol(s) ['uart'] were detected but this emitter has
+        no testbench template for them
+
+    结果：显式指定成功、默认行为失败。本条锁三件事：
+      1) 每个 SUPPORTED 协议都有 REQUIRED_TB_PORTS 条目（元数据完整）
+      2) schema 的 protocol 枚举 == SUPPORTED + auto（无第三个真相源）
+      3) uart / i2c / wishbone 走 auto 能成功 emit（回归本缺陷）
+    """
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox import TOOL_REGISTRY
+    from fpga_toolbox.emitters.common import REQUIRED_TB_PORTS, SUPPORTED_MULTI_PROTOCOLS
+    from fpga_toolbox.registry import call_tool
+
+    sup = set(SUPPORTED_MULTI_PROTOCOLS)
+    # 1) 元数据完整
+    missing_ports = sorted(p for p in sup if p not in REQUIRED_TB_PORTS)
+    assert not missing_ports, f"协议缺 REQUIRED_TB_PORTS 条目: {missing_ports}"
+
+    # 2) schema 枚举必须与 SUPPORTED 完全一致（auto 除外）
+    enum = set((TOOL_REGISTRY["emit_testbench"]["inputSchema"]["properties"]
+                .get("protocol") or {}).get("enum") or [])
+    assert enum - sup == {"auto"}, f"schema 枚举多出未支持协议: {enum - sup - {'auto'}}"
+    assert sup - enum == set(), f"SUPPORTED 里有协议不在 schema 枚举: {sup - enum}"
+
+    # 3) auto 路径（默认行为）对三个曾经的漂移协议必须可用
+    rtls = {
+        "uart": ("module uart_dut(input logic clk, input logic rst_n,"
+                 " input logic uart_rxd, output logic uart_txd);\n"
+                 "  assign uart_txd = uart_rxd;\nendmodule\n"),
+        "i2c": ("module i2c_dut(input logic clk, input logic rst_n,"
+                " input logic i2c_scl, inout wire i2c_sda);\nendmodule\n"),
+        "wishbone": ("module wb_dut(input logic clk, input logic rst_n,"
+                     " input logic wb_cyc, wb_stb, wb_we,"
+                     " input logic [15:0] wb_adr, input logic [31:0] wb_dat_w,"
+                     " input logic [3:0] wb_sel, output logic wb_ack,"
+                     " output logic [31:0] wb_dat_r);\n"
+                     "  assign wb_ack = wb_cyc; assign wb_dat_r = 32'h0;\n"
+                     "endmodule\n"),
+    }
+    with tempfile.TemporaryDirectory() as td:
+        tdp = _P(td)
+        for proto, src in rtls.items():
+            f = tdp / f"{proto}.sv"
+            f.write_text(src, encoding="utf-8")
+            r = call_tool("emit_testbench", {
+                "rtl_file": str(f), "out_dir": str(tdp / f"auto_{proto}"),
+                "protocol": "auto"})
+            assert r["ok"], (
+                f"{proto} 走 auto 检测必须能 emit（曾因注册表漂移被拒绝）: "
+                f"{r.get('error')}")
 
 
 def test_suggest_mutations_coverage_path_in_schema():
