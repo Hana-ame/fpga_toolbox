@@ -227,6 +227,15 @@ def _check_layer4_function_coverage() -> Tuple[bool, str]:
                 continue
 
     total, covered, uncovered, skipped = 0, 0, [], []
+    # 行级覆盖率（**补充口径**，不是替代）：函数级只要求「函数体命中任意一行」，
+    # 一个 157 行的 emitter 只要被调用一次就算 100% —— 即使它生成的 TB 每条
+    # check 都失败。实测全仓函数级 = 100% 而行级只有 ~88%，中间 12% 的代码行
+    # 从未执行过。行级数字让这块盲区**可见**，但不设为硬门禁：很多行是
+    # 平台分支（Windows / 缺 EDA / 异常路径），在本机必然跑不到，强行要求会
+    # 制造大批假红。因此只在输出里报告，低于阈值时追加一行提示。
+    line_total = 0
+    line_covered = 0
+    worst_lines: List[Tuple[float, str]] = []
     for pf in py_files:
         tree = ast.parse(pf.read_text(encoding="utf-8"))
         hits = hits_by_file.get(pf, set())
@@ -242,14 +251,36 @@ def _check_layer4_function_coverage() -> Tuple[bool, str]:
                 covered += 1
             else:
                 uncovered.append(f"{pf.name}:{node.name}")
+            # 行级：只统计该函数**自身作用域内**的语句行（不含嵌套函数定义，
+            # 它们各自作为独立函数统计），避免重复计入。
+            stmt_lines = {
+                n.lineno for n in ast.walk(node)
+                if isinstance(n, ast.stmt)
+                and not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            if stmt_lines:
+                hit_n = len(stmt_lines & hits)
+                line_total += len(stmt_lines)
+                line_covered += hit_n
+                ratio = hit_n / len(stmt_lines)
+                worst_lines.append((ratio, f"{pf.name}:{node.name} ({hit_n}/{len(stmt_lines)})"))
     if uncovered:
         return False, f"Coverage {covered}/{total}; uncovered: {', '.join(uncovered[:8])}"
     note = ""
     if skipped:
         note = (f"; {len(skipped)} tool-gated function(s) excluded because their EDA "
                 f"binary is absent: {', '.join(skipped[:4])}")
+    line_pct = round(100.0 * line_covered / line_total, 1) if line_total else 0.0
+    worst_lines.sort()
+    low_note = ""
+    if line_pct < 95.0:
+        low_note = ("; lowest line-level: "
+                    + ", ".join(w[1] for w in worst_lines[:3])
+                    + " (line-level coverage is reported, not gated: platform/exception "
+                      "branches are unreachable here by design)")
     return True, (f"100.0% function coverage ({covered}/{total} functions across "
-                  f"{len(py_files)} modules){note}")
+                  f"{len(py_files)} modules); line-level {line_pct}% "
+                  f"({line_covered}/{line_total} statements){note}{low_note}")
 
 
 def _check_layer5_intent_and_docs() -> Tuple[bool, str]:

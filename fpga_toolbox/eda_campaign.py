@@ -794,7 +794,21 @@ def _parse_timing_table(txt: str) -> Dict[str, Optional[float]]:
             out["wns"] = floats[0]
         if len(floats) >= 2:
             out["tns"] = floats[1]
-        for tok in cols:
+        # Failing Endpoints 必须取**前两个浮点之后的**第一个整数列。
+        # 旧实现从 `cols` 头部扫第一个非负整数 —— 当 WNS/TNS 恰好是**整数**
+        # （Vivado 会输出 `0`、`1` 这种不带小数点的值）时，WNS 自己就被当成
+        # fep 取走了。实测：
+        #   "WNS 1, TNS 0.000, fep 7" -> fep 报成 1
+        #   "WNS 0, TNS 0.000, fep 5" -> fep 报成 0
+        # 后者尤其危险：真实有 5 个违例端点，却报 0 个 -> timing_clean 假通过。
+        # 正解：跳过已经归给 WNS/TNS 的前两个数值列，从其后再找整数。
+        _consumed = 0
+        for idx, tok in enumerate(cols):
+            if _consumed >= 2:
+                break
+            if _safe_float(tok) is not None:
+                _consumed += 1
+        for tok in cols[_consumed:]:
             iv = _to_int(tok) if tok.lstrip("-").isdigit() else None
             if iv is not None and iv >= 0:
                 out["failing_endpoints"] = iv

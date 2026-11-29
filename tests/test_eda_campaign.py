@@ -202,6 +202,50 @@ def test_aggregate_seed_medians_rejects_empty_runs() -> None:
     assert r2["data"]["n_runs"] == 5
     assert r2["data"]["lat_avg_median"] == 7
 
+def test_timing_table_integer_wns_does_not_eat_failing_endpoints() -> None:
+    """Vivado 表里 WNS/TNS 是**整数**时，不能被当成 failing_endpoints。
+
+    缺陷：旧实现从数据行**头部**扫第一个非负整数当 fep。Vivado 会输出不带
+    小数点的 `0` / `1` 作为 WNS，于是 WNS 自己被取走：
+
+        WNS=1, TNS=0.000, fep=7   -> fep 报成 1
+        WNS=0, TNS=0.000, fep=5   -> fep 报成 0   # 最危险：真实 5 个违例点报 0
+
+    后者直接让 require_timing_clean 假通过 —— 关键路径门禁失效。
+    """
+    import shutil
+    from fpga_toolbox.eda_campaign import _parse_timing_table
+
+    cases = [
+        # (表文本, 期望 wns, 期望 fep)
+        ("WNS(ns)  TNS(ns)  Failing Endpoints\n0  0.000  5\n", 0.0, 5),
+        ("WNS(ns)  TNS(ns)  Failing Endpoints\n1  0.000  7\n", 1.0, 7),
+        ("WNS(ns)  TNS(ns)  Failing Endpoints\n0  0  3\n", 0.0, 3),
+        # 小数/负数（原有正确路径）不得回归
+        ("WNS(ns)  TNS(ns)  Failing Endpoints\n0.500  0.000  0\n", 0.5, 0),
+        ("WNS(ns)  TNS(ns)  Failing Endpoints\n-0.123  -45.678  12\n", -0.123, 12),
+    ]
+    for txt, wns_exp, fep_exp in cases:
+        got = _parse_timing_table(txt)
+        assert got["wns"] == wns_exp, f"{txt!r}: wns {got['wns']} != {wns_exp}"
+        assert got["failing_endpoints"] == fep_exp, (
+            f"{txt!r}: fep {got['failing_endpoints']} != {fep_exp} "
+            "(整数 WNS 被误当成 fep)")
+
+    if shutil.which("yosys") is None:
+        return
+    # 端到端：整数 WNS + 真实违例端点必须让时序门禁失败
+    from fpga_toolbox.registry import call_tool
+    util = "| Slice LUTs | 100 | 0 | 10 |"
+    timing = ("WNS(ns)  TNS(ns)  Failing Endpoints\n"
+              "0  0.000  5\n")
+    r = call_tool("parse_vivado_qor", {"utilization_text": util,
+                                       "timing_text": timing,
+                                       "require_timing_clean": True})
+    assert r["ok"] is False, "5 个违例端点必须让 require_timing_clean 失败"
+    assert "E061" in {d.get("code") for d in r.get("diagnostics", [])}, r
+
+
 def test_clean_netlist_for_pt() -> None:
     raw_v = """
 module sub_cfg (input clk, output [1:0] q_a, output q_b);
@@ -671,6 +715,7 @@ if __name__ == "__main__":
     test_parse_uvm_log_and_medians()
     test_parse_dc_pt_qor_and_pitfalls()
     test_parse_dc_pt_qor_rejects_unparseable_text()
+    test_timing_table_integer_wns_does_not_eat_failing_endpoints()
     test_parse_yosys_stat_rejects_unparseable_text()
     test_parse_yosys_stat_real_report_still_passes()
     test_success_path_warnings_are_not_dropped()
