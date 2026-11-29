@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.16.1] — 纯 APB 契约不再被拒绝（emit_testbench 路由到原生 APB 生成器）
+
+P0「补齐 emit_testbench 契约路径的协议覆盖」首个落地项。
+
+### Fixed
+- **`emit_testbench` 契约路径此前无条件要求 AXI4-Lite boundary，纯 APB 寄存器
+  契约被直接拒绝**（实测复现 `Spec has no AXI4-Lite boundary`）：
+  - 契约 IR 本来就带 `boundary.apb`，`emitters/apb.py` 也早有已实测的原生 APB
+    测试台生成器 —— 拒绝是死胡同，而不是能力边界。
+  - 改为：契约只声明 APB boundary 时路由到原生 APB 生成器，产出 SV 测试台 +
+    Verilator 运行脚本。
+  - 两个前置条件缺一不可：必须有 `apb.port_map`；必须给了 `rtl_file`（`self_auditor`
+    的 A8 探针用无 `rtl_file` 的纯寄存器契约，锁「缺输入必须 fail-fast」这条护栏，
+    不能改判成 `ok=True`）。
+  - 实测：`apb-regfile-spec/v2` + 完整 APB4 端口 RTL 端到端 `ok=True`。
+
+### Changed
+- 版本号 `0.16.0` → `0.16.1`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.0] — 覆盖率驱动变异闭环（suggest_mutations 消费 coverage_gate）
 
 P0「打通覆盖率闭环」落地：`suggest_mutations` 此前只是注释里写的「覆盖率驱动变异的前半」
