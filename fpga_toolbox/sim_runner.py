@@ -40,6 +40,9 @@ def verify_suite_identities(log_text: str, expected_suites: List[str]) -> Dict[s
     """
     results: Dict[str, str] = {}
     summaries: Dict[str, str] = {}
+    # 收到过**套件级** `FAIL:` 汇总行的套件。只有这些套件禁止被后续 PASS
+    # 汇总行翻案；`[CHECK] status=FAIL` 明细不进入此集合。
+    summary_failed: set = set()
     current: Optional[str] = None
     # 真实 sim.sh 打印的 header 是 `== sim: <name> (top=<top>) ==`，套件名后可能
     # 带 (top=...) / (WAIT=...) 等参数。旧正则要求套件名后紧跟 `==`，对真实日志
@@ -58,6 +61,7 @@ def verify_suite_identities(log_text: str, expected_suites: List[str]) -> Dict[s
             # 汇总行重新证明通过）。
             results[current] = "STARTED"
             summaries.pop(current, None)
+            summary_failed.discard(current)
             continue
         if current:
             # 该套件自己的结束汇总行：以该行开头、且套件名匹配（或首词不是套件名
@@ -74,9 +78,22 @@ def verify_suite_identities(log_text: str, expected_suites: List[str]) -> Dict[s
             if m_sum:
                 verdict = m_sum.group(1)
                 summaries.setdefault(current, verdict)
+                # 套件级汇总行才是最终裁决。规则：**套件级 FAIL 是粘性的** ——
+                # 先出现 `FAIL: <suite> ...` 再出现 `PASS: <suite> ...` 时，
+                # 后面的 PASS 不能翻案（实测旧实现会翻，日志里写着 FAIL 却
+                # 报 all_verified=True，是静默通过）。
+                # 但要注意与「[CHECK] 明细 status=FAIL + 汇总 PASS」区分：
+                # 后者是逐事务明细，汇总行权威性更高，应判 PASS（缺陷 154/155
+                # 的既定口径，见 test_check_lines_and_suite_summary_precedence）。
+                # 两者差别就在「这一行本身是不是汇总行」—— 这里正是汇总行分支，
+                # 所以只需处理汇总行之间的粘性。
+                # 关键区分：**套件级汇总行**的 FAIL 才是粘性的；
+                # `[CHECK] status=FAIL` 这类明细行进的是下面的通用 FAIL 分支，
+                # 不算「套件级否决」，因此汇总 PASS 仍可覆盖它（缺陷 154/155）。
                 if verdict == "FAIL":
+                    summary_failed.add(current)
                     results[current] = "FAIL"
-                else:
+                elif current not in summary_failed:
                     results[current] = "PASS"
                 continue
             # 明确的失败信号（崩溃/断言痕迹，或套件级 FAIL 行）。CHECK 明细里

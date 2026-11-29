@@ -435,6 +435,40 @@ def test_json_results_unnamed_entries_are_not_pass_evidence() -> None:
         d5 = r5["data"]
         assert d5["overall_status"] == "PASS", d5
 
+def test_suite_level_fail_is_sticky_against_later_pass() -> None:
+    """套件级 `FAIL:` 汇总行不能被后续 `PASS:` 汇总行翻案。
+
+    实测缺陷：日志里先打印 `FAIL: apb ...` 再打印 `PASS: apb ...`（某些脚本
+    失败后仍打印成功汇总），旧实现让后到的 PASS 覆盖 FAIL ->
+    observed={'apb':'PASS'}、all_verified=True。日志明明写着 FAIL，工具报全绿，
+    是本项目要拦的静默通过。
+
+    必须与「[CHECK] 明细 status=FAIL + 套件汇总 PASS」区分开：后者按缺陷
+    154/155 的既定口径应判 PASS（明细不是套件级否决）。
+    """
+    print("coverage: suite-level FAIL is sticky against a later PASS summary")
+    from fpga_toolbox.sim_runner import verify_suite_identities
+
+    # 套件级 FAIL 后跟 PASS -> 必须仍判 FAIL
+    log = ("== sim: apb ==\n"
+           "FAIL: apb check failed\n"
+           "PASS: apb all checks passed\n")
+    r = verify_suite_identities(log, ["apb"])
+    assert r["observed"]["apb"] == "FAIL", r
+    assert r["all_verified"] is False, r
+
+    # 对照：CHECK 明细 FAIL + 套件汇总 PASS -> 判 PASS（汇总权威，缺陷 155）
+    log2 = ("== sim: apb (top=tb) ==\n"
+            "[CHECK] id=C1 | status=FAIL | exp=1 | got=2\n"
+            "PASS: apb all 8 checks passed\n")
+    r2 = verify_suite_identities(log2, ["apb"])
+    assert r2["observed"]["apb"] == "PASS", r2
+
+    # 干净 PASS 不受影响
+    r3 = verify_suite_identities("== sim: apb ==\nPASS: apb ok\n", ["apb"])
+    assert r3["observed"]["apb"] == "PASS" and r3["all_verified"] is True, r3
+
+
 def test_check_lines_and_suite_summary_precedence() -> None:
     """Defect 154/155: `[CHECK]` 明细行不能静默消失，也不能篡改套件结论。
 
@@ -812,6 +846,7 @@ def main() -> int:
     test_residual_and_suite_rerun_gates()
     test_json_results_unnamed_entries_are_not_pass_evidence()
     test_check_lines_and_suite_summary_precedence()
+    test_suite_level_fail_is_sticky_against_later_pass()
     test_empty_report_cannot_claim_pass()
     test_summary_payloads_are_type_checked()
     test_suite_verification_works_without_expected_list()
