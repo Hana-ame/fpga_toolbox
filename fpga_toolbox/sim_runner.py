@@ -571,7 +571,32 @@ def tool_run_sim(
         "log_files": logs,
     }
     if proc.returncode != 0:
-        return err_result("run_sim", f"Simulation exited with code {proc.returncode}.", data=data, diagnostics=[{"severity": "ERROR", "code": "E022", "path": suite, "message": data["stderr_tail"][:300] or "non-zero exit"}])
+        # cocotb 后端的 `make` 失败时，给可操作的指引而不是裸的 exit code。
+        # 缺陷 88 的后半段：Makefile 类型检测能拦住 `bash Makefile`（127），
+        # 但 cocotb 装好之后 run_sim 会真的去 `make -C <dir> SIM=verilator`，
+        # 一旦 Makefile 本身不可构建（缺 targets / 缺 VERILOG_SOURCES），make 报
+        # "No targets. Stop." 这类构建期错误，返回值里只剩
+        # "Simulation exited with code 2."—— 用户依然不知道该往哪查。
+        # 这里识别 cocotb/make 失败，补上和「工具链缺失」分支同一套 actionable hint。
+        err_msg = f"Simulation exited with code {proc.returncode}."
+        extra_diag: Optional[str] = None
+        if backend == "cocotb":
+            _make_fail = ("no targets" in combined.lower()
+                          or "*** " in combined
+                          or "no rule to make target" in combined.lower())
+            if _make_fail:
+                err_msg = (
+                    f"cocotb Makefile build failed (exit {proc.returncode}). "
+                    f"{script_p.name} does not define a buildable target. "
+                    "This is a cocotb Makefile - run it with make, e.g. "
+                    "`make -C <dir> SIM=verilator`; run_sim does exactly that for you. "
+                    "The Makefile must set VERILOG_SOURCES / TOPLEVEL / MODULE (the "
+                    "one produced by `emit_testbench --spec-path` does). "
+                    "To capture a waveform add VERILATOR_TRACE=1 (the generated "
+                    "Makefile already sets COCOTB_PLUSARGS=+WAVE)."
+                )
+                extra_diag = "cocotb Makefile is not buildable (missing targets/sources)."
+        return err_result("run_sim", err_msg, data=data, diagnostics=[{"severity": "ERROR", "code": "E022", "path": suite, "message": extra_diag or (data["stderr_tail"][:300] or "non-zero exit")}])
     if identity and not identity["all_verified"]:
         return err_result(
             "run_sim",
