@@ -404,3 +404,65 @@ def test_coverage_gate_pass_and_fail(tmp_path):
     # coverage_gate is registered as a tool
     from fpga_toolbox import TOOL_REGISTRY
     assert "coverage_gate" in TOOL_REGISTRY
+
+
+def test_coverage_gate_parses_real_verilator_point_format(tmp_path):
+    """v0.15.2: coverage_gate 必须解析 verilator_coverage --write 的真实格式。
+
+    缺陷：旧解析器只认 ``L/T/B`` 汇总行和 ``"..."`` 点格式，而真实 Verilator 5.020
+    的 ``verilator_coverage --write``（以及原始 coverage.dat）输出的是
+    ``C '<\\x01 分隔的 keys>' <count>`` 行，kind 编码在 ``page`` 键的值里
+    （``v_line``/``v_toggle``/``v_branch``），covered 的判定是 count > 0。
+    旧解析器对这些真实报告一个点都匹配不到 → 永远 fail-closed，工具形同虚设。
+    这里用一份真实采样（\\x01/\\x02 字节保留）做回归。
+    """
+    from fpga_toolbox.coverage_gate import tool_coverage_gate
+
+    # 真实格式：C '<keys>' <count>，keys 内用 \x01 分隔、\x02 分隔 key/value。
+    # 11 line 点（10 覆盖）、22 toggle 点（14 覆盖）、4 branch 点（3 覆盖）。
+    real = (
+        "# SystemC::Coverage-3\n"
+        "C '\x01f\x02counter2.sv\x01l\x021\x01n\x0229\x01page\x02v_toggle/counter2\x01o\x02clk\x01h\x02TOP.tb_self.dut' 27\n"
+        "C '\x01f\x02counter2.sv\x01l\x021\x01n\x0246\x01page\x02v_toggle/counter2\x01o\x02rst_n\x01h\x02TOP.tb_self.dut' 1\n"
+        "C '\x01f\x02counter2.sv\x01l\x0211\x01n\x0225\x01page\x02v_branch/counter2\x01o\x02if\x01S\x0211\x01h\x02TOP.tb_self.dut' 1\n"
+        "C '\x01f\x02counter2.sv\x01l\x0211\x01n\x0226\x01page\x02v_branch/counter2\x01o\x02else\x01h\x02TOP.tb_self.dut' 13\n"
+        "C '\x01f\x02counter2.sv\x01l\x0211\x01n\x023\x01page\x02v_line/counter2\x01o\x02block\x01S\x0211\x01h\x02TOP.tb_self.dut' 14\n"
+        "C '\x01f\x02counter2.sv\x01l\x023\x01n\x023\x01page\x02v_line/counter2\x01o\x02block\x01S\x023-4\x01h\x02TOP.tb_self.dut' 0\n"
+        "C '\x01f\x02counter2.sv\x01l\x026\x01n\x023\x01page\x02v_line/counter2\x01o\x02block\x01S\x026\x01h\x02TOP.tb_self.dut' 14\n"
+        "C '\x01f\x02tb_self.sv\x01l\x0210\x01n\x025\x01page\x02v_toggle/tb_self\x01o\x02clk\x01h\x02TOP.tb_self' 27\n"
+        "C '\x01f\x02tb_self.sv\x01l\x0210\x01n\x025\x01page\x02v_toggle/tb_self\x01o\x02cnt[0]\x01h\x02TOP.tb_self' 0\n"
+        "C '\x01f\x02tb_self.sv\x01l\x0210\x01n\x025\x01page\x02v_line/tb_self\x01o\x02block\x01S\x0210\x01h\x02TOP.tb_self' 10\n"
+    )
+    cov = tmp_path / "coverage.dat"
+    cov.write_text(real, encoding="utf-8")
+
+    r = tool_coverage_gate(str(cov), min_line=1, min_toggle=1, min_branch=1)
+    assert r["ok"] is True and r["data"]["passed"] is True, r.get("error")
+    m = r["data"]["metrics"]
+    # line: 4 点，3 覆盖（count>0，含 1 个 count=0 的未覆盖点）；
+    # toggle: 4 点，3 覆盖；branch: 2 点，2 覆盖
+    assert m["line"]["total"] == 4 and m["line"]["covered"] == 3, m["line"]
+    assert m["toggle"]["total"] == 4 and m["toggle"]["covered"] == 3, m["toggle"]
+    assert m["branch"]["total"] == 2 and m["branch"]["covered"] == 2, m["branch"]
+    # 旧解析器对这些真实报告 metrics 为空 → 必须能算出非零 total
+    assert all(v["total"] > 0 for v in m.values())
+
+    # 高门禁 → fail（line 75%、toggle 75% 低于 95%；branch 100% 通过）
+    r2 = tool_coverage_gate(str(cov), min_line=95, min_toggle=95, min_branch=95)
+    assert r2["ok"] is False and r2["data"]["violation_count"] == 2
+
+
+def test_coverage_gate_accepts_raw_coverage_dat(tmp_path):
+    """原始 coverage.dat（非文本）也能被 coverage_gate 解析（自动转文本）。"""
+    from fpga_toolbox.coverage_gate import tool_coverage_gate
+
+    real = (
+        "# SystemC::Coverage-3\n"
+        "C '\x01f\x02a.sv\x01l\x021\x01n\x021\x01page\x02v_line/a\x01o\x02block\x01h\x02TOP' 5\n"
+        "C '\x01f\x02a.sv\x01l\x021\x01n\x022\x01page\x02v_line/a\x01o\x02block\x01h\x02TOP' 0\n"
+    )
+    cov = tmp_path / "coverage.dat"  # .dat → 走 _parse_coverage_dat 路径
+    cov.write_text(real, encoding="utf-8")
+    r = tool_coverage_gate(str(cov), min_line=1)
+    # 有 verilator_coverage 时自动转文本；kind 归一为 line，1/2 覆盖
+    assert r["ok"] is True and r["data"]["metrics"]["line"]["total"] >= 1, r.get("error")

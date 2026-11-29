@@ -150,7 +150,10 @@ module tb_{mod}_axi4_stream;
         $display("[CHECK] id=AXIS_TIMEOUT | cat=handshake | beat=%0d | exp=TREADY within 1000 cycles | got=never asserted | status=FAIL", idx);
         errs++;
         {p['tvalid']} = 0;
-        disable axis_send_beat;
+        // task automatic 里用 return 提前退出；不能写 `disable <task 名>`
+        // —— disable 只作用于具名 begin 块，对 task 名非法（Verilator:
+        //    "disable isn't underneath a begin with name"）。
+        return;
       end
       @(posedge {clk}); #1;
     end

@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.15.2] — coverage_gate 解析真实 Verilator 点格式 + axi4_stream 非法 disable
+
+### Fixed
+- **`coverage_gate` 此前无法解析任何真实 Verilator 覆盖率报告**（fail-closed 到形同虚设）：
+  - 旧解析器只认 `L/T/B` 汇总行和 `"..."` 点格式，但真实 Verilator 5.020 的
+    `verilator_coverage --write`（及原始 `coverage.dat`）输出的是 `C '<\x01 分隔 keys>' <count>` 行。
+  - kind 编码在 `page` 键的值里（`v_line`/`v_toggle`/`v_branch`），covered 判定是 count > 0 —— 与
+    `verilator_coverage --annotate` 一致（同样数据它报 "2/17"）。
+  - 旧解析器对这些真实报告一个点都匹配不到 → `metrics` 恒为空 → 永远报 "Cannot parse"。
+  - 新增 `_QUOTE_POINT_RE`/`_PAGE_KIND_RE` 解析 `C '...'` 点格式；三指标（line/toggle/branch）各按自身点归一。
+  - 原始 `coverage.dat` 与 `--write` 文本两种路径都已验证（用真实 5.020 采样端到端跑通）。
+- **`axi4_stream` 模板 emit 非法 `disable <task 名>`**，导致整模板编译不过：
+  - 超时分支写 `disable axis_send_beat;`，但 disable 只作用于具名 begin 块，对 task 名非法
+    —— Verilator 报 "disable isn't underneath a begin with name: 'axis_send_beat'"。
+  - 卡死 DUT 的超时路径反而跑不起来（模板根本编译不过）。
+  - 改为 `task automatic` 内合法的 `return;`。改后真实 Verilator 端到端跑通（good PASS、stuck FAIL）。
+
+### Tests
+- 新增 `test_coverage_gate_parses_real_verilator_point_format`：用保留 `\x01`/`\x02` 字节的真实采样，断言三指标各自的 total/covered。
+- 新增 `test_coverage_gate_accepts_raw_coverage_dat`：原始 `.dat` 路径（自动转文本）也能解析。
+- 新增 `test_axi4_stream_no_illegal_disable`：不依赖 Verilator 的结构断言，拦 `disable <task 名>` 并确认超时路径用 `return`。
+
+### Changed
+- 版本号 `0.15.1` → `0.15.2`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.15.1] — run_sim cocotb make 失败可操作指引 + 版本号一致性
 
 ### Fixed

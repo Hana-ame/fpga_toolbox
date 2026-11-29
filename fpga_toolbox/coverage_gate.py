@@ -5,10 +5,12 @@ Closes the v0.9.0 roadmap item "Verilator --coverage 结果解析与最低覆盖
 Parses Verilator coverage output and fails the run if line/toggle/branch coverage
 falls below a configured floor. Two input paths:
 
-  * **Binary** ``coverage.dat`` -- converted via ``verilator_coverage`` first
-    (part of the Verilator distribution).
-  * **Text** report that ``verilator_coverage`` writes (the ``info/cov`` format:
-    ``# SystemC::Coverage-N`` header + ``L``/``T``/``B`` summary lines).
+  * **Raw** ``coverage.dat`` (and the ``verilator_coverage --write`` text form of
+    it) -- both use the ``C '<\\x01-separated keys>' <count>`` point format, where
+    the metric kind is the value of the ``page`` key (``v_line``/``v_toggle``/
+    ``v_branch``) and a point is covered iff count > 0.
+  * **Summary** report with ``# SystemC::Coverage-N`` header + ``L``/``T``/``B``
+    covered/total lines.
 
 Zero hard dependency: importing never requires Verilator; it is probed at run
 time. Fail-closed -- a missing/unparsable coverage artifact is an error, never
@@ -25,27 +27,62 @@ from typing import Any, Dict, List, Optional
 from .core.types import err_result, ok_result
 
 
+# Real ``verilator_coverage`` output uses two distinct shapes:
+
+#   (1) The point format written by ``verilator_coverage --write`` (and the same
+#       shape the raw ``coverage.dat`` uses once read):
+#         # SystemC::Coverage-3
+#         C '\x01f\x02<file>\x01l\x02<line>\x01n\x02<num>\x01page\x02v_<kind>/<...>' <count>
+#       Keys are separated by \x01 and key/value by \x02 (these are the raw
+#       ``coverage.dat`` bytes). The kind (line/toggle/branch) is the value of
+#       the ``page`` key, i.e. ``v_line`` / ``v_toggle`` / ``v_branch``, and a
+#       point is covered iff its count > 0.
+#   (2) The annotated / summary format:
+#         L <covered> <total>   (line),   T ... (toggle),   B ... (branch)
+_QUOTE_POINT_RE = re.compile(r"^C\s+'([^']*)'\s+(\d+)")
+_PAGE_KIND_RE = re.compile(r"\bv_(line|toggle|branch)\b")
 _POINT_RE = re.compile(r'^"([^"]*)"\s+(\d+)\s+(\d+)(?:\s+(\d+))?')
 _SUMMARY_RE = re.compile(r"^([LTB])\s+(\d+)\s+(\d+)")
 
 
 def _parse_coverage_text(text: str) -> Dict[str, Dict[str, int]]:
-    """Parse a Verilator coverage text report into per-type counts."""
+    """Parse a Verilator coverage text report into per-type covered/total counts.
+
+    Handles both the point format (``C '...' count``, the only thing
+    ``verilator_coverage --write`` emits on real Verilator) and the summary
+    format (``L/T/B covered total``). For the point format the kind comes from
+    the ``page`` key (``v_<kind>``) and a point counts as covered iff count > 0 -- the
+    same rule ``verilator_coverage --annotate`` uses (it reported "2/17" points
+    for a 5.020 report whose ``--write`` output is all ``C '...'`` lines).
+    """
     result: Dict[str, Dict[str, int]] = {}
     for line in text.splitlines():
         line = line.strip()
-        m = _POINT_RE.match(line)
-        if m:
-            bucket = result.setdefault("line", {"covered": 0, "total": 0})
-            bucket["total"] += int(m.group(3))
-            bucket["covered"] += int(m.group(2))
-            continue
+        # Summary shape: "L 12 20" / "T ..." / "B ..."
         m2 = _SUMMARY_RE.match(line)
         if m2:
             kind = {"L": "line", "T": "toggle", "B": "branch"}[m2.group(1)]
             bucket = result.setdefault(kind, {"covered": 0, "total": 0})
             bucket["covered"] = int(m2.group(2))
             bucket["total"] = int(m2.group(3))
+            continue
+        # Point shape: C '...page\x02v_line...' <count>
+        m = _QUOTE_POINT_RE.match(line)
+        if m:
+            keys, count = m.group(1), int(m.group(2))
+            km = _PAGE_KIND_RE.search(keys)
+            kind = km.group(1) if km else "line"
+            bucket = result.setdefault(kind, {"covered": 0, "total": 0})
+            bucket["total"] += 1
+            if count > 0:
+                bucket["covered"] += 1
+            continue
+        # Legacy double-quoted point shape (kept for older report layouts)
+        m = _POINT_RE.match(line)
+        if m:
+            bucket = result.setdefault("line", {"covered": 0, "total": 0})
+            bucket["total"] += int(m.group(3))
+            bucket["covered"] += int(m.group(2))
     return result
 
 

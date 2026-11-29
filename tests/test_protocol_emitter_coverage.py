@@ -1437,6 +1437,44 @@ endmodule
         assert rb["ok"] is False, "direction mismatch must be rejected before emit"
         assert "tready" in (rb.get("error") or "").lower(), rb.get("error")
 
+
+def test_axi4_stream_no_illegal_disable(tmp_path):
+    """v0.15.2: axi4_stream 模板不得 emit 非法的 `disable <task 名>`。
+
+    缺陷：超时分支写了 `disable axis_send_beat;`，但 disable 只作用于具名 begin
+    块，对 task 名非法 —— Verilator 直接报
+    "disable isn't underneath a begin with name: 'axis_send_beat'"，
+    整个模板编译不过（卡死 DUT 的超时路径反而跑不起来）。
+    task automatic 内必须用 `return;`。这条不依赖 Verilator，纯结构断言。
+    """
+    good = """
+module axs_fifo (
+  input  logic aclk, input  logic aresetn,
+  input  logic [7:0] s_axis_tdata, input  logic s_axis_tvalid,
+  output logic s_axis_tready, input  logic s_axis_tlast,
+  input  logic [0:0] s_axis_tkeep,
+  output logic [7:0] m_axis_tdata, output logic m_axis_tvalid,
+  input  logic m_axis_tready, output logic m_axis_tlast,
+  output logic [0:0] m_axis_tkeep
+);
+  assign m_axis_tdata = s_axis_tdata; assign m_axis_tvalid = s_axis_tvalid;
+  assign s_axis_tready = m_axis_tready; assign m_axis_tlast = s_axis_tlast;
+  assign m_axis_tkeep = s_axis_tkeep;
+endmodule
+"""
+    dut = tmp_path / "axs_fifo.sv"
+    dut.write_text(good, encoding="utf-8")
+    r = call_tool("emit_testbench", {
+        "rtl_file": str(dut), "out_dir": str(tmp_path / "out"),
+        "protocol": "axi4_stream"})
+    assert r["ok"], str(r.get("error"))[:300]
+    txt = Path(r["data"]["artifacts"]["sv_testbench"]).read_text(encoding="utf-8")
+    # 不允许 disable 指向 task 名（task automatic 内提前退出要用 return）
+    assert "disable axis_send_beat" not in txt, (
+        "模板 emit 了非法的 `disable <task 名>`；task automatic 内应用 return")
+    # 超时路径确实有提前退出
+    assert "return;" in txt
+
 def test_ddr5_spi_ethernet_templates_run_and_detect_faults() -> None:
     """新增的 ddr5 / spi / ethernet 三个模板：真实跑通 + 能抓住真实故障。
 
