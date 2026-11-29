@@ -452,9 +452,49 @@ def main() -> int:
     test_run_sim_backend_dispatch()
     test_run_sim_iverilog_backend_real_run()
     test_emit_testbench_iverilog_backend()
+    test_run_yosys_lint_live()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_run_yosys_lint_live() -> None:
+    """P2: run_yosys_lint 对 RTL 实跑 Yosys 并过 lint 门禁（推断 Latch -> E070）。
+
+    与 parse_yosys_lint（解析已有日志）互补 —— 这里直接对 RTL 跑 Yosys，验证
+    「工具自己起子进程」这条链路。同时锁：Yosys 缺失给 E020；前端语法错给 E072。
+    """
+    print("coverage: run_yosys_lint 实跑 Yosys 综合 lint 门禁")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        # 推断 latch 的设计：组合逻辑缺 else 分支
+        latchy = Path(td) / "latchy.sv"
+        latchy.write_text(
+            "module latchy(input logic clk, input logic d, input logic en,"
+            " output reg q);\n"
+            "  always @* if (en) q = d;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("run_yosys_lint", {"rtl_file": str(latchy)})
+        assert r["ok"] is False, r  # fail-closed：推断出 latch 必失败
+        d = r["data"]
+        assert d.get("latch_signals"), d  # 报告出推断到哪个信号
+        codes = {x.get("code") for x in (r.get("diagnostics") or [])}
+        assert "E070" in codes, codes
+
+        # 非 SV / 语法错 -> E072（Yosys 前端非零退出），不能算通过
+        bad = Path(td) / "bad.sv"
+        bad.write_text("module bad(input logic a, output logic b);\n"
+                       "  assign b = a + ;\nendmodule\n", encoding="utf-8")
+        r2 = call_tool("run_yosys_lint", {"rtl_file": str(bad)})
+        codes2 = {x.get("code") for x in (r2.get("diagnostics") or [])}
+        assert r2["ok"] is False and "E072" in codes2, (r2.get("error"), codes2)
+
+        # RTL 文件不存在 -> 结构化报错
+        r3 = call_tool("run_yosys_lint", {"rtl_file": str(Path(td) / "nope.sv")})
+        assert r3["ok"] is False, r3

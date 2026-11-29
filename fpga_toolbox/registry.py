@@ -15,6 +15,7 @@ from .eda_campaign import (
     tool_parse_vivado_qor,
     tool_parse_yosys_lint,
     tool_parse_yosys_stat,
+    tool_run_yosys_lint,
 )
 from .iface_extractor import tool_extract_interfaces
 from .coverage_gate import tool_coverage_gate
@@ -275,6 +276,20 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "log_path": {"type": "string", "description": "Path to the Yosys synthesis log file."},
             },
             "required": [],
+            "additionalProperties": False
+        },
+    },
+    "run_yosys_lint": {
+        "fn": tool_run_yosys_lint,
+        "description": "Run Yosys synthesis on an RTL file (read_verilog -sv + hierarchy + proc + opt + stat + check) and enforce the synthesizability lint gate: inferred latches (E070) and combinational loops (E071) reject; a Yosys front-end error also rejects (E072). Requires Yosys on PATH.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rtl_file": {"type": "string", "description": "Path to the RTL (.v/.sv) file to synthesize and lint."},
+                "timeout": {"type": "integer", "description": "Seconds before the Yosys run is treated as timed out (default 120)."},
+                "top": {"type": "string", "description": "Optional top module name; if omitted Yosys auto-infers the hierarchy."},
+            },
+            "required": ["rtl_file"],
             "additionalProperties": False
         },
     },

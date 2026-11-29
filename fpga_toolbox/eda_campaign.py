@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 import statistics
+from shlex import quote as shlex_quote
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -1240,6 +1242,69 @@ def tool_parse_yosys_lint(
         "diagnostics": res.get("diagnostics") or [],
         "error": res.get("error"),
     }
+
+
+def tool_run_yosys_lint(
+    rtl_file: str,
+    timeout: int = 120,
+    top: str = "",
+) -> Dict[str, Any]:
+    """对 RTL 跑 Yosys 综合（含 latch/组合环检测）并过 lint 门禁。
+
+    P2「可综合性与 Lint 门禁」的**可执行**侧：不止解析日志，直接对 RTL 跑
+    ``yosys -p 'read_verilog -sv ...; hierarchy -check; proc; opt; stat; check'``，
+    再用 parse_yosys_lint 判定。推断出 Latch（E070）或组合环（E071）即 fail-closed。
+
+    ``top`` 可选 —— 给了就 ``hierarchy -top``；不给则由 Yosys 自动推断顶层。
+    需要本机装 Yosys（``shutil.which('yosys')``），缺失给 E020 指明。
+    """
+    import shutil as _sh
+    if _sh.which("yosys") is None:
+        return err_result(
+            "run_yosys_lint",
+            "Yosys is not installed (or not on PATH); it is required to run the "
+            "synthesis lint gate.",
+            diagnostics=[{"severity": "ERROR", "code": "E020", "path": "eda_env.yosys",
+                          "message": "yosys not found on PATH"}],
+        )
+    p = Path(rtl_file)
+    if not p.is_file():
+        return err_result("run_yosys_lint", f"RTL file not found: {rtl_file}")
+
+    import subprocess
+    top_cmd = f"hierarchy -check -top {top};" if top else "hierarchy -check;"
+    script = (f"read_verilog -sv {shlex_quote(str(p))}; "
+              f"{top_cmd} proc; opt; stat; check")
+    try:
+        proc = subprocess.run(
+            ["yosys", "-p", script],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return err_result(
+            "run_yosys_lint",
+            f"Yosys synthesis lint timed out after {timeout}s.",
+            diagnostics=[{"severity": "ERROR", "code": "E052",
+                          "path": "yosys.lint", "message": "yosys run timed out"}],
+        )
+    log = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    res = parse_yosys_lint(log)
+    data = res.get("data") or {}
+    data["yosys_returncode"] = proc.returncode
+    # 合成前端报错（语法错等）也要 fail-closed —— 那是「没综合成」，不能算通过。
+    if proc.returncode != 0 and res.get("ok"):
+        return err_result(
+            "run_yosys_lint",
+            f"Yosys exited {proc.returncode} (synthesis front-end error); see log.",
+            diagnostics=list(res.get("diagnostics") or []) + [{
+                "severity": "ERROR", "code": "E072", "path": "yosys.lint",
+                "message": f"Yosys exited non-zero ({proc.returncode}).",
+            }],
+            data=data,
+        )
+    out = dict(res)
+    out["data"] = data
+    return out
 
 
 def tool_aggregate_seed_medians(runs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:

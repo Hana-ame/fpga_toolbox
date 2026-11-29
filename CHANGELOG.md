@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.16.8] — run_yosys_lint 可执行综合 lint（第 24 个工具）
+
+P2「可综合性与 Lint 门禁」可执行侧：parse_yosys_lint 只解析已有日志，现在
+`run_yosys_lint` 直接对 RTL 跑 Yosys 综合并过 lint 门禁。
+
+### Added
+- **新工具 `run_yosys_lint`**（第 24 个）：对 RTL 跑
+  `yosys -p 'read_verilog -sv ...; hierarchy [-top]; proc; opt; stat; check'`
+  再用 parse_yosys_lint 判定。
+  - 推断出 Latch -> E070；组合环 -> E071（与 parse_yosys_lint 同码）。
+  - Yosys 前端非零退出（语法/结构错，没综合成）-> E072，不能算「综合干净」通过。
+  - 超时 -> E052。Yosys 不在 PATH -> E020 指明缺什么。
+  - `top` 可选（给了走 `hierarchy -top`，不给由 Yosys 自动推断）。
+- `eda_campaign.py`：`tool_run_yosys_lint`（用 `shlex.quote` 安全传 RTL 路径，
+  防止路径里的空格/元字符破坏 Yosys 命令行）。
+- `registry.py`：注册为第 24 个工具。
+- 测试：`test_run_yosys_lint_live` 锁推断 Latch -> E070、语法错 -> E072、
+  RTL 文件不存在 -> 结构化报错三路径（装了 Yosys 才跑，否则跳过）。
+
+### Changed
+- 版本号 `0.16.7` → `0.16.8`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.7] — Yosys 综合 Lint 门禁（拦截推断 Latch 与组合环）
 
 P2「可综合性与 Lint 门禁」落地：解析 Yosys 综合日志，拦截「仿真通过但综合后行为
