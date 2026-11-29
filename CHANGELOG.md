@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.15.0] — iface_extractor 检测 uart/i2c/wishbone
+
+### Added
+- **`iface_extractor` 新增 `_UART_PATS`/`_I2C_PATS`/`_WB_PATS` 正则模式表**，接入 `CANONICAL_INTERFACES` 自动绑定：
+  - `emit_testbench` 支持 uart/i2c/wishbone 协议，但 `iface_extractor` 不识别这三个协议的端口模式 → 无法自动检测这些 DUT 的接口。
+  - 新增三个协议的正则模式表，接入 `CANONICAL_INTERFACES` 自动绑定。
+
+### Changed
+- 版本号 `0.14.0` → `0.15.0`（`pyproject.toml`）。
+
 ## [0.14.0] — 覆盖率门禁测试（coverage_gate 回归防护）
 
 ### Tests
