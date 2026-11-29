@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.16.0] — 覆盖率驱动变异闭环（suggest_mutations 消费 coverage_gate）
+
+P0「打通覆盖率闭环」落地：`suggest_mutations` 此前只是注释里写的「覆盖率驱动变异的前半」
+——纯正则扫 RTL 算子，从不消费 `coverage_gate` 解析出的覆盖率数据。现在接成闭环。
+
+### Added
+- **`coverage_gate.extract_covered_lines(coverage_path)`**：per-line 解析覆盖率报告，
+  返回 `{file: {covered_line_numbers}}`。只认 `v_line` 点（toggle/branch 点复用 `l` 键做
+  自己的锚定，语义不同）。原始 `coverage.dat`（`\x01` 分隔 key、`\x02` 分隔 key/value）
+  经 `verilator_coverage --write` 转文本后解析；已是文本报告则直接解析。fail-soft：解析
+  不出返回空映射（调用方退化为「无覆盖数据」）。
+- **`suggest_mutations(coverage_path=...)` 覆盖率驱动模式**：只对**已覆盖**行生成变异
+  —— 死代码上的变异永远不会被任何用例逃逸（杀死），纯属浪费回归预算。未覆盖的含算子行
+  作为 `uncovered_hotspots` 反馈给 Agent 补用例。
+- `coverage_driven` 标志 + `coverage_note`：无该文件覆盖数据时退化为旧行为并显式说明
+  （不静默当成已过滤）。
+- `coverage_path` 暴露在 registry schema（否则 MCP/CLI 调用方传不进来）。
+
+### Fixed
+- **零覆盖文件必须仍激活覆盖率驱动模式**：一个被仿真过但完全没执行到的文件（覆盖率 0%）
+  在 `extract_covered_lines` 返回里是 `{file: set()}`。若用 set 的 truthiness 判断，`set()`
+  是 falsy，会误判成「没有覆盖数据」从而把变异泄漏到所有行——恰恰是覆盖率驱动要拦掉的情形。
+  改用 key 存在性判断（`file_name in per_file`）。
+
+### Tests
+- 新增 `test_suggest_mutations_coverage_driven`：锁三件事——覆盖率驱动只保留覆盖行变异、
+  未覆盖热点反馈、零覆盖文件仍激活模式。
+- 新增 `test_suggest_mutations_coverage_path_in_schema`：`coverage_path` 必须暴露在 schema。
+
+### Changed
+- 版本号 `0.15.5` → `0.16.0`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.15.5] — ahb_lite 模板结构断言（最后一个 emit+lint 盲区补防）
 
 ### Tests
