@@ -96,6 +96,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "out_dir": {"type": "string", "description": "Output directory for the generated wrapper/SVA/bind/cocotb artifacts."},
                 "rtl_file": {"type": "string", "description": "Optional RTL file of the DUT to compile against. Required when `protocol` is set."},
                 "protocol": {"type": "string", "enum": ["auto", "apb", "axi4", "axi4_stream", "ahb_lite", "ddr3", "ddr4", "ddr5", "hbm", "pcie", "spi", "ethernet", "uart", "i2c", "wishbone"], "description": "Emit a native multi-bus self-checking testbench for this protocol instead of the AXI4-Lite contract path. 'auto' picks the first supported interface found in rtl_file."},
+                "backend": {"type": "string", "enum": ["verilator", "iverilog"], "description": "Simulation backend for the emitted run script. Default 'verilator'. 'iverilog' emits a script invoking iverilog+vvp with -g2012 (SystemVerilog), needing only the open-source Icarus toolchain."},
             },
             "required": ["out_dir"],
             "additionalProperties": False

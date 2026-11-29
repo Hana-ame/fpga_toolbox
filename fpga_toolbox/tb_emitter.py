@@ -591,13 +591,15 @@ def tool_emit_testbench(
     out_dir: str = "",
     rtl_file: Optional[str] = None,
     protocol: Optional[str] = None,
+    backend: str = "verilator",
 ) -> Dict[str, Any]:
     if protocol is not None:
         if not rtl_file:
             return err_result("emit_testbench", "rtl_file is required when protocol is specified.")
         from .protocol_tb_emitter import emit_protocol_testbench
 
-        return emit_protocol_testbench(rtl_file=rtl_file, out_dir=out_dir, protocol=protocol)
+        return emit_protocol_testbench(rtl_file=rtl_file, out_dir=out_dir,
+                                       protocol=protocol, backend=backend)
     sp = Path(spec_path)
     if not sp.is_file():
         return err_result("emit_testbench", f"Spec not found: {spec_path}")

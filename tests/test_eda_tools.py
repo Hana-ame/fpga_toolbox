@@ -359,6 +359,50 @@ def test_run_sim_iverilog_backend_real_run() -> None:
         assert r["data"].get("log_files"), r["data"].keys()
 
 
+def test_emit_testbench_iverilog_backend() -> None:
+    """P1: emit_testbench backend=iverilog 必须产 -g2012 运行脚本。
+
+    缺陷：emit_testbench 此前只产 Verilator 脚本（run_*.sh 里 VLT=verilator），
+    run_sim backend=iverilog 无产物可跑。新加 _emit_icarus_script：产 iverilog+vvp
+    脚本，**必须带 -g2012**（协议模板是 SystemVerilog，Icarus 默认 Verilog-2005
+    解析会报 "Net data type requires SystemVerilog"，实测 APB 从机 emit ok=True
+    但 iverilog rc!=0）。这里用 slang/iverilog 均未装时可跳过的守卫，装了才跑。
+    """
+    print("coverage: emit_testbench iverilog backend emits -g2012 script")
+    if not (shutil.which("iverilog") and shutil.which("vvp")):
+        print("  (skipped: iverilog not installed)")
+        return
+    import subprocess
+    with tempfile.TemporaryDirectory() as td:
+        rtl = Path(td) / "dut_iv.sv"
+        # 最小合法 APB4 从机（含 pstrb，否则 emit 会报缺端口）
+        rtl.write_text(
+            "module dut_iv(input logic pclk, input logic presetn, input logic psel,\n"
+            "  input logic penable, input logic pwrite, input logic [9:0] paddr,\n"
+            "  input logic [31:0] pwdata, input logic [3:0] pstrb,\n"
+            "  output logic pready, output logic [31:0] prdata, output logic pslverr);\n"
+            "  assign pready = 1'b1; assign prdata = pwdata; assign pslverr = 1'b0;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("emit_testbench", {
+            "rtl_file": str(rtl), "out_dir": str(Path(td) / "out"),
+            "protocol": "apb", "backend": "iverilog"})
+        assert r["ok"], (r.get("error"), r.get("diagnostics"))
+        art = (r.get("data") or {}).get("artifacts") or {}
+        sh = Path(art["sim_script"])
+        src = sh.read_text(encoding="utf-8")
+        # 运行脚本必须用 iverilog -g2012（否则 SystemVerilog 模板编译不过）
+        assert "-g2012" in src, "iverilog 脚本缺 -g2012 -> SystemVerilog 模板编译不过"
+        assert "iverilog" in src and "vvp" in src, "脚本未调用 iverilog+vvp"
+        # 不应残留 Verilator 变量（那说明产的是 Verilator 脚本）
+        assert "VLT=" not in src, "iverilog 脚本里残留 Verilator 变量"
+        # 真实执行：脚本本身能跑（APB 测试台对 stub DUT 会报功能 FAIL，但**编译必须过**，
+        # 编译过才证明 -g2012 生效）
+        p = subprocess.run([str(sh)], cwd=str(sh.parent), capture_output=True, text=True,
+                           timeout=60)
+        combined = p.stdout + p.stderr
+        assert "Net data type requires SystemVerilog" not in combined, combined[-400:]
+
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_parse_uvm_log_fixtures()
@@ -367,6 +411,7 @@ def main() -> int:
     test_generate_remote_run_script_tool()
     test_run_sim_backend_dispatch()
     test_run_sim_iverilog_backend_real_run()
+    test_emit_testbench_iverilog_backend()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 

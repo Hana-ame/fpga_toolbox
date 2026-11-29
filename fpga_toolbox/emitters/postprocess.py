@@ -227,3 +227,69 @@ case "${{1:-all}}" in
   *) echo "Unknown suite: $1" >&2; exit 2 ;;
 esac
 """
+
+
+def _emit_icarus_script(
+    proto: str,
+    mod: str,
+    rtl_abs: Path,
+    tb_abs: Path,
+    *,
+    pcie_suites: Optional[List[str]] = None,
+    pcie_matrix: bool = False,
+) -> str:
+    """生成 Icarus Verilog（iverilog + vvp）派发脚本，**必须带 -g2012**。
+
+    为什么要有这个：协议模板大量使用 SystemVerilog（``logic`` / ``always_comb`` /
+    ``typedef enum``），而 Icarus 默认按 Verilog-2005 解析，实测报
+    ``Net data type requires SystemVerilog`` —— emit ok=True 但 iverilog rc!=0。
+    ``-g2012`` 启用 SystemVerilog-2012，零额外依赖即可编译。
+
+    与 Verilator 脚本（``_emit_run_script``）的差异：
+      * 不产波形（Icarus 的 vvp dump 需要 TB 自己写 $dumpfile，模板未写），故
+        无 WAVE / WAVE_FORMAT 逻辑，避免"假波形"假成功；
+      * 编译产物是 ``.vvp``，由 ``vvp`` 解释执行（不是 binary）；
+      * suite 仍按 Verilator 口径（pcie 走 g/LANES 参数），保持 run_sim 调用方
+        无需感知后端差异。
+    """
+    top = tb_abs.stem
+    names = list(pcie_suites or []) if proto == "pcie" else [proto]
+    cases: List[str] = []
+    for sname in names:
+        flags = ""
+        if proto == "pcie" and pcie_matrix:
+            mm = re.match(r"pcie_g(\d+)x(\d+)$", sname)
+            if mm:
+                flags = f" -GGEN={mm.group(1)} -GLANES={mm.group(2)}"
+        cases.append(f'  {sname}) run_one {sname} {top} "{rtl_abs}" "{tb_abs}"{flags} ;;')
+    cases_s = "\n".join(cases)
+    all_s = " ".join(names)
+
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+# -g2012 启用 SystemVerilog-2012：协议模板用 logic / always_comb / typedef enum，
+# Icarus 默认 Verilog-2005 解析会报 "Net data type requires SystemVerilog"。
+IVL="${{IVERILOG:-iverilog}}"
+VVP="${{VVP:-vvp}}"
+
+run_one() {{
+  local name="$1"; shift
+  local top="$1"; shift
+  local out="$HERE/ivobj_$name"
+  mkdir -p "$out"
+  echo "== sim: $name (top=$top, iverilog -g2012) =="
+  "$IVL" -g2012 -o "$out/$top.vvp" "$@" >/dev/null
+  "$VVP" "$out/$top.vvp"
+}}
+
+case "${{1:-all}}" in
+{cases_s}
+  all)
+    for s in {all_s}; do
+      bash "$0" "$s"
+    done
+    ;;
+  *) echo "Unknown suite: $1" >&2; exit 2 ;;
+esac
+"""

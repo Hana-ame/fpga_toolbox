@@ -35,7 +35,7 @@ from .ddr import _emit_ddr3_tb, _emit_ddr4_tb, _emit_ddr5_tb
 from .ethernet import _emit_ethernet_tb
 from .hbm import _emit_hbm_tb
 from .pcie import _emit_pcie_tb
-from .postprocess import _emit_run_script, add_lint_off, add_waveform_dump
+from .postprocess import _emit_run_script, _emit_icarus_script, add_lint_off, add_waveform_dump
 from .spi import _emit_spi_tb
 from .uart import _emit_uart_tb
 from .i2c import _emit_i2c_tb
@@ -46,11 +46,21 @@ def emit_protocol_testbench(
     rtl_file: str,
     out_dir: str,
     protocol: Optional[str] = None,
+    backend: str = "verilator",
 ) -> Dict[str, Any]:
     """Emit a self-checking SV testbench + Verilator runner from RTL AST for any supported bus protocol."""
     rp = Path(rtl_file).resolve()
     if not rp.is_file():
         return err_result("emit_testbench", f"RTL file not found: {rtl_file}")
+
+    # backend 只支持 verilator / iverilog（cocotb 由 run_sim 检测 Makefile，emit 不产它）。
+    if backend not in ("verilator", "iverilog"):
+        return err_result(
+            "emit_testbench",
+            f"backend must be 'verilator' or 'iverilog', got {backend!r}.",
+            diagnostics=[{"severity": "ERROR", "code": "E024", "path": "backend",
+                          "message": f"Unsupported emit backend {backend!r}."}],
+        )
 
     ex = tool_extract_interfaces(str(rp))
     if not ex.get("ok"):
@@ -472,10 +482,16 @@ def emit_protocol_testbench(
     tb_with_dump = add_waveform_dump(tb_src, top_module)
     tb_path.write_text(add_lint_off(tb_with_dump), encoding="utf-8")
 
-    sim_path.write_text(
-        _emit_run_script(proto, mod_name, rp, tb_path, pcie_suites=pcie_suites, pcie_matrix=pcie_matrix),
-        encoding="utf-8",
+    # 按后端选运行脚本生成器：iverilog 走 -g2012（协议模板是 SystemVerilog，
+    # Icarus 默认 Verilog-2005 解析会报 "Net data type requires SystemVerilog"），
+    # 其余走 Verilator。
+    sim_src = (
+        _emit_icarus_script(proto, mod_name, rp, tb_path,
+                            pcie_suites=pcie_suites, pcie_matrix=pcie_matrix)
+        if backend == "iverilog" else
+        _emit_run_script(proto, mod_name, rp, tb_path, pcie_suites=pcie_suites, pcie_matrix=pcie_matrix)
     )
+    sim_path.write_text(sim_src, encoding="utf-8")
     os.chmod(sim_path, os.stat(sim_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     suites = pcie_suites if proto == "pcie" else [proto]
