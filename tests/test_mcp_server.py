@@ -450,6 +450,62 @@ def test_mcp_batch_requests() -> None:
     assert [r["id"] for r in out[0]] == [1, 2], out[0]
 
 
+def test_mcp_progress_notifications() -> None:
+    """P1: 长任务工具跑几分钟时给客户端发 notifications/progress，避免误判超时。
+
+    run_mutation（唯一声明 _progress 形参的工具）每跑完一个变异回调一次，server
+    经 serve() 装进 self.emit 的出口把它转成 MCP notifications/progress 帧直接写
+    stdout。验证三件事：①长任务确实发出 progress 帧；②每帧带 progressToken/
+    progress/total/message；③没有进度出口时（emit=None）行为不变、帧数不变。
+    """
+    import io
+    import os as _os
+    import tempfile
+    from pathlib import Path
+    from fpga_toolbox.mcp_server import serve
+
+    def _count_progress_frames(tool: str, args: dict) -> int:
+        stdin = io.StringIO("\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": "2025-06-18"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": tool, "arguments": args}}),
+        ]) + "\n")
+        stdout = io.StringIO()
+        serve(stdin=stdin, stdout=stdout)
+        frames = [json.loads(ln) for ln in stdout.getvalue().splitlines() if ln.strip()]
+        prog = [f for f in frames if f.get("method") == "notifications/progress"]
+        for f in prog:
+            assert "progressToken" in f["params"], f
+            assert "progress" in f["params"] and "total" in f["params"], f
+        # 普通响应帧仍然在（tools/call 的 result 不会被进度帧顶掉）
+        assert any("id" in f and f["id"] == 2 for f in frames), frames
+        return len(prog)
+
+    wd = tempfile.mkdtemp()
+    Path(wd, "dut.sv").write_text(
+        "module dut(input logic clk, input logic [7:0] a, input logic [7:0] b,"
+        " output logic [7:0] y);\n  assign y = a + b;\nendmodule\n", encoding="utf-8")
+    Path(wd, "muts.json").write_text(json.dumps([
+        {"id": "M001", "file": "dut.sv", "old": "a + b", "new": "a - b", "desc": "op"},
+        {"id": "M002", "file": "dut.sv", "old": "a + b", "new": "a | b", "desc": "op"},
+    ]), encoding="utf-8")
+    ok = Path(wd, "ok.sh")
+    ok.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    _os.chmod(ok, 0o755)
+
+    # run_mutation（声明 _progress）-> 发 2 帧进度（2 个变异各一帧）
+    assert _count_progress_frames(
+        "run_mutation",
+        {"workdir": wd, "mutation_spec": str(Path(wd, "muts.json")),
+         "test_cmd": [str(ok)], "min_score": 0, "timeout_sec": 30},
+    ) == 2, "run_mutation 应发 2 帧 notifications/progress"
+
+    # audit_harness（未声明 _progress）-> 不发进度帧，也不报错（回归护栏）
+    assert _count_progress_frames("audit_harness", {}) == 0, (
+        "未声明 _progress 的工具不应发进度帧，也不能因多出的 _progress 形参报错")
+
+
 def main() -> int:
     test_mcp_initialize_and_capabilities()
     test_mcp_tools_list_and_call()
@@ -464,6 +520,7 @@ def main() -> int:
     test_mcp_all_resources_and_prompts_render()
     test_mcp_main_entry_points()
     test_mcp_batch_requests()
+    test_mcp_progress_notifications()
     print("\nALL MCP SERVER TESTS PASSED")
     return 0
 

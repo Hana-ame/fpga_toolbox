@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import yaml
 
@@ -138,7 +138,15 @@ def tool_run_mutation(
     min_score: float = 80.0,
     timeout_sec: int = 120,
     only_id: Optional[str] = None,
+    _progress: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
+    """注入真实 RTL 变异、统计杀伤率并保证 try/finally 恢复。
+
+    ``_progress(done, total, current_id)`` 是可选回调，长任务跑几分钟时用来给
+    调用方（MCP ``notifications/progress``）汇报进度，避免客户端误判超时。
+    它是传输层参数（``registry.call_tool`` 会跳过对 ``_`` 前缀参数的 schema
+    校验），不进工具的公开 inputSchema。
+    """
     # 同 run_sim：MCP / CLI 可能把数字序列化成字符串，边界处显式转换，
     # 避免 subprocess.run(timeout=str) 与 score < min_score 抛 TypeError。
     try:
@@ -237,6 +245,8 @@ def tool_run_mutation(
     results: List[Dict[str, Any]] = []
     killed = 0
     wd_resolved = wd.resolve()
+    # 进度汇报用：已完成（进入并跑完一次变异体）的序号，从 1 开始。
+    done = 0
     for m in mutations:
         # 越界防护：拒绝绝对路径 / ".." / 指向外部的符号链接（见 _resolve_mutation_target）
         fp = _resolve_mutation_target(wd, m["file"])
@@ -298,6 +308,16 @@ def tool_run_mutation(
                             "detail": f"test_cmd could not be executed: {exc}", "desc": m["desc"]})
         finally:
             fp.write_bytes(original_bytes)
+
+        # 进度汇报：每个变异跑完（无论 KILLED/SURVIVED/ERROR/SKIP）都回调一次，
+        # 让长任务（几十上百个变异、每个 subprocess timeout 可能到几十秒）能给
+        # MCP 客户端发 notifications/progress，避免误判超时。回调异常绝不影响主流程。
+        if _progress is not None:
+            done += 1
+            try:
+                _progress(done, len(mutations), str(m["id"]))
+            except Exception:  # noqa: BLE001 - 进度回调失败不能杀死变异测试
+                pass
 
     total = len(mutations)
     # ERROR / SKIP_UNMATCHED 不是「存活」——它们根本没被测到。旧实现用

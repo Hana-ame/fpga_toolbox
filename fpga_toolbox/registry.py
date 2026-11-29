@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, Dict, List, Optional
 
 from .core.types import err_result
@@ -321,6 +322,13 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
     # 直接改写调用方传进来的 dict 是隐蔽的副作用（调用方复用同一个 dict 发
     # 第二次调用时会拿到"被偷偷改成 bool"的值，而它自己以为还是 "true"）。
     params = dict(params)
+    # 传输层参数（以 ``_`` 开头，如 ``_progress``）：这是 MCP server / 内部调用方
+    # 传给长任务工具的进度/取消回调，**不是工具的公开参数**，因此不进 inputSchema、
+    # 也不参与下面的参数名校验/类型校验（那会把它当 "unknown parameter" 拒掉）。
+    # 约定：以单个下划线开头的键都是传输层的，工具函数体自己声明并消费。
+    _transport = {k: v for k, v in params.items() if k.startswith("_") and k != "_"}
+    for _tk in _transport:
+        params.pop(_tk, None)
     # 参数名校验：schema 声明 additionalProperties: false，未知参数名应给出
     # 明确错误，而非让 fn(**params) 抛模糊的 TypeError（agent 传错参数名时
     # 能立即定位，而不是看到 "got an unexpected keyword argument"）。
@@ -466,6 +474,15 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
             f"Missing required parameter(s) {missing_required} for tool '{tool_name}'.",
         )
     try:
-        return fn(**params)
+        # 传输层参数（_progress 等）只传给**声明了该形参**的工具。这里必须按函数
+        # 签名过滤：audit_harness 等工具并没有 _progress 形参，无条件并回会让
+        # fn(**call_params) 抛 "unexpected keyword argument '_progress'"，把它们
+        # 从"正常返回"打成业务错误（实测 MCP tools/call(audit_harness) 8 项全红）。
+        accepted = inspect.signature(fn).parameters
+        call_params = dict(params)
+        for _tk, _tv in _transport.items():
+            if _tk in accepted:
+                call_params[_tk] = _tv
+        return fn(**call_params)
     except Exception as exc:
         return err_result(tool_name, str(exc))

@@ -52,7 +52,10 @@ def _check_layer1_bijection() -> Tuple[bool, str]:
         props = set(schema.get("properties", {}).keys())
         req = set(schema.get("required", []))
         sig = inspect.signature(fn)
-        fn_params = set(sig.parameters.keys())
+        # 传输层参数（``_`` 开头，如 run_mutation._progress）**故意**不进 inputSchema
+        # —— 它是 MCP server / 内部调用方注入的进度回调，不是用户可见参数。这里
+        # 排除它们，否则 bijection 会把「有进度回调」误判成 schema↔签名不一致。
+        fn_params = {p for p in sig.parameters.keys() if not p.startswith("_")}
         if props != fn_params:
             errors.append(f"{name}: schema props {sorted(props)} != fn params {sorted(fn_params)}")
         if not req.issubset(props):

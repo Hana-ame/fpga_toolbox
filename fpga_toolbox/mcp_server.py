@@ -33,9 +33,10 @@ MCP 是 Agent 客户端（Claude Desktop / IDE 插件 / 自研 agent）连接工
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import sys
-from typing import Any, Dict, List, Optional, TextIO
+from typing import Any, Callable, Dict, List, Optional, TextIO
 
 from . import __version__ as _pkg_version
 from .mcp_resources import (
@@ -84,6 +85,35 @@ class McpServer:
     def __init__(self) -> None:
         self.initialized = False
         self.should_exit = False
+        # 进度通知出口：serve() 把「往 stdout 写一帧并 flush」装进来。
+        # 默认 None = 不发进度（纯函数式单测喂字典时不产生副作用）。
+        # 长任务工具（run_sim/run_mutation/eda_campaign）跑几分钟时会经此给客户端
+        # 发 notifications/progress，避免误判超时。
+        self.emit: Optional[Callable[[Dict[str, Any]], None]] = None
+        # 每个 tools/call 分配一个唯一 progressToken（MCP 规范：客户端据此关联进度帧）。
+        self._call_seq = itertools.count(1)
+
+    def _make_progress_cb(self, token: str) -> Callable[[int, int, str], None]:
+        """把 run_mutation/run_sim 的 ``_progress(done, total, current_id)`` 回调
+        转成 MCP ``notifications/progress`` 帧，经 self.emit 直接下发。
+
+        MCP 规范：进度帧是**通知**（无 id），带 progressToken + progress + total。
+        """
+        def _cb(done: int, total: int, current: str) -> None:
+            emit = self.emit
+            if emit is None:
+                return
+            emit({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": token,
+                    "progress": done,
+                    "total": total,
+                    "message": current,
+                },
+            })
+        return _cb
 
     # -- 单个请求 -------------------------------------------------------
     def handle(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -203,9 +233,19 @@ class McpServer:
         real_stdout = sys.stdout
         trap = io.StringIO()
         result: Dict[str, Any]
+        # 进度回调：长任务工具（run_sim/run_mutation/eda_campaign）在函数内部
+        # 每跑完一个单元就回调一次，这里转成 MCP notifications/progress 帧，经
+        # serve() 装进 self.emit 直接写 stdout 并 flush。没有 emit 出口（纯函数式
+        # 单测）或工具不消费 _progress 时静默跳过 —— 不影响任何既有调用。
+        token = f"{name}-{next(self._call_seq)}"
+        progress_token = {"progressToken": token}
+        cb = self._make_progress_cb(token) if self.emit is not None else None
+        call_args = dict(raw_args)
+        if cb is not None:
+            call_args["_progress"] = cb
         try:
             sys.stdout = sys.stderr
-            result = call_tool(name, raw_args)
+            result = call_tool(name, call_args)
         finally:
             sys.stdout = real_stdout
             leaked = trap.getvalue()
@@ -264,6 +304,16 @@ def serve(stdin: Optional[TextIO] = None, stdout: Optional[TextIO] = None) -> in
     stdin = _force_utf8(stdin) if stdin is not None else _force_utf8(sys.stdin)
     stdout = _force_utf8(stdout) if stdout is not None else _force_utf8(sys.stdout)
     server = McpServer()
+
+    def _emit_frame(frame: Dict[str, Any]) -> None:
+        # 进度通知出口：把一帧 notifications/progress 直接写进 stdout 并 flush。
+        # 注意要在 _call_tool 交换 sys.stdout **之前**把 write/flush 绑定下来 ——
+        # 工具执行期间 sys.stdout 被临时换成 stderr（防止 print 污染协议流），
+        # 这里捕获的是 serve 自己捕获的 stdout，与那次交换无关。
+        stdout.write(json.dumps(frame, ensure_ascii=False) + "\n")
+        stdout.flush()
+
+    server.emit = _emit_frame
     for line in stdin:
         line = line.strip()
         if not line:
