@@ -805,6 +805,63 @@ def test_verilator_missing_summary_is_failure(tmp: Path) -> None:
           r_word["data"]["overall_status"] == "PASS", str(r_word["data"]["overall_status"]))
 
 
+def test_lint_tb_assertoff_is_not_a_judge(tmp: Path) -> None:
+    """`$assertoff` 不能被当作「有判定」的合法判据（S4 绕过）。
+
+    实测缺陷：tb_linter 的 judges 列表里含 `\\$assertoff\\b`。但 $assertoff 是
+    **关闭**断言的系统任务，本身不产生任何通过/失败结论。于是
+    `$assertoff; $display("DONE");` —— 关掉所有断言然后只打印 —— 通过了 S4，
+    lint_tb 给出 error_count=0。这是彻底的静默通过。
+    """
+    tb = tmp / "tb_assertoff.sv"
+    tb.write_text(
+        "module tb;\n"
+        "  initial begin\n"
+        "    $assertoff;\n"
+        "    $display(\"DONE\");\n"
+        "    $finish;\n"
+        "  end\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    r = call_tool("lint_tb", {"target_path": str(tb), "rules": ["silent_pass"]})
+    codes = {d["code"] for d in r["diagnostics"]}
+    check("$assertoff-only TB is not a pass", not r["ok"], str(r["ok"]))
+    check("S4 emitted when only $assertoff present", "S4" in codes, str(sorted(codes)))
+
+
+def test_lint_tb_prefixed_signals_use_ready_of(tmp: Path) -> None:
+    """R2/R4 必须用 _ready_of() 解析带总线前缀的信号（s_axi_/m_axi_）。
+
+    实测缺陷：R2/R4 分支写的是 `_READY_OF.get(sig.upper())`，而
+    `s_axi_bvalid` 是**单个标识符**（前缀用下划线而非 `.`），裸查表返回
+    None，于是带前缀信号的 R2/R4 检查被静默跳过；R1/R3 分支用的是
+    _ready_of()（会剥前缀），同一文件内口径不一致。
+    """
+    from fpga_toolbox.tb_linter import _ready_of
+
+    check("_ready_of resolves s_axi_bvalid", _ready_of("s_axi_bvalid") == "BREADY",
+          str(_ready_of("s_axi_bvalid")))
+    check("_ready_of resolves m_axi_awvalid", _ready_of("m_axi_awvalid") == "AWREADY",
+          str(_ready_of("m_axi_awvalid")))
+
+    # R4 形态：VALID 后立刻拉低 READY（用带前缀信号 + 真判定，避免 S4 干扰）
+    tb = tmp / "tb_pref_r4.sv"
+    tb.write_text(
+        "module tb;\n"
+        "  initial begin\n"
+        "    wait (s_axi_bvalid);\n"
+        "    s_axi_bready = 0;\n"
+        "    if (s_axi_bready !== 0) $error(\"FAIL\");\n"
+        "    $display(\"DONE\");\n"
+        "  end\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    r = call_tool("lint_tb", {"target_path": str(tb)})
+    check("prefixed-signal handshake hazard is reported", not r["ok"], str(r["ok"]))
+
+
 def test_sv_silent_pass_detected(tmp: Path) -> None:
     """SV 测试台「只 $display 不判定」必须被 lint_tb 判出（S4）。
 
@@ -1582,6 +1639,8 @@ def main() -> int:
         test_generated_cocotb_tb_writes_completion(tmp)
         test_verilator_missing_summary_is_failure(tmp)
         test_sv_silent_pass_detected(tmp)
+        test_lint_tb_assertoff_is_not_a_judge(tmp)
+        test_lint_tb_prefixed_signals_use_ready_of(tmp)
         test_docs_html_markdown_sync(tmp)
         test_all_scripts_parse_under_py310()
         test_waveform_and_log_capture(tmp)

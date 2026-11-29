@@ -234,7 +234,11 @@ def scan_handshake(path: Path) -> List[Dict[str, Any]]:
         m4 = re.search(r"while\s*\(\s*!\s*(?:\()?\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_]+VALID)", ln, re.IGNORECASE)
         if m4:
             sig4 = m4.group(1)
-            ready4 = _READY_OF.get(sig4.upper())
+            # 必须走 _ready_of() 而不是裸 dict 查表：后者对 `s_axi_bvalid`
+            # 这类**带总线前缀的单个标识符**返回 None（前缀不是 `.` 分隔），
+            # 于是 R4 对带前缀信号静默漏报。_ready_of() 会剥 s_axi_/m_axi_
+            # 前缀后重新查表（与 R1/R3 分支口径一致）。
+            ready4 = _ready_of(sig4)
             if ready4:
                 k = i
                 if "begin" in ln:
@@ -267,7 +271,8 @@ def scan_handshake(path: Path) -> List[Dict[str, Any]]:
         mif = re.search(r"if\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_]+VALID)\s*\)", ln, re.IGNORECASE)
         if mif:
             sig = mif.group(1)
-            ready = _READY_OF.get(sig.upper())
+            # 同上：用 _ready_of() 以支持 s_axi_/m_axi_ 前缀信号。
+            ready = _ready_of(sig)
             if ready:
                 danger = False
                 for k in range(i, min(i + 6, len(lines))):
@@ -381,9 +386,14 @@ def scan_sv_silent_pass(path: Path) -> List[Dict[str, Any]]:
     code = _STR_LIT_RE.sub('""', code)
     if not re.search(r"\$display\b", code):
         return findings
+    # 判定构造（能真正区分 PASS/FAIL 的东西）。
+    # **`$assertoff` 不在此列**：它是**关闭**断言的系统任务，本身不产生任何
+    # 通过/失败结论。旧实现把它当成合法判定，于是
+    # `$assertoff; $display("DONE");` 这种「关掉所有断言后只打印」的 TB
+    # 通过了 S4 —— 实测 lint_tb 给出 error_count=0。这正是「静默通过」。
     judges = [
-        r"\bassert\b", r"\$error\b", r"\$fatal\b", r"\$assert\b", r"\$assertoff\b",
-        r"\$\w*assert\w*\b",
+        r"\bassert\b", r"\$error\b", r"\$fatal\b", r"\$assert\b",
+        r"\$(?:assert|assume|cover)\w*(?<!assertoff)\b",
         r"\b(?:check|expect|verify|compare|scoreboard|fail|error)(?:ing|_)?\w*\s*\(",
         r"\bif\s*\([^)]*\)[^;\n]*\$(?:error|fatal)\b",
     ]
