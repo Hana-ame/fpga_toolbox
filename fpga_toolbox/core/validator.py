@@ -15,10 +15,13 @@ from .types import (
     APB_SLAVE_EXPECTED_DIR,
     AXIL_SLAVE_EXPECTED_DIR,
     OPTIONAL_AXIL_SIGNALS,
+    OPTIONAL_WISHBONE_SIGNALS,
     REQUIRED_APB_SIGNALS,
     REQUIRED_AXIL_SIGNALS,
+    REQUIRED_WISHBONE_SIGNALS,
     RESP_CODE_MAP,
     VALID_ACCESS_MODES,
+    WISHBONE_SLAVE_EXPECTED_DIR,
     ApbBoundaryIR,
     AxiLiteBoundaryIR,
     BitFieldIR,
@@ -34,6 +37,7 @@ from .types import (
     ResetSpecIR,
     StressProfileIR,
     TestPlanIR,
+    WishboneBoundaryIR,
 )
 
 # SystemVerilog 标识符（用于校验会被拼进文件名的名字，见 E016）。
@@ -165,9 +169,31 @@ def _normalize_regfile_spec_v2(data: Dict[str, Any]) -> Dict[str, Any]:
         _warn.append("BitfieldSpec: invalid reset value(s) "
                      + ", ".join(_bad_reset)
                      + " — expected an integer or 0x-prefixed hex; fell back to 0.")
-    return {
-        "__spec_warnings__": _warn,
-        "boundary": {
+    # 协议由 bus.protocol 决定：默认 APB（v2 契约名即 apb-regfile-spec，向后兼容），
+    # 但 bus.protocol: WISHBONE 必须归一化成 wishbone boundary，否则用户声明了
+    # Wishbone 却得到 PCLK/PSEL 的 APB 端口，实测报 "PCLK missing"（本缺陷）。
+    bus_proto = str(bus.get("protocol", "APB")).upper()
+
+    if bus_proto == "WISHBONE":
+        wb_boundary = {
+            "addr_width": addr_w,
+            "data_width": data_w,
+            "role": "slave",
+            "port_map": {s: s.upper() for s in REQUIRED_WISHBONE_SIGNALS},
+        }
+        # 时钟/复位用 wb_ 前缀，与原生 Wishbone 模板（emitters/wishbone.py，端口为
+        # wb_cyc/wb_stb/...）及 canonical_iface 的 wb_ 命名约定一致 —— 大写 WB_CLK 会
+        # 与 RTL 的 wb_clk 对不上，实测报 "WB_CLK missing"。
+        boundary_block = {
+            "module_name": str(data.get("module", "wb_slave_regfile")),
+            "rtl_files": [],
+            "clock": {"port": "wb_clk", "freq_mhz": 100.0},
+            "reset": {"port": "wb_rst", "active_low": True, "sync": True},
+            "wishbone": wb_boundary,
+            "out_of_scope_ports": [],
+        }
+    else:
+        boundary_block = {
             "module_name": str(data.get("module", "apb_slave_regfile")),
             "rtl_files": [],
             "clock": {"port": "PCLK", "freq_mhz": 100.0},
@@ -180,7 +206,10 @@ def _normalize_regfile_spec_v2(data: Dict[str, Any]) -> Dict[str, Any]:
                 "port_map": {s: s.upper() for s in REQUIRED_APB_SIGNALS},
             },
             "out_of_scope_ports": [],
-        },
+        }
+    return {
+        "__spec_warnings__": _warn,
+        "boundary": boundary_block,
         "test_plan": {
             "protocol_rules": {"check_valid_stability": True, "check_reset_outputs": True, "max_resp_cycles": 16, "allow_unaligned_addr": False},
             "register_rules": regs_out,
@@ -285,6 +314,8 @@ def build_and_validate_ir(
     clk_raw, rst_raw = b_raw.get("clock", {}), b_raw.get("reset", {})
     axil_raw = b_raw.get("axi4_lite")
     apb_raw = b_raw.get("apb")
+    wb_raw = b_raw.get("wishbone")
+    has_wb = isinstance(wb_raw, dict)
 
     # Preserve full backward compatibility: if neither axi4_lite nor apb is provided, validate axi4_lite as before.
     has_apb = isinstance(apb_raw, dict)
@@ -296,7 +327,7 @@ def build_and_validate_ir(
     # （缺陷 180）。这里改成：只有在**没有其它已声明总线**时才回退到 AXI
     # 假定（保持旧的「空 spec 当 AXI」行为）。
     _NON_AXIL_APB_BUSES = ("ddr3", "ddr4", "ddr5", "hbm", "pcie",
-                           "spi", "ethernet", "axi4_stream", "ahb_lite")
+                           "spi", "ethernet", "axi4_stream", "ahb_lite", "wishbone")
     _other_bus = any(isinstance(b_raw.get(_k), dict) for _k in _NON_AXIL_APB_BUSES)
     has_axil = isinstance(axil_raw, dict) or (not has_apb and not _other_bus)
 
@@ -342,6 +373,22 @@ def build_and_validate_ir(
                 diags.append(Diagnostic("ERROR", "E001", f"boundary.apb.port_map.{sig}", f"Missing required APB '{sig}'."))
         apb_ir = ApbBoundaryIR(apb_aw, apb_dw, apb_role, apb_pm, _to_int(apb_raw.get("wait_cycles"), 0))
 
+    wb_ir: Optional[WishboneBoundaryIR] = None
+    if has_wb:
+        wb_aw = _to_int(wb_raw.get("addr_width"), 8)
+        wb_dw = _to_int(wb_raw.get("data_width"), 32)
+        wb_role = str(wb_raw.get("role", "slave")).lower()
+        wb_pm = {str(k): str(v) for k, v in wb_raw.get("port_map", {}).items()}
+        if wb_dw not in (32, 64):
+            diags.append(Diagnostic("ERROR", "E002", "boundary.wishbone.data_width", f"Expected 32 or 64, got {wb_dw}."))
+        for sig in REQUIRED_WISHBONE_SIGNALS:
+            if sig not in wb_pm or not wb_pm[sig].strip():
+                diags.append(Diagnostic("ERROR", "E001", f"boundary.wishbone.port_map.{sig}", f"Missing required Wishbone '{sig}'."))
+        for opt in OPTIONAL_WISHBONE_SIGNALS:
+            if opt not in wb_pm:
+                diags.append(Diagnostic("WARNING", "W001", f"boundary.wishbone.port_map.{opt}", f"Optional '{opt}' unmapped."))
+        wb_ir = WishboneBoundaryIR(wb_aw, wb_dw, wb_role, wb_pm)
+
     oos_list = []
     for idx, p in enumerate(b_raw.get("out_of_scope_ports", [])):
         p_dir = str(p.get("dir", "input")).lower()
@@ -365,6 +412,7 @@ def build_and_validate_ir(
         axil=AxiLiteBoundaryIR(addr_w, data_w, role, pm),
         out_of_scope_ports=tuple(oos_list),
         apb=apb_ir,
+        wishbone=wb_ir,
     )
 
     if rtl_path is not None:

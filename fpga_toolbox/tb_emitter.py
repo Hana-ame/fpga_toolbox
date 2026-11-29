@@ -625,6 +625,13 @@ def tool_emit_testbench(
             # 局部 import，故此名字在本函数内是局部的，这里必须自己 import 才能拿到绑定。
             from .protocol_tb_emitter import emit_protocol_testbench as _emit_proto
             return _emit_proto(rtl_file=rtl_file, out_dir=out_dir, protocol="apb")
+        # Wishbone 契约：apb-regfile-spec/v2 声明 bus.protocol: WISHBONE 时，normalize
+        # 现在会产出 wishbone boundary（此前误归一化成 PCLK/PSEL 的 APB 端口，实测报
+        # "PCLK missing"）。同样路由到已实测的原生 Wishbone 生成器（emitters/wishbone.py）。
+        if (unit.boundary.wishbone is not None and unit.boundary.wishbone.port_map
+                and rtl_file):
+            from .protocol_tb_emitter import emit_protocol_testbench as _emit_proto
+            return _emit_proto(rtl_file=rtl_file, out_dir=out_dir, protocol="wishbone")
         return err_result(
             "emit_testbench",
             "Spec has no AXI4-Lite boundary (boundary.axi4_lite.port_map is empty). "

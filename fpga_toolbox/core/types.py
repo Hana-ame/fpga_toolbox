@@ -28,6 +28,25 @@ REQUIRED_APB_SIGNALS = (
 )
 OPTIONAL_APB_SIGNALS = ("pstrb", "pprot")
 
+# Wishbone classic：SYNC 握手（CYC+STB+ACK），与 APB 的 PSEL/PENABLE/PREADY 三信号
+# 握手都不同。契约层此前完全没支持 Wishbone（apb-regfile-spec/v2 声明 Wishbone
+# 会被 _normalize_regfile_spec_v2 误归一化成 APB 端口 PCLK/PSEL/PRESETn，实测报
+# "PCLK missing"）—— 这里补 Wishbone 边界常量 + IR + validator 分支 + 路由。
+REQUIRED_WISHBONE_SIGNALS = (
+    "cyc", "stb", "we", "ack", "adr", "dat_w", "dat_r",
+)
+OPTIONAL_WISHBONE_SIGNALS = ("sel",)
+
+WISHBONE_SLAVE_EXPECTED_DIR = {
+    "cyc": "input", "stb": "input", "we": "input",
+    "adr": "input", "dat_w": "input", "sel": "input",
+    "ack": "output", "dat_r": "output",
+}
+
+WISHBONE_MASTER_EXPECTED_DIR = {
+    k: ("output" if v == "input" else "input") for k, v in WISHBONE_SLAVE_EXPECTED_DIR.items()
+}
+
 APB_SLAVE_EXPECTED_DIR = {
     "psel": "input", "penable": "input", "pwrite": "input",
     "paddr": "input", "pwdata": "input", "pstrb": "input", "pprot": "input",
@@ -120,6 +139,14 @@ class ApbBoundaryIR:
 
 
 @dataclass(frozen=True)
+class WishboneBoundaryIR:
+    addr_width: int
+    data_width: int
+    role: str
+    port_map: Dict[str, str]
+
+
+@dataclass(frozen=True)
 class BitFieldIR:
     name: str
     msb: int
@@ -144,6 +171,7 @@ class BoundaryIR:
     axil: AxiLiteBoundaryIR
     out_of_scope_ports: Tuple[OutOfScopePortIR, ...]
     apb: Optional[ApbBoundaryIR] = None
+    wishbone: Optional[WishboneBoundaryIR] = None
 
 
 @dataclass(frozen=True)
