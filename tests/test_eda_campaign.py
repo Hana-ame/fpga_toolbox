@@ -179,6 +179,29 @@ def test_parse_dc_pt_qor_rejects_unparseable_text() -> None:
     r3 = call_tool("parse_dc_pt_qor", {"report_text": ""})
     assert r3["ok"] is False
 
+
+def test_aggregate_seed_medians_rejects_empty_runs() -> None:
+    """空 runs 必须 fail-closed（E082），不能 ok=True + 全 null。
+
+    缺陷：多种子中位数聚合在 runs=[] 时返回 n_runs=0 + 所有中位数为 None，
+    却 ok=True。调用方会把「没有任何运行数据」当成「聚合成功，结论就是 null」。
+    「对 0 个 run 求中位数」不构成结论。
+    """
+    from fpga_toolbox.registry import call_tool
+
+    r = call_tool("aggregate_seed_medians", {"runs": []})
+    assert r["ok"] is False, "empty runs must not be a success"
+    codes = {d.get("code") for d in r.get("diagnostics", [])}
+    assert "E082" in codes, f"expected E082, got {codes}"
+
+    # 正常的 5 种子聚合不能受影响
+    runs = [{"lat_avg": 5 + i, "retry_rate": 0.01 * (i + 1), "passed": True}
+            for i in range(5)]
+    r2 = call_tool("aggregate_seed_medians", {"runs": runs})
+    assert r2["ok"] is True, (r2.get("error"), r2.get("diagnostics"))
+    assert r2["data"]["n_runs"] == 5
+    assert r2["data"]["lat_avg_median"] == 7
+
 def test_clean_netlist_for_pt() -> None:
     raw_v = """
 module sub_cfg (input clk, output [1:0] q_a, output q_b);
@@ -654,6 +677,7 @@ if __name__ == "__main__":
     test_clean_netlist_for_pt()
     test_clean_netlist_param_and_comment_edges()
     test_aggregate_rejects_toolresult_envelope()
+    test_aggregate_seed_medians_rejects_empty_runs()
     test_paired_baseline_requires_both_metrics()
     test_remote_script_rejects_shell_injection()
     test_uvm_thousands_separator_and_field_order()

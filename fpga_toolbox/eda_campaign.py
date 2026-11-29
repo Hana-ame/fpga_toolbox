@@ -1481,6 +1481,18 @@ def tool_aggregate_seed_medians(runs: Optional[List[Dict[str, Any]]] = None) -> 
         return err_result("aggregate_seed_medians", "'runs' is required (list of run objects).")
     if not isinstance(runs, list):
         return err_result("aggregate_seed_medians", f"'runs' must be a list, got {type(runs).__name__}.")
+    # 空列表 fail-closed：聚合 0 个种子得到 n_runs=0 + 全 None，却返回 ok=True，
+    # 调用方会把「没有任何运行数据」当成「聚合成功、结论就是 null」。
+    # 种子中位数这个工具的语义就是「对多个 run 求中位数」，0 个 run 不构成结论。
+    if not runs:
+        return err_result(
+            "aggregate_seed_medians",
+            "'runs' is empty: nothing to aggregate. A multi-seed median over zero "
+            "runs is not a result - pass at least one run's inner data dict.",
+            diagnostics=[{"severity": "ERROR", "code": "E082",
+                          "path": "aggregate.runs",
+                          "message": "runs list is empty; no median can be computed."}],
+        )
     for i, r in enumerate(runs):
         if not isinstance(r, dict):
             return err_result(
