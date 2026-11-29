@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.16.2] — Wishbone 契约生成（emit_testbench 补齐 APB 之外的协议覆盖）
+
+P0「补齐 emit_testbench 契约路径的协议覆盖」完成 APB（0.16.1）后的 Wishbone 落地。
+
+### Fixed
+- **`apb-regfile-spec/v2` 声明 `bus.protocol: WISHBONE` 被误归一化成 APB 端口**：
+  - `_normalize_regfile_spec_v2` 此前无条件产出 PCLK/PRESETn/PSEL 的 APB boundary，
+    用户的 Wishbone 契约得到 APB 测试台，实测报 `PCLK missing in RTL` —— 完全跑不起来。
+  - 按 `bus.protocol` 分支：WISHBONE 归一化成 wishbone boundary，时钟/复位用
+    `wb_clk`/`wb_rst`（与 canonical_iface / emitters 的 wb_ 命名约定一致；大写
+    `WB_CLK` 会与 RTL 对不上，实测报 `WB_CLK missing`）。
+  - validator 新增 wishbone 段解析：E001 缺信号、E002 数据位宽、W001 可选信号
+    （sel）；wb-only spec 不再误回退进 AXI 校验分支。
+
+### Added
+- `core/types.py`：`WishboneBoundaryIR` + `BoundaryIR.wishbone` 字段 +
+  `REQUIRED/OPTIONAL_WISHBONE_SIGNALS`（cyc/stb/we/ack/adr/dat_w/dat_r + sel）+
+  `WISHBONE_SLAVE_EXPECTED_DIR`。
+- `tb_emitter.py`：无 axil/apb 但有 wishbone boundary 时路由到已实测的原生
+  `emitters/wishbone.py`。
+- 实测：WISHBONE 契约 + `wb_` 前缀端口 RTL 端到端 `ok=True`，产出
+  `sv_testbench` + `sim_script`。
+
+### Changed
+- 版本号 `0.16.1` → `0.16.2`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.1] — 纯 APB 契约不再被拒绝（emit_testbench 路由到原生 APB 生成器）
 
 P0「补齐 emit_testbench 契约路径的协议覆盖」首个落地项。
