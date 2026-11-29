@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0] — 拆分 sv_parser.py（1031 → lexer/builtin_parser/slang_backend）
+
+### Changed
+- **拆分 `core/sv_parser.py`（1031 行）为三个聚焦层**，延续拆分节奏、拆解 roadmap 点名的最大单体：
+  - `core/lexer.py`（187 行）—— 词法层：`SVToken`/`SVPortAST`/`SVModuleAST` 节点、`strip_comments`/`sv_tokenize` 词法器、`_parse_sv_literal`/`_clog2`/`eval_int_expr` 常量表达式求值（含 clog2 与三目条件）。纯语法，零 slang 依赖。
+  - `core/builtin_parser.py`（473 行）—— 内置递归下降解析器 `SVModuleParser` + `_read_rtl` + `_enrich_from_builtin`（用 builtin 补齐 slang 缺失的 interface/modport 与位宽）。
+  - `core/slang_backend.py`（361 行）—— 可选 slang 子进程后端：`_find_slang_context`/`_run_slang`/`_parse_with_slang`/`slang_instantiation_targets`。零硬依赖。
+  - `core/sv_parser.py`（77 行）退化为**门面**，原样 re-export 全部公共 API，既有 import 点零改动。
+- 版本号 `0.8.0` → `0.9.0`。工具总数保持 18。
+
+### Tests
+- 全套 158 项通过（1 项为 Verilator 依赖的既有失败）；standalone `test_regression.py` 全部通过。
+
 ## [0.8.0] — 桥接生成器追平自家靶场 · 新增 3 条桥接联合 TB
 
 ### Added
