@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.16.13] — CI 补齐 3 个测试套件（消除「只跑部分套件」漂移）
+
+评审发现的 P2「CI 矩阵缺测试文件」已修：`.github/workflows/ci.yml` 此前只列
+11 个测试文件（靠 Layer 4 glob 间接覆盖其余），漏掉
+`test_bridge_coverage.py` / `test_waveform_diag.py` / `test_eda_tools.py` 三个。
+若只跑前序 step，这 3 个套件不会被独立执行。
+
+### Added
+- primary job 新增独立 step：bridge / waveform-diag / eda-tools 三个套件。
+- release（degraded）job 同步补上同一批。
+
+### Changed
+- 版本号 `0.16.12` → `0.16.13`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.12] — 评审修复：无 pytest 运行、stdout leak 捕获、陈旧计数/死代码清理
 
 外部评审发现并本机复现确认的 4 处问题修复（P1×1 / P3×3）。

@@ -167,6 +167,12 @@ jobs:
           python tests/test_tooling_coverage.py
           python tests/test_mcp_server.py
 
+      - name: Domain regression suites (bridge / waveform diag / eda tools)
+        run: |
+          python tests/test_bridge_coverage.py
+          python tests/test_waveform_diag.py
+          python tests/test_eda_tools.py
+
       - name: Six-layer invariant gate
         run: python scripts/verify_invariants.py --fast
 
@@ -249,6 +255,9 @@ jobs:
           python tests/test_repo_and_sandbox_coverage.py
           python tests/test_tooling_coverage.py
           python tests/test_mcp_server.py
+          python tests/test_bridge_coverage.py
+          python tests/test_waveform_diag.py
+          python tests/test_eda_tools.py
 
       # 零 EDA 下 Layer 3 应自动降级为 compileall，Layer 4 应把「必须 fork
       # slang 才能执行」的函数显式排除（并在输出里说明），而不是判失败。
