@@ -314,8 +314,42 @@ def _check_layer5_intent_and_docs() -> Tuple[bool, str]:
                        f"but not documented in docs/FEATURES.md or README.md: "
                        f"{undocumented}")
 
-    return True, (f"all {len(TOOL_REGISTRY)} tools documented + HTML docs in sync + "
-                  f"0 broken links + {len(declared)} diagnostic codes documented")
+    # 5. 版本号与工具总数一致性门禁（P0 治理项）：README/USER_MANUAL/FEATURES 的
+    #    标题口径会随发布漂移（实测 README 停在 v0.11.0、USER_MANUAL 停在 v0.7.0+，
+    #    工具总数散见 17/18 个工具，而实际是 v0.16.0 / 20 个工具）。逐个口径与
+    #    __version__ / len(TOOL_REGISTRY) 对账，把"文档漏改版本号"变成门禁失败。
+    ver_file = ROOT / "fpga_toolbox" / "__init__.py"
+    m_ver = re.search(r'__version__\s*=\s*"([^"]+)"', ver_file.read_text(encoding="utf-8"))
+    if not m_ver:
+        return False, "cannot parse __version__ in fpga_toolbox/__init__.py"
+    actual_version = m_ver.group(1)
+    n_tools = len(TOOL_REGISTRY)
+
+    ver_files = {
+        "README.md": ROOT / "README.md",
+        "docs/USER_MANUAL.md": ROOT / "docs" / "USER_MANUAL.md",
+        "docs/FEATURES.md": ROOT / "docs" / "FEATURES.md",
+    }
+    for label, p_ in ver_files.items():
+        if not p_.is_file():
+            continue
+        txt_ = p_.read_text(encoding="utf-8", errors="ignore")
+        # 只看「标题口径」的版本声明：以 v 开头的版本号（CHANGELOG 里 v0.7.x 的历史
+        # 记录不是声明，扫全篇会把合法历史记录误判成漂移）。USER_MANUAL 用 "v0.7.0+"
+        # 的 + 后缀表示「及以上」，规范化掉再比。
+        for m_ in re.finditer(r"v(\d+\.\d+\.\d+)\+?", txt_):
+            if m_.group(1) != actual_version:
+                return False, (f"{label} headline claims version v{m_.group(1)} but package "
+                               f"__version__ is {actual_version} (stale doc version)")
+        for m_ in re.finditer(r"(\d+)\s*(?:个工具|个注册原子工具|tools)\b", txt_):
+            claimed = int(m_.group(1))
+            if claimed != n_tools:
+                return False, (f"{label} claims {claimed} tools but TOOL_REGISTRY has "
+                               f"{n_tools} (stale doc tool count)")
+
+    return True, (f"version {actual_version} + {n_tools} tools consistent across "
+                  f"README/USER_MANUAL/FEATURES + {len(TOOL_REGISTRY)} tools documented + "
+                  f"HTML docs in sync + 0 broken links + {len(declared)} diagnostic codes documented")
 
 
 def _check_layer6_rtl_and_tb_integrity() -> Tuple[bool, str]:
