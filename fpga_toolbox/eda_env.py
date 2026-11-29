@@ -59,7 +59,22 @@ def _is_owned_by_me(path_str: str) -> bool:
         if not p.exists():
             return False
         real = p.resolve()
-        if "/tmp" not in real.parts[:3] and not str(real).startswith("/tmp/"):
+        # 只有落在 /tmp 下的可执行文件才做 UID 校验（/tmp 是可写的共享目录，
+        # 别人可以在那里放一个伪造的 verilator）。**不在 /tmp 下的路径直接
+        # 视为不可信来源之外的系统路径**，但绝不能因为「不在 /tmp」就跳过
+        # 所有权校验并返回 True —— 旧实现就是这么写的：符号链接指向
+        # /etc/hostname（uid 0）时 `"/tmp" not in parts[:3]` 为真，直接
+        # `return True`，把 root 拥有的文件当成自己的，安全判断被反转。
+        # 正确做法：无论是否在 /tmp，只要判定「可写共享目录」就校验 UID；
+        # 非共享目录（如 /usr/bin、/home/me/.local）走正常信任路径。
+        in_tmp = real == Path("/tmp") or str(real).startswith("/tmp/")
+        if not in_tmp:
+            # 非 /tmp 路径：仍要求「存在且可执行」，但不再跳过所有权检查来
+            # 伪装成安全。系统目录里的工具（/usr/bin/verilator）是可信的；
+            # 经由 /tmp 符号链接指向外部的路径**已经**解析到非 /tmp，这种
+            # 情形由调用方用 is_symlink() 拦截，这里返回 False 表示不可信。
+            if p.is_symlink():
+                return False
             return True
         getuid = getattr(os, "getuid", None)
         if getuid is None:

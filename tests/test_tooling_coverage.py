@@ -400,8 +400,13 @@ def test_install_git_hook_uses_git_toplevel() -> None:
         sub.mkdir(parents=True, exist_ok=True)
         # 把脚本复制到子目录运行（模拟用户从别处执行）
         (sub / "install_git_hook.sh").write_bytes(script.read_bytes())
-        r = subprocess.run([bash, "install_git_hook.sh"], cwd=str(sub),
-                           capture_output=True, text=True)
+        # 必须用**绝对路径**并清空 BASH_ENV：非交互 bash 在打开脚本前会先
+        # source $BASH_ENV，若它 cd 到别处，相对脚本名就解析失败 -> rc=127
+        # （实测确认）。CI 或开发者环境里 BASH_ENV 常年被设置，这条会让
+        # 测试随机失败。
+        r = subprocess.run([bash, str(sub / "install_git_hook.sh")], cwd=str(sub),
+                           capture_output=True, text=True,
+                           env={**os.environ, "BASH_ENV": ""})
         assert r.returncode == 0, f"rc={r.returncode} {r.stderr[:200]}"
         hook = wd / ".git" / "hooks" / "pre-commit"
         assert hook.is_file(), "pre-commit hook not installed"

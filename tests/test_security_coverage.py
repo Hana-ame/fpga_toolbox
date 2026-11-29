@@ -503,6 +503,164 @@ def test_regfile_spec_type_and_value_validation() -> None:
         assert r4["ok"] is True, str(r4.get("error"))[:200]
         assert r4["data"]["register_count"] == 2, r4["data"]
 
+def test_yosys_top_injection_is_rejected() -> None:
+    """`top` 注入 Yosys -p 脚本必须被拒（E026）。
+
+    实测漏洞：`top` 被直接拼进 `yosys -p "<script>"`，Yosys 用 `;` 分隔命令，
+    所以 top="dut; write_verilog /tmp/arbitrary" 会把后半段当独立 Yosys 命令
+    执行 —— 可通过 run_yosys_lint **写出任意文件并返回 ok=True**。
+    （Yosys 0.33 无 `!cmd` shell 转义，故不是 shell 执行，但任意文件写同样严重。）
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        rtl = _P(td) / "ok.sv"
+        rtl.write_text(
+            "module dut(a, y);\n  input a;\n  output y;\n"
+            "  assign y = a;\nendmodule\n", encoding="utf-8")
+        target = _P(td) / "pwned.v"
+        r = call_tool("run_yosys_lint", {
+            "rtl_file": str(rtl),
+            "top": f"dut; write_verilog {target}"})
+        assert r["ok"] is False, "injected top must be rejected"
+        assert "E026" in {d.get("code") for d in r.get("diagnostics", [])}, r
+        assert not target.exists(), "injection must not write a file"
+
+        # run_formal 同样必须拒
+        rf = call_tool("run_formal", {"rtl_file": str(rtl), "top": "dut; !id"})
+        assert rf["ok"] is False
+        assert "E026" in {d.get("code") for d in rf.get("diagnostics", [])}, rf
+
+        # 合法标识符仍必须工作
+        ok = call_tool("run_yosys_lint", {"rtl_file": str(rtl), "top": "dut"})
+        assert ok["ok"] is True, (ok.get("error"), ok.get("diagnostics"))
+
+
+def test_vivado_fmax_ghz_is_not_1000x() -> None:
+    """Vivado Fmax 必须是 GHz（1/period），不是 1000/period。
+
+    实测 bug：10 ns 时钟（=100 MHz=0.1 GHz）被报成 100.0 GHz，**差 1000 倍**。
+    后果：任何现实的 min_fmax_ghz 门禁（如 0.5）都被静默骗过。
+    """
+    from fpga_toolbox.registry import call_tool
+
+    util = "| Slice LUTs | 1000 | 0 | 50 |"
+    timing = ("WNS(ns) 0.500\nTNS(ns) 0.000\n"
+              "Number of Failing Endpoints: 0\nClock Period(ns) 10.000\n")
+    r = call_tool("parse_vivado_qor", {"utilization_text": util, "timing_text": timing})
+    d = r["data"]
+    assert d["clock_period_ns"] == 10.0, d
+    assert abs(d["fmax_ghz"] - 0.1) < 1e-6, f"10ns 应为 0.1 GHz，实际 {d['fmax_ghz']}"
+    # 门禁必须真的能拦住低 Fmax（0.1 GHz < 0.5 GHz floor）
+    r2 = call_tool("parse_vivado_qor", {"utilization_text": util,
+                                        "timing_text": timing, "min_fmax_ghz": 0.5})
+    assert r2["ok"] is False, "0.1 GHz 低于 0.5 GHz 门禁，必须失败"
+    assert "E060" in {x.get("code") for x in r2.get("diagnostics", [])}, r2
+
+
+def test_detect_cdc_sees_async_reset_flip_flops() -> None:
+    """detect_cdc 必须识别 $adff 等带复位/使能的 FF，不能只认裸 $dff。
+
+    实测 bug：正则 cell + $dff 只匹配裸 $dff，而真实 RTL 的
+    always_ff 带异步复位时 Yosys 产出 $adff。一个教科书式双时钟设计
+    （两个 always_ff 带异步复位）因此被报成 multi_clock=False / 0 crossings。
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        rtl = _P(td) / "cdc.sv"
+        rtl.write_text(
+            "module cdc(input logic clkA, clkB, rst_n, d, output logic q1, q2);\n"
+            "  always_ff @(posedge clkA or negedge rst_n)\n"
+            "    if (!rst_n) q1 <= 1'b0; else q1 <= d;\n"
+            "  always_ff @(posedge clkB or negedge rst_n)\n"
+            "    if (!rst_n) q2 <= 1'b0; else q2 <= q1;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(rtl)})
+        d = r["data"]
+        assert d["multi_clock"] is True, d
+        assert d["crossing_count"] >= 1, d
+        assert any(c["source_clk"] == "clkA" and c["dest_clk"] == "clkB"
+                   for c in d["crossings"]), d["crossings"]
+
+
+def test_visual_report_escapes_mutation_and_pcie_fields() -> None:
+    """HTML 报告必须转义 mutation_summary / pcie_matrix 字段（防存储型 XSS）。
+
+    实测漏洞：得分 {score}、{killed}/{total}、pcie 的 {dw}/{cnt} 都是直接
+    插进 HTML 的；payload=<script>alert(1)</script> 会原样出现在输出里。
+    """
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    payload = "<script>alert(1)</script>"
+    with tempfile.TemporaryDirectory() as td:
+        tdp = _P(td)
+        rep = {"module": "x", "overall_status": "PASS", "checks": [],
+               "mutation_summary": {"mutation_score_pct": payload, "killed": payload,
+                                    "total": payload,
+                                    "results": [{"id": "M1", "killed": True}]}}
+        r = call_tool("render_visual_report", {
+            "report": rep, "dep_graph": {}, "extracted_interfaces": [],
+            "out_html_path": str(tdp / "a.html")})
+        html = _P(r["data"]["html_path"]).read_text(encoding="utf-8")
+        assert payload not in html, "mutation_summary payload rendered verbatim (XSS)"
+
+        rep2 = {"module": "x", "overall_status": "PASS", "checks": [],
+                "pcie_matrix": {"pcie_g3x1": {"status": payload, "dw": payload,
+                                              "checks": payload}}}
+        r2 = call_tool("render_visual_report", {
+            "report": rep2, "dep_graph": {}, "extracted_interfaces": [],
+            "out_html_path": str(tdp / "b.html")})
+        html2 = _P(r2["data"]["html_path"]).read_text(encoding="utf-8")
+        assert payload not in html2, "pcie_matrix payload rendered verbatim (XSS)"
+
+
+def test_eda_env_rejects_tmp_symlink_outside_tmp() -> None:
+    """`_is_owned_by_me` 必须拒绝 /tmp 里指向 /tmp 之外的符号链接。
+
+    实测 bug：旧实现 `if "/tmp" not in real.parts[:3] ... return True`。
+    对 /tmp/x -> /etc/hostname（uid 0），parts 是 ('/','etc','hostname')，
+    判断为真 -> 直接 return True，把 root 拥有的文件当成自己的，安全判断反转。
+    """
+    import os
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.eda_env import _is_owned_by_me
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        me = _P(td) / "mine.txt"
+        me.write_text("x", encoding="utf-8")
+        assert _is_owned_by_me(str(me)) is True, "自己的 /tmp 文件必须可信"
+
+        link = _P(td) / "evil"
+        os.symlink("/etc/hostname", link)
+        try:
+            assert _is_owned_by_me(str(link)) is False, (
+                "/tmp 符号链接指向 /etc（root 拥有）必须判为不可信")
+        finally:
+            link.unlink()
+
+        assert _is_owned_by_me("/nonexistent_xyz") is False
+
+
 def test_mutation_rejects_empty_old_pattern() -> None:
     """Defect 118: 变异 spec 的 `old: ""` 被当作"匹配任意位置"静默执行。
 
@@ -811,6 +969,11 @@ def main() -> int:
     test_mutation_accounting_is_self_consistent()
     test_review_fixes_mutation_baseline_and_accounting()
     test_review_fixes_artifact_escaping_and_polarity()
+    test_yosys_top_injection_is_rejected()
+    test_vivado_fmax_ghz_is_not_1000x()
+    test_detect_cdc_sees_async_reset_flip_flops()
+    test_visual_report_escapes_mutation_and_pcie_fields()
+    test_eda_env_rejects_tmp_symlink_outside_tmp()
     print("ALL test_security_coverage.py TESTS PASSED")
     return 0
 

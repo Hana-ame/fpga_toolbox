@@ -9,11 +9,32 @@ set -euo pipefail
 # git rev-parse --show-toplevel 基于【当前工作目录】定位真实仓库根，任意位置
 # 运行都正确。hook 里的 python3 scripts/... 也用相对仓库根的路径，一致。
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "$REPO_ROOT" ] || [ ! -d "$REPO_ROOT/.git" ]; then
+if [ -z "$REPO_ROOT" ]; then
   echo "Not a git repository (run this from inside the fpga_toolbox repo, or 'git init' first)." >&2
   exit 1
 fi
-HOOK="$REPO_ROOT/.git/hooks/pre-commit"
+# 用 `git rev-parse --git-dir` 而不是假设 $REPO_ROOT/.git 是**目录**：
+# git worktree / submodule 里 .git 是一个**文件**（指向真正的 gitdir），
+# 旧判据 `[ ! -d "$REPO_ROOT/.git" ]` 会把合法仓库误判成非仓库并退出 1。
+GIT_DIR="$(git -C "$REPO_ROOT" rev-parse --git-dir 2>/dev/null || true)"
+if [ -z "$GIT_DIR" ]; then
+  echo "Not a git repository (run this from inside the fpga_toolbox repo, or 'git init' first)." >&2
+  exit 1
+fi
+case "$GIT_DIR" in
+  /*) HOOK_BASE="$GIT_DIR" ;;
+  *)  HOOK_BASE="$REPO_ROOT/$GIT_DIR" ;;
+esac
+# worktree 的 gitdir（.git/worktrees/<name>/）下默认**没有** hooks 目录，
+# 且 git 只认主仓库的 hooks 路径。用 `git rev-parse --git-path hooks` 让 git
+# 自己给出正确位置（主仓库 .git/hooks 或 worktree 对应路径）。
+HOOKS_DIR="$(git -C "$REPO_ROOT" rev-parse --git-path hooks 2>/dev/null || true)"
+case "$HOOKS_DIR" in
+  /*) : ;;
+  *)  HOOKS_DIR="$REPO_ROOT/$HOOKS_DIR" ;;
+esac
+[ -n "$HOOKS_DIR" ] || HOOKS_DIR="$HOOK_BASE/hooks"
+HOOK="$HOOKS_DIR/pre-commit"
 cat > "$HOOK" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail

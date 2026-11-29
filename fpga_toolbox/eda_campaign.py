@@ -428,9 +428,24 @@ def parse_vivado_qor(
         # WNS<0 说明时序违例，实际可达周期 = period + |WNS|
         eff_period = period + abs(wns) if (wns is not None and wns < 0) else period
         if eff_period > 0:
-            fmax_ghz = round(1000.0 / eff_period, 4)  # ns -> GHz
+            # ns -> GHz 是 **1.0 / period**（1 ns 周期 = 1 GHz），不是 1000/period。
+            # 旧写法的 1000.0/eff_period 得到的是 MHz 却当成 GHz 返回，实测
+            # 10 ns 时钟被报成 100.0 GHz（正确值 0.1 GHz），**差 1000 倍**。
+            # 后果：任何现实的 min_fmax_ghz 门禁（如 0.5）都会被静默骗过。
+            fmax_ghz = round(1.0 / eff_period, 6)
 
-    timing_clean = (wns is not None and wns >= 0.0 and tns is not None and tns >= 0.0)
+    # timing_clean 必须同时看：WNS>=0、TNS>=0、且**没有违例端点**。
+    # 旧实现漏了 failing_endpoints —— Vivado 可以 WNS 为正但仍有违例端点。
+    # 同时 hold slack（whs）为负也是不干净。缺数据时保持 None（未知），
+    # 不撒谎成 True「干净」。
+    if wns is None or tns is None:
+        timing_clean: Optional[bool] = None
+    else:
+        timing_clean = (
+            wns >= 0.0 and tns >= 0.0
+            and (fep is None or fep == 0)
+            and (whs is None or whs >= 0.0)
+        )
 
     data: Dict[str, Any] = {
         "tool_family": "vivado",
@@ -448,7 +463,7 @@ def parse_vivado_qor(
     # 给 min_fmax_ghz 时 Fmax 低于该值记 E060；require_timing_clean=True 时
     # WNS<0 或有违例端点记 E061。任一违例即令 ok=False（与 coverage_gate 的
     # fail-closed 一致），绝不静默放行。
-    if require_timing_clean and not timing_clean:
+    if require_timing_clean and timing_clean is not True:
         diags.append({
             "severity": "ERROR", "code": "E061", "path": "vivado.timing",
             "message": (f"Timing not clean: WNS={wns}, TNS={tns}, "
@@ -640,6 +655,37 @@ def parse_yosys_lint(log_text: str) -> Dict[str, Any]:
             data=data,
         )
     return ok_result("parse_yosys_lint", data, diagnostics=diags)
+
+
+# Yosys 的时序单元 cell 家族。**不能只匹配 `$dff`** —— 真实 RTL 罕见裸
+# `$dff`，绝大多数带复位/使能，Yosys proc 之后会变成 `$adff`（异步复位）、
+# `$sdff`（同步复位）、`$dffe`（使能）、`$adffe`/`$sdffe`（复位+使能）、
+# `$dffsr`（置位/复位）等。实测一个教科书式双时钟设计（两个 always_ff 带
+# 异步复位）在 Yosys 0.33 下产出 2 个 `$adff`，旧正则一个都匹配不到，
+# 于是 detect_cdc 报告 multi_clock=False / crossing_count=0 —— **完全盲**。
+_DFF_CELL_RE = re.compile(
+    r"cell\s+\$(?:adff|sdff|dffe|adffe|sdffe|dffsr|dff)\s+\S+")
+
+
+# 严格的 SystemVerilog 标识符：只允许字母/数字/下划线/$，且不能以数字开头。
+# 为什么必须这么严：`top` 会被**直接拼进** `yosys -p "<script>"`。Yosys 的 -p
+# 脚本用 `;` 分隔命令，所以 `top="dut; write_verilog /tmp/x"` 会把后面的命令
+# 当成独立 Yosys 命令执行 —— **实测可通过 run_yosys_lint 写出任意文件并返回
+# ok=True**。这不是理论风险。（注：Yosys 0.33 没有 `!cmd` shell 转义，所以
+# 这里是「任意 Yosys 命令 / 任意文件写」，不是 shell 执行；但危害同样严重。）
+_SV_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+
+
+@_requires_tool("yosys")
+def _safe_yosys_top(top: str) -> Optional[str]:
+    """校验并返回可用于 Yosys 脚本的 top 名；非法返回 None。
+
+    空字符串返回 ""（表示「未指定」，调用方按无 top 处理）。
+    """
+    t = (top or "").strip()
+    if not t:
+        return ""
+    return t if _SV_IDENT_RE.match(t) else None
 
 
 def _first_float_v(pat: "re.Pattern[str]", txt: str) -> Optional[float]:
@@ -1317,7 +1363,19 @@ def tool_run_yosys_lint(
         return err_result("run_yosys_lint", f"RTL file not found: {rtl_file}")
 
     import subprocess
-    top_cmd = f"hierarchy -check -top {top};" if top else "hierarchy -check;"
+    safe_top = _safe_yosys_top(top)
+    if safe_top is None:
+        return err_result(
+            "run_yosys_lint",
+            f"Invalid 'top' module name {top!r}: it is injected into a Yosys "
+            "`-p` script, so only a strict SV identifier is allowed "
+            "(letters/digits/_/$, not starting with a digit). ';' and other "
+            "script metacharacters would let it run additional Yosys commands.",
+            diagnostics=[{"severity": "ERROR", "code": "E026",
+                          "path": "yosys.top",
+                          "message": "top is not a strict SV identifier"}],
+        )
+    top_cmd = f"hierarchy -check -top {safe_top};" if safe_top else "hierarchy -check;"
     script = (f"read_verilog -sv {shlex_quote(str(p))}; "
               f"{top_cmd} proc; opt; stat; check")
     try:
@@ -1371,7 +1429,7 @@ def _parse_rtlil_dff_domains(rtlil_text: str) -> Dict[str, str]:
     cur: Optional[Dict[str, str]] = None
     for line in rtlil_text.splitlines():
         s = line.strip()
-        if re.match(r"cell\s+\$dff\s+\S+", s):
+        if _DFF_CELL_RE.match(s):
             cur = {}
             continue
         if cur is None:
@@ -1436,7 +1494,7 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     cur: Optional[Dict[str, str]] = None
     for line in rtlil.splitlines():
         s = line.strip()
-        if re.match(r"cell\s+\$dff\s+\S+", s):
+        if _DFF_CELL_RE.match(s):
             cur = {}
             continue
         if cur is None:
@@ -1664,7 +1722,18 @@ def tool_run_formal(
     if not p.is_file():
         return err_result("run_formal", f"RTL file not found: {rtl_file}")
 
-    top_arg = f"prep -top {top};" if top else "prep;"
+    safe_top = _safe_yosys_top(top)
+    if safe_top is None:
+        return err_result(
+            "run_formal",
+            f"Invalid 'top' module name {top!r}: it is injected into a Yosys "
+            "`-p` script, so only a strict SV identifier is allowed "
+            "(letters/digits/_/$, not starting with a digit).",
+            diagnostics=[{"severity": "ERROR", "code": "E026",
+                          "path": "formal.top",
+                          "message": "top is not a strict SV identifier"}],
+        )
+    top_arg = f"prep -top {safe_top};" if safe_top else "prep;"
     script = (f"read_verilog -formal -sv {shlex_quote(str(p))}; "
               f"{top_arg} async2sync; sat -prove-asserts")
 

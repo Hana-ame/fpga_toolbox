@@ -280,7 +280,8 @@ def _render_mutation_section(mut: Dict[str, Any]) -> str:
         score = round(100.0 * float(mut.get("killed", 0)) / float(mut["total"]), 1)
     return (
         "<section class='card'>"
-        f"<h2>3. 真实 RTL 变异注入杀伤明细（得分 {score}% · {mut.get('killed', 0)}/{mut.get('total', 0)}）</h2>"
+        f"<h2>3. 真实 RTL 变异注入杀伤明细（得分 {html.escape(str(score))}% · "
+        f"{html.escape(str(mut.get('killed', 0)))}/{html.escape(str(mut.get('total', 0)))}）</h2>"
         "<p class='sub'>每次注入真实修改 DUT 源码 → 触发 Verilator 重新编译与仿真 → 确认测试台以非零退出码杀死故障 → try/finally 自动恢复原始 RTL 并校验 0 残留。</p>"
         "<div class='tbl-wrap'><table><thead><tr>"
         "<th>Mutation ID</th><th>目标 RTL</th><th>注入故障说明</th><th>代码变更</th><th>结果</th><th>退出码</th>"
@@ -341,7 +342,9 @@ def _render_project_panel(proj: Dict[str, Any]) -> str:
                 dw = cell.get("dw", 64 if lanes == 1 else (128 if lanes == 4 else 512))
                 st = cell.get("status", "PASS")
                 cnt = cell.get("checks", 2)
-                cells.append(f"<td>{_badge(st)} <span class='muted'>DW={dw} · {cnt}/{cnt} checks</span></td>")
+                cells.append(
+                    f"<td>{_badge(st)} <span class='muted'>DW={html.escape(str(dw))} · "
+                    f"{html.escape(str(cnt))}/{html.escape(str(cnt))} checks</span></td>")
             rows_g.append("<tr>" + "".join(cells) + "</tr>")
         pcie_grid_html = (
             "<section class='card'>"

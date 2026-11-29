@@ -677,6 +677,7 @@ python3 -m fpga_toolbox audit_harness
 | `E023` | `run_sim` | 套件静默跳过 |
 | `E024` | `run_sim` | 要求波形却无有效产物（缺 `--trace` 时 verilator 静默忽略 `$dumpvars`）；或 `require_waveform` 与 `waveform` 矛盾 |
 | `E025` | `run_sim` | `waveform_format=fst` 但环境缺 lz4 开发头文件，无法构建 `--trace-fst` |
+| `E026` | `run_yosys_lint` / `run_formal` | `top` 不是严格 SV 标识符。`top` 被直接拼进 `yosys -p` 脚本，`;` 可串联任意 Yosys 命令（实测可通过 `write_verilog` 写任意文件），故拒绝一切非标识符输入 |
 | `E030` | `run_mutation` | 残留变异未还原 |
 | `E031` | `run_mutation` | 变异得分低于门槛 |
 | `E040` | `audit_harness` | 自审计护栏失效 |

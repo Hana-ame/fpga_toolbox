@@ -190,8 +190,10 @@ def test_parse_vivado_qor_resources_and_timing() -> None:
     assert d["wns"] == -0.123, d["wns"]
     assert d["tns"] == -45.678, d["tns"]
     assert d["failing_endpoints"] == 12, d["failing_endpoints"]
-    # Fmax 从 period+|WNS| 推：1000/(10+0.123) ≈ 98.78 GHz
-    assert d["fmax_ghz"] is not None and abs(d["fmax_ghz"] - 98.78) < 0.05, d["fmax_ghz"]
+    # Fmax 从 period+|WNS| 推。ns -> GHz 是 1/period（1 ns 周期 = 1 GHz），
+    # 所以 1/(10+0.123) ≈ 0.09878 GHz。**旧断言写的是 98.78 GHz —— 差了 1000 倍**，
+    # 等于把 bug 当成规格锁死；那种断言让 min_fmax_ghz 门禁永远骗过。
+    assert d["fmax_ghz"] is not None and abs(d["fmax_ghz"] - 0.09878) < 1e-4, d["fmax_ghz"]
     assert d["timing_clean"] is False  # WNS<0
 
     # 只给 utilization（时序指标为 None，不假通过）

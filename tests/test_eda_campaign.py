@@ -686,9 +686,12 @@ if __name__ == "__main__":
     test_generate_remote_run_script()
     test_run_yosys_lint_missing_file_is_error()
     test_run_formal_missing_file_is_error()
-    # 带 tmp_path / pytest.skip 的 yosys 测试走 pytest 跑（__main__ 下手工补目录）。
-    import pytest as _pytest  # noqa: F401  (仅在直接运行时用于一致性)
-
+    # 带 tmp_path 的 yosys 测试在 __main__ 下手工建临时目录直接调用 ——
+    # **绝不能在这里 import pytest**：CI 的 test-no-eda job 只装 PyYAML，
+    # 没有 pytest，无条件 import 会让整个套件 ModuleNotFoundError 崩溃
+    # （实测确认）。这些测试函数内部各自的 `import pytest` 只在真需要
+    # pytest.skip 时才会执行，而 __main__ 分支已经用 _yosys_available()
+    # 提前分流，不会走到那里。
     _tdp = Path(tempfile.mkdtemp())
     if _yosys_available():
         test_run_yosys_lint_clean_rtl_passes(_tdp)
