@@ -363,6 +363,46 @@ def test_unsupported_bridge_combination_is_disclosed() -> None:
     # （桥接是 auto 检测的，不由 protocol 参数选择）
 
 
+def test_remaining_bridge_templates_emit_real_tb() -> None:
+    """apb->axi4 / pcie->axi4 / axi4->ddr3 三个桥接模板也必须真发射出 TB。
+
+    这三条 dispatch 分支此前无任何测试直达 —— Layer 4 覆盖率门禁把它们读作
+    未覆盖。这里用 examples/multi_bus_ref/full_conversion_suite 里真实存在的
+    三个桥接 DUT 走 emit_bridge()（与生产同一条 dispatch 路径），断言模板
+    真产出 module/端口连线，而不是空串。
+    """
+    print("coverage: apb->axi4 / pcie->axi4 / axi4->ddr3 bridge templates emit")
+    from fpga_toolbox.emitters.bridge import classify_bridge, emit_bridge
+    from fpga_toolbox.iface_extractor import tool_extract_interfaces
+
+    conv = ROOT / "examples/multi_bus_ref/full_conversion_suite"
+    cases = {
+        "apb_to_axi4_buf_bridge.sv": ("apb", "axi4"),
+        "pcie_to_axi4_buf_bridge.sv": ("pcie", "axi4"),
+        "axi4_to_ddr3_buf_ctrl.sv": ("axi4", "ddr3"),
+    }
+    for fname, (want_up, want_dn) in cases.items():
+        p = conv / fname
+        assert p.is_file(), f"missing fixture DUT {p}"
+        r = tool_extract_interfaces(str(p))
+        assert r["ok"], r.get("error")
+        ifs = r["data"]["modules"][0]["interfaces"]
+        got = classify_bridge(ifs)
+        assert got is not None, f"{fname} not classified as a bridge"
+        up_p, dn_p, up_i, dn_i = got
+        assert (up_p, dn_p) == (want_up, want_dn), (fname, up_p, dn_p)
+
+        mod = r["data"]["modules"][0]["module_name"]
+        tb = emit_bridge(mod, "clk", "rst_n", up_p, dn_p, up_i, dn_i)
+        assert isinstance(tb, str) and len(tb) > 200, f"{fname}: TB too short"
+        # 模板必须声明 TB module 并实例化 DUT
+        assert f"module tb_{mod}_bridge" in tb, f"{fname}: no bridge TB module: {tb[:200]}"
+        assert mod in tb.split("module", 1)[1], f"{fname}: DUT not instantiated"
+        # 联合 TB 必须至少有时钟；复位名各模板可能不同（pcie 用 por_n），
+        # 所以只硬性要求 clk 已连线，不假定 rst 信号名。
+        assert "clk" in tb, f"{fname}: clock not wired"
+
+
 def main() -> int:
     test_bridge_recognised_by_role_combination()
     test_bridge_decl_helpers_cover_all_ports()
@@ -373,6 +413,7 @@ def main() -> int:
     test_stream_bridge_detects_missing_conversion()
     test_bridge_r3_handshake_is_lint_clean()
     test_unsupported_bridge_combination_is_disclosed()
+    test_remaining_bridge_templates_emit_real_tb()
     print("\nALL BRIDGE TESTS PASSED")
     return 0
 

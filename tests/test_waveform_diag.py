@@ -291,12 +291,23 @@ def main() -> int:
     test_apb_healthy_no_false_positive()
     test_ready_of_strips_common_channel_prefixes()
     test_missing_path_is_structured_error()
+    # coverage_gate 测试需要 tmp_path fixture；在 __main__/runpy 下没有 pytest，
+    # 手工建临时目录喂进去，确保 Layer 4 tracer 能 trace 到 coverage_gate.py。
+    import tempfile as _tmpf
+    with _tmpf.TemporaryDirectory() as _td:
+        from pathlib import Path as _P
+        _tdp = _P(_td)
+        test_coverage_gate_pass_and_fail(_tdp)
+        test_coverage_gate_parses_real_verilator_point_format(_tdp)
+        test_coverage_gate_accepts_raw_coverage_dat(_tdp)
+        test_parse_coverage_dat_binary_path(_tdp)
+        test_detect_format_vcd_gz_not_dead_branch()
+        test_ahb_lite_deadlock_detected(_tdp)
+        test_reset_window_detected(_tdp)
+        test_vcd_gz_streaming(_tdp)
+        test_signal_slice_markdown_ascii(_tdp)
     print("\nALL WAVEFORM DIAG TESTS PASSED")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
 
 
 def test_detect_format_vcd_gz_not_dead_branch():
@@ -466,3 +477,34 @@ def test_coverage_gate_accepts_raw_coverage_dat(tmp_path):
     r = tool_coverage_gate(str(cov), min_line=1)
     # 有 verilator_coverage 时自动转文本；kind 归一为 line，1/2 覆盖
     assert r["ok"] is True and r["data"]["metrics"]["line"]["total"] >= 1, r.get("error")
+
+
+def test_parse_coverage_dat_binary_path(tmp_path):
+    """_parse_coverage_dat 直连路径：二进制 .dat -> verilator_coverage 转换。
+
+    tool_coverage_gate 只在**文本不以 SystemC 头开头**时才走这条分支；上面
+    那个测试的文件带 SystemC 头，走的是 _parse_coverage_text，因此
+    _parse_coverage_dat 从未被执行。这里直接调用它，覆盖「调 verilator_coverage
+    -> 若失败则返回空映射」的 fail-soft 行为（不许抛异常）。
+    """
+    from fpga_toolbox.coverage_gate import _parse_coverage_dat
+
+    # 垃圾字节：verilator_coverage 无法识别 -> 不产生 .txt -> 返回 {}
+    junk = tmp_path / "garbage.dat"
+    junk.write_bytes(b"\x00\x01\x02 not a real coverage database \xff")
+    out = _parse_coverage_dat(junk)
+    assert isinstance(out, dict), out  # 绝不抛异常，最差返回空映射
+
+    # 文本变体：verilator_coverage --write 能接受的点格式
+    real = tmp_path / "real.dat"
+    real.write_text(
+        "# SystemC::Coverage-3\n"
+        "C '\x01f\x02a.sv\x01l\x021\x01n\x021\x01page\x02v_line/a\x01o\x02block\x01h\x02TOP' 3\n",
+        encoding="utf-8",
+    )
+    out2 = _parse_coverage_dat(real)
+    assert isinstance(out2, dict), out2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

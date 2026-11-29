@@ -560,16 +560,15 @@ def main() -> int:
     test_run_sim_backend_dispatch()
     test_run_sim_iverilog_backend_real_run()
     test_emit_testbench_iverilog_backend()
+    test_parse_vivado_qor_resources_and_timing()
+    test_parse_yosys_stat_and_nextpnr()
+    test_parse_yosys_lint_gate()
     test_run_yosys_lint_live()
     test_detect_cdc_cross_domain_sampling()
     test_slang_mutation_targets_cst_walk()
     test_emit_testbench_iverilog_full_pass()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
 
 
 def test_run_yosys_lint_live() -> None:
@@ -656,3 +655,7 @@ def test_detect_cdc_cross_domain_sampling() -> None:
         # RTL 文件不存在 -> 结构化报错
         r3 = call_tool("detect_cdc", {"rtl_file": str(Path(td) / "nope.sv")})
         assert r3["ok"] is False, r3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

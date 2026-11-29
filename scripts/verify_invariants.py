@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import trace
 from pathlib import Path
 from typing import Callable, List, Tuple
@@ -199,13 +200,22 @@ def _check_layer4_function_coverage() -> Tuple[bool, str]:
 
     def _run_suites() -> None:
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            for tf in sorted((ROOT / "tests").glob("test_*.py")):
-                try:
-                    runpy.run_path(str(tf), run_name="__main__")
-                except SystemExit as e:
-                    if e.code not in (0, None):
-                        raise RuntimeError(f"{tf.name} exited with {e.code}") from e
+        # trace.Trace / runfunc 只跟踪**当前线程**。任何在后台线程里执行的代码
+        # （典型：MCP Streamable HTTP 的 serve_http 起 ThreadingHTTPServer，
+        # _send_json/do_POST/do_GET 全在 server 线程里跑）都不会被计数，
+        # 于是这些函数被永久误判为「未覆盖」——门禁报的是假阴性，不是真缺口。
+        # threading.settrace 让新起的线程也套上同一个 globaltrace。
+        threading.settrace(tracer.globaltrace)
+        try:
+            with contextlib.redirect_stdout(buf):
+                for tf in sorted((ROOT / "tests").glob("test_*.py")):
+                    try:
+                        runpy.run_path(str(tf), run_name="__main__")
+                    except SystemExit as e:
+                        if e.code not in (0, None):
+                            raise RuntimeError(f"{tf.name} exited with {e.code}") from e
+        finally:
+            threading.settrace(None)
 
     tracer.runfunc(_run_suites)
     hits_by_file = {}

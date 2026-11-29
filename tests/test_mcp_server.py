@@ -565,6 +565,14 @@ def test_mcp_http_transport() -> None:
             {"jsonrpc": "2.0", "id": 3, "method": "ping"}))
         assert conn.getresponse().status == 404
 
+        # GET 面必须整体关闭（无 SSE 流 / 无调试页）—— 任何 GET 都 404，
+        # 避免 HTTP 传输顺带暴露信息面。这里直接打 do_GET 分支。
+        conn.request("GET", "/mcp")
+        g = conn.getresponse()
+        assert g.status == 404, f"GET /mcp 应为 404，实际 {g.status}"
+        gbody = json.loads(g.read().decode("utf-8"))
+        assert "error" in gbody, gbody
+
         # 不发 CORS 头（安全默认：降低跨源打本地工具的风险）
         conn.request("POST", "/mcp", body=json.dumps(
             {"jsonrpc": "2.0", "id": 4, "method": "ping"}))

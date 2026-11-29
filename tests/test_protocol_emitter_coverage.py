@@ -1742,12 +1742,27 @@ def main() -> int:
     test_master_role_is_explained_on_direction_mismatch()
     test_axi4_stream_template_runs_and_catches_stuck_ready()
     test_ddr5_spi_ethernet_templates_run_and_detect_faults()
+    # 以下用例原本定义了却从未登记进 main() —— Layer 4 (runpy/__main__ 追踪)
+    # 只跑 main() 里登记的函数，未登记的等于死测试：既没在 CI 的
+    # `python tests/test_xxx.py` 里跑，也没被覆盖率 tracer 计入，直接导致
+    # i2c/uart/wishbone 原生模板与 suggest_mutations 覆盖率驱动的函数
+    # 读作「未覆盖」。这里按需喂 tempfile 临时目录（替代 pytest 的 tmp_path）。
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        from pathlib import Path as _P
+        _tdp = _P(_td)
+        test_axi4_stream_no_illegal_disable(_tdp)
+        test_uart_i2c_wishbone_emitters_emit_and_lint()
+        test_native_emitters_generate_clock(_tdp)
+        test_ahb_lite_template_structural_soundness(_tdp)
+        test_wishbone_read_has_output_arg(_tdp)
+        test_i2c_target_addr_no_width_expand(_tdp)
+        test_suggest_mutations_generates_valid_spec(_tdp)
+        test_suggest_mutations_deterministic(_tdp)
+        test_suggest_mutations_coverage_driven(_tdp)
+        test_suggest_mutations_coverage_path_in_schema()
     print("ALL test_protocol_emitter_coverage.py TESTS PASSED")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
 
 
 def test_uart_i2c_wishbone_emitters_emit_and_lint() -> None:
@@ -2070,3 +2085,7 @@ def test_suggest_mutations_coverage_path_in_schema():
     props = TOOL_REGISTRY["suggest_mutations"]["inputSchema"]["properties"]
     assert "coverage_path" in props, "coverage_path 未暴露在 suggest_mutations schema"
     assert props["coverage_path"]["type"] == "string"
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

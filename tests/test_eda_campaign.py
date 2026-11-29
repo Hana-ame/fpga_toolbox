@@ -350,6 +350,108 @@ def test_clean_pt_netlist_residual_guard() -> None:
         assert r3["ok"] is True, "comment-only mention wrongly flagged as residual"
 
 
+def _yosys_available() -> bool:
+    import shutil
+
+    return shutil.which("yosys") is not None
+
+
+def test_run_yosys_lint_clean_rtl_passes(tmp_path: "Path") -> None:
+    """综合干净的正向 RTL 必须返回 ok=True 且 synth_clean=True（非缺失数据）。"""
+    import pytest
+
+    if not _yosys_available():
+        pytest.skip("yosys not installed")
+
+    from fpga_toolbox.eda_campaign import tool_run_yosys_lint
+
+    rtl = tmp_path / "counter.v"
+    rtl.write_text(
+        "module counter(\n"
+        "  input wire clk,\n"
+        "  input wire rst_n,\n"
+        "  output reg [7:0] cnt\n"
+        ");\n"
+        "  always @(posedge clk or negedge rst_n) begin\n"
+        "    if (!rst_n) cnt <= 8'd0;\n"
+        "    else cnt <= cnt + 8'd1;\n"
+        "  end\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    res = tool_run_yosys_lint(str(rtl), top="counter")
+    assert res["ok"] is True, f"clean RTL should pass lint: {res.get('error')}"
+    assert res["data"]["synth_clean"] is True
+    assert res["data"]["latch_signals"] == []
+    assert res["data"]["dlatch_cells"] == 0
+    assert res["data"]["comb_loops"] == []
+    assert res["data"]["yosys_returncode"] == 0
+    assert res.get("diagnostics") == []
+
+
+def test_run_yosys_lint_flags_inferred_latch(tmp_path: "Path") -> None:
+    """推断出 Latch 的组合逻辑必须 fail-closed 并报 E070（核心检测路径）。"""
+    import pytest
+
+    if not _yosys_available():
+        pytest.skip("yosys not installed")
+
+    from fpga_toolbox.eda_campaign import tool_run_yosys_lint
+
+    # 组合逻辑缺 else 分支 -> Yosys 推断 Latch -> E070。
+    rtl = tmp_path / "latchy.v"
+    rtl.write_text(
+        "module latchy(\n"
+        "  input wire en,\n"
+        "  input wire d,\n"
+        "  output reg q\n"
+        ");\n"
+        "  always @* begin\n"
+        "    if (en) q = d;\n"
+        "    // 缺 else -> q 需要保持 -> 推断 Latch\n"
+        "  end\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    res = tool_run_yosys_lint(str(rtl), top="latchy")
+    assert res["ok"] is False, "inferred latch must fail the lint gate"
+    codes = {d.get("code") for d in res.get("diagnostics", [])}
+    assert "E070" in codes, f"expected E070 (latch) diagnostic, got {codes}"
+    assert res["data"]["synth_clean"] is False
+    assert res["data"]["latch_signals"] or res["data"]["dlatch_cells"]
+
+
+def test_run_yosys_lint_missing_file_is_error() -> None:
+    """RTL 不存在 -> ok=False，绝不隐式通过。"""
+    from fpga_toolbox.eda_campaign import tool_run_yosys_lint
+
+    res = tool_run_yosys_lint("/nonexistent/does_not_exist_xyz.v")
+    assert res["ok"] is False
+    assert "not found" in (res.get("error") or "")
+
+
+def test_run_yosys_lint_frontend_error_fail_closed(tmp_path: "Path") -> None:
+    """综合前端报错（returncode!=0）必须 fail-closed 报 E072，不能算通过。"""
+    import pytest
+
+    if not _yosys_available():
+        pytest.skip("yosys not installed")
+
+    from fpga_toolbox.eda_campaign import tool_run_yosys_lint
+
+    # 语法错误：缺 endmodule。
+    rtl = tmp_path / "broken.v"
+    rtl.write_text(
+        "module broken(input wire a, output wire y);\n"
+        "  assign y = a & ~a;\n",
+        encoding="utf-8",
+    )
+    res = tool_run_yosys_lint(str(rtl), top="broken")
+    assert res["ok"] is False, "front-end error must not pass"
+    codes = {d.get("code") for d in res.get("diagnostics", [])}
+    assert "E072" in codes, f"expected E072 (front-end error), got {codes}"
+
+
 if __name__ == "__main__":
     test_parse_uvm_log_and_medians()
     test_parse_dc_pt_qor_and_pitfalls()
@@ -362,4 +464,15 @@ if __name__ == "__main__":
     test_qor_thousands_separator()
     test_clean_pt_netlist_residual_guard()
     test_generate_remote_run_script()
+    test_run_yosys_lint_missing_file_is_error()
+    # 带 tmp_path / pytest.skip 的 yosys 测试走 pytest 跑（__main__ 下手工补目录）。
+    import pytest as _pytest  # noqa: F401  (仅在直接运行时用于一致性)
+
+    _tdp = Path(tempfile.mkdtemp())
+    if _yosys_available():
+        test_run_yosys_lint_clean_rtl_passes(_tdp)
+        test_run_yosys_lint_flags_inferred_latch(_tdp)
+        test_run_yosys_lint_frontend_error_fail_closed(_tdp)
+    else:
+        print("SKIP yosys tests (yosys not installed)")
     print("ALL EDA CAMPAIGN TESTS PASSED")
