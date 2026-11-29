@@ -248,6 +248,19 @@ def aggregate_seed_medians(runs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 def parse_dc_pt_qor(report_text: str, raw_log_text: str = "") -> Dict[str, Any]:
     """Parse Synopsys DC/PT QoR report and flag K-2015.06 fake-success & UID pitfalls."""
     diags: List[Dict[str, Any]] = []
+    # 空输入 fail-closed：本模块其他解析器（parse_uvm_log / parse_yosys_stat /
+    # parse_vivado_qor / parse_formal_result）在**函数层**就拒绝空输入，只有
+    # 这一个漏了 —— 空输入返回 ok=True + 全 None。虽然 call_tool 包装层有
+    # "Provide either ... both were empty" 校验挡住正常调用，但直接调用
+    # （scripts/ 与测试都这么用）会得到「解析成功、数据全空」的结论。
+    # 同一模块内语义应一致，否则调用方无法用统一口径处理"没数据"。
+    if not str(report_text or "").strip() and not str(raw_log_text or "").strip():
+        return err_result(
+            "parse_dc_pt_qor",
+            "Provide at least one of report_text / raw_log_text.",
+            diagnostics=[{"severity": "ERROR", "code": "E050", "path": "dc.qor",
+                          "message": "Both report_text and raw_log_text are empty."}],
+        )
     combined = report_text + "\n" + raw_log_text
 
     # Pitfall E046: DC fake-success ("No paths." / UID-423)
@@ -397,6 +410,8 @@ def parse_vivado_qor(
         return err_result(
             "parse_vivado_qor",
             "Provide at least one of utilization_text / timing_text.",
+            diagnostics=[{"severity": "ERROR", "code": "E050", "path": "vivado.qor",
+                          "message": "Both utilization_text and timing_text are empty."}],
         )
 
     resources: Dict[str, int] = {}
@@ -514,6 +529,8 @@ def parse_yosys_stat(stat_text: str, nextpnr_text: str = "") -> Dict[str, Any]:
         return err_result(
             "parse_yosys_stat",
             "Provide at least one of stat_text / nextpnr_text.",
+            diagnostics=[{"severity": "ERROR", "code": "E050", "path": "yosys.stat",
+                          "message": "Both stat_text and nextpnr_text are empty."}],
         )
 
     data: Dict[str, Any] = {"tool_family": "yosys"}

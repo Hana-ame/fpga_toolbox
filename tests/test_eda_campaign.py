@@ -326,6 +326,40 @@ def test_clean_netlist_does_not_short_input_ports() -> None:
             assert n not in tied, f"{name}: 绝不能 tie 输入/时钟 {n!r}，实际 {tied}"
 
 
+def test_all_parsers_reject_empty_input_with_e050() -> None:
+    """同一模块的解析器必须对空输入有**一致**口径：ok=False + E050。
+
+    实测缺陷：eda_campaign 里 6 个解析器，5 个在函数层就拒绝空输入，唯独
+    `parse_dc_pt_qor("")` 返回 ok=True + 全 None。虽然 call_tool 包装层有
+    "Provide either ... both were empty" 挡住正常调用，但 scripts/ 与测试都
+    会**直接调用**底层函数，那时会得到「解析成功、数据全空」的结论。
+    同一模块内语义不一致，调用方无法用统一口径处理「没数据」。
+
+    同时统一诊断码：原先 parse_vivado_qor / parse_yosys_stat 的拒绝没有码，
+    parse_uvm_log / parse_dc_pt_qor 有 E050 —— 现在四者都带 E050。
+    """
+    from fpga_toolbox import eda_campaign as E
+
+    cases = [
+        ("parse_uvm_log", E.parse_uvm_log, {"log_text": ""}),
+        ("parse_dc_pt_qor", E.parse_dc_pt_qor,
+         {"report_text": "", "raw_log_text": ""}),
+        ("parse_vivado_qor", E.parse_vivado_qor,
+         {"utilization_text": "", "timing_text": ""}),
+        ("parse_yosys_stat", E.parse_yosys_stat,
+         {"stat_text": "", "nextpnr_text": ""}),
+    ]
+    for name, fn, kwargs in cases:
+        r = fn(**kwargs)
+        assert r["ok"] is False, f"{name} 对空输入必须 fail-closed，实际 ok=True: {r}"
+        codes = {d.get("code") for d in r.get("diagnostics", [])}
+        assert "E050" in codes, f"{name} 空输入必须给 E050，实际 codes={codes}: {r}"
+
+    # 非空输入仍必须正常工作（别为了 fail-closed 把正常路径也拒了）
+    ok = E.parse_dc_pt_qor("Critical Path Slack: -0.5\n", "")
+    assert ok["ok"] is True and ok["data"]["wns"] == -0.5, ok
+
+
 def test_clean_netlist_for_pt() -> None:
     raw_v = """
 module sub_cfg (input clk, output [1:0] q_a, output q_b);
@@ -800,6 +834,7 @@ if __name__ == "__main__":
     test_parse_uvm_log_and_medians()
     test_parse_dc_pt_qor_and_pitfalls()
     test_parse_dc_pt_qor_rejects_unparseable_text()
+    test_all_parsers_reject_empty_input_with_e050()
     test_timing_table_integer_wns_does_not_eat_failing_endpoints()
     test_dc_pt_qor_clean_timing_without_violation_row()
     test_parse_yosys_stat_rejects_unparseable_text()
