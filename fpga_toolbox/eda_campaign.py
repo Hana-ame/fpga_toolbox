@@ -1495,3 +1495,153 @@ def tool_generate_remote_run_script(
         "remote_work_dir": remote_work_dir,
         "use_dev_shm": bool(use_dev_shm),
     })
+
+
+def parse_formal_result(log_text: str) -> Dict[str, Any]:
+    """解析 Yosys ``sat -prove-asserts`` 的输出，判定断言是否被证明。
+
+    **为什么必须解析文本而不是看 returncode**：实测 Yosys 0.33 在断言被证伪时
+    依然 ``returncode == 0``（打印 ``SAT proof finished - model found: FAIL!``
+    后正常退出）。任何以退出码为准的门禁都会把「断言被推翻」静默判成通过 ——
+    这正是本项目要拦的 anti-false-pass 场景。
+
+    判定口径：
+      * 日志出现 ``no model found: SUCCESS`` -> 该 assert 被证明；
+      * 日志出现 ``model found: FAIL``      -> 找到反例，断言被推翻（E080）；
+      * 两者都没有                        -> 无法判定，fail-closed（E081）。
+    """
+    text = log_text or ""
+    data: Dict[str, Any] = {
+        "proved": [],
+        "falsified": [],
+        "undetermined": False,
+        "asserts_total": 0,
+    }
+    diags: List[Dict[str, Any]] = []
+
+    for m in re.finditer(r"Import proof for assert: (.+)", text):
+        data["asserts_total"] += 1
+
+    proved = re.findall(r"no model found: SUCCESS", text)
+    falsified = re.findall(r"model found: FAIL", text)
+
+    if falsified:
+        data["falsified"] = [f"SAT counterexample #{i+1}"
+                             for i in range(len(falsified))]
+        diags.append({
+            "severity": "ERROR", "code": "E080", "path": "formal.assert",
+            "message": (f"{len(falsified)} assertion(s) could not be proven - "
+                        "a counterexample model was found. Yosys still exits 0 "
+                        "here, so this MUST be reported from the log, not the "
+                        "return code."),
+        })
+        return err_result("run_formal", "Formal proof failed: assertion(s) falsified.",
+                          diagnostics=diags, data=data)
+
+    if proved:
+        # 关键：Yosys 在**电路里根本没有 assert** 时也会打印
+        # `no model found: SUCCESS!`（无可证伪之物 = 空洞真）。
+        # 若不校验 asserts_total，一个没有任何断言的 RTL 会「通过形式验证」——
+        # 这正是「验证了 0 条性质」被当成「设计正确」的反例，必须拦掉。
+        if data["asserts_total"] == 0:
+            data["undetermined"] = True
+            data["vacuous_success"] = True
+            diags.append({
+                "severity": "ERROR", "code": "E081", "path": "formal.assert",
+                "message": ("Yosys reported SUCCESS but the design contains no "
+                            "assert statements - this is a vacuous proof "
+                            "(nothing was verified). Add SVA asserts; verifying "
+                            "zero properties is not a pass."),
+            })
+            return err_result(
+                "run_formal",
+                "Vacuous formal success: no assert statement was found in the RTL.",
+                diagnostics=diags, data=data)
+        data["proved"] = [f"assert #{i+1}" for i in range(len(proved))]
+        return ok_result("run_formal", data)
+
+    # 既没有 SUCCESS 也没有 FAIL：没跑到断言 / Yosys 前端就挂了 -> fail-closed
+    data["undetermined"] = True
+    diags.append({
+        "severity": "ERROR", "code": "E081", "path": "formal.assert",
+        "message": ("Could not determine the proof outcome (no SUCCESS/FAIL "
+                    "marker in the Yosys log). Treat as failure - a formal "
+                    "gate must never pass by absence of evidence."),
+    })
+    return err_result("run_formal", "Formal proof outcome undetermined.",
+                      diagnostics=diags, data=data)
+
+
+def tool_run_formal(
+    rtl_file: str,
+    top: str = "",
+    timeout: int = 180,
+) -> Dict[str, Any]:
+    """对含 SVA ``assert`` 的 RTL 跑 Yosys 形式验证（``sat -prove-asserts``）。
+
+    P1「形式化验证」的落地：**不依赖 SymbiYosys/sby**（本机未安装），直接用
+    Yosys 内建的 ``sat`` pass 做有界/组合证明。流程：
+
+        read_verilog -formal -sv <file>
+        prep -top <top>     # 处理完 always/process
+        async2sync          # 异步复位等转为同步
+        sat -prove-asserts  # 逐个证明 assert
+
+    关键：Yosys 在断言被证伪时**退出码仍为 0**，所以这里用 parse_formal_result
+    解析日志判定，绝不看 returncode（否则等于把 E080 静默放过）。
+
+    不含任何 ``assert`` 的 RTL 会得到 E081（无法判定），这是刻意 fail-closed：
+    「没有断言可证」不等于「设计正确」。
+    """
+    import shutil as _sh
+    from pathlib import Path as _P
+
+    if _sh.which("yosys") is None:
+        return err_result(
+            "run_formal",
+            "Yosys is not installed (or not on PATH); it is required for the "
+            "built-in formal (sat) backend.",
+            diagnostics=[{"severity": "ERROR", "code": "E020", "path": "eda_env.yosys",
+                          "message": "yosys not found on PATH"}],
+        )
+    p = _P(rtl_file)
+    if not p.is_file():
+        return err_result("run_formal", f"RTL file not found: {rtl_file}")
+
+    top_arg = f"prep -top {top};" if top else "prep;"
+    script = (f"read_verilog -formal -sv {shlex_quote(str(p))}; "
+              f"{top_arg} async2sync; sat -prove-asserts")
+
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["yosys", "-p", script],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return err_result(
+            "run_formal",
+            f"Formal proof timed out after {timeout}s.",
+            diagnostics=[{"severity": "ERROR", "code": "E052",
+                          "path": "formal.assert", "message": "yosys sat timed out"}],
+        )
+
+    log = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    res = parse_formal_result(log)
+    data = res.get("data") or {}
+    data["yosys_returncode"] = proc.returncode
+    data["rtl_file"] = str(p.resolve())
+    if top:
+        data["top"] = top
+    out = dict(res)
+    out["data"] = data
+    # 前端错误（语法/找不到 assert 模块）即便解析出 SUCCESS 也要 fail-closed
+    if proc.returncode != 0 and res.get("ok"):
+        return err_result(
+            "run_formal",
+            f"Yosys exited {proc.returncode} (front-end error); see log.",
+            diagnostics=[{"severity": "ERROR", "code": "E072", "path": "formal.assert",
+                          "message": f"Yosys exited non-zero ({proc.returncode})."}],
+            data=data,
+        )
+    return out

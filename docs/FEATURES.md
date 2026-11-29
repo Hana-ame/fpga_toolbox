@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，25 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，26 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -732,6 +732,8 @@ python3 -m fpga_toolbox audit_harness
 | `E071` | 检测到组合环（`combinational loop`）；不可时序收敛 —— fail-closed |
 | `E052` | `run_yosys_lint` 跑 Yosys 综合超时（`timeout` 秒） |
 | `E072` | Yosys 前端非零退出（语法/结构错误，没综合成）—— 不能算「综合干净」通过 |
+| `E080` | `run_formal`：断言被证伪（Yosys 日志 `model found: FAIL`）。**注意 Yosys 此时退出码仍为 0**，所以必须从日志判定，不能看 returncode |
+| `E081` | `run_formal`：无法判定证明结果（日志既无 SUCCESS 也无 FAIL），或 RTL 里**没有任何 assert**（Yosys 对零断言也打印 SUCCESS = 空洞真）。验证了 0 条性质不是通过 |
 
 ---
 
@@ -782,7 +784,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 25 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 26 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

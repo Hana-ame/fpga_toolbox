@@ -421,6 +421,93 @@ def test_run_yosys_lint_flags_inferred_latch(tmp_path: "Path") -> None:
     assert res["data"]["latch_signals"] or res["data"]["dlatch_cells"]
 
 
+def test_run_formal_proves_true_assert(tmp_path: "Path") -> None:
+    """形式验证：真断言必须被证明（proved 非空、ok=True）。
+
+    用 Yosys 内建 sat -prove-asserts，不需要 SymbiYosys/sby。
+    """
+    import pytest
+
+    if not _yosys_available():
+        pytest.skip("yosys not installed")
+
+    from fpga_toolbox.eda_campaign import tool_run_formal
+
+    rtl = tmp_path / "good.sv"
+    rtl.write_text(
+        "module dut(input logic [3:0] a, b, output logic [4:0] y);\n"
+        "  assign y = a + b;\n"
+        "  always_comb assert (y == {1'b0,a} + {1'b0,b});\n"
+        "endmodule\n", encoding="utf-8")
+    r = tool_run_formal(str(rtl), top="dut")
+    assert r["ok"] is True, (r.get("error"), r.get("diagnostics"))
+    assert r["data"]["proved"], r["data"]
+    assert r["data"]["asserts_total"] >= 1, r["data"]
+
+
+def test_run_formal_falsified_assert_is_caught(tmp_path: "Path") -> None:
+    """形式验证：被推翻的断言必须报 E080。
+
+    关键陷阱：**Yosys 在断言被证伪时 returncode 仍是 0**。任何以退出码为准的
+    门禁都会把「断言被推翻」静默判成通过。这里同时锁 returncode==0 与 ok=False，
+    证明本工具是从日志文本判定的。
+    """
+    import pytest
+
+    if not _yosys_available():
+        pytest.skip("yosys not installed")
+
+    from fpga_toolbox.eda_campaign import tool_run_formal
+
+    rtl = tmp_path / "bad.sv"
+    rtl.write_text(
+        "module dut(input logic [3:0] a, b, output logic [4:0] y);\n"
+        "  assign y = a + b;\n"
+        "  always_comb assert (y == a);\n"  # 假：y 是 a+b
+        "endmodule\n", encoding="utf-8")
+    r = tool_run_formal(str(rtl), top="dut")
+    assert r["ok"] is False, "falsified assertion must not pass"
+    codes = {d.get("code") for d in r.get("diagnostics", [])}
+    assert "E080" in codes, f"expected E080, got {codes}"
+    assert r["data"]["yosys_returncode"] == 0, (
+        "本测试的前提：Yosys 证伪时退出码仍为 0；若 Yosys 行为改变需同步调整解析")
+
+
+def test_run_formal_no_asserts_is_vacuous_failure(tmp_path: "Path") -> None:
+    """无断言时 Yosys 也打印 SUCCESS（空洞真）—— 必须 fail-closed 报 E081。
+
+    实测 Yosys 0.33：电路里没有任何 assert 时仍输出
+    `SAT proof finished - no model found: SUCCESS!`。若不校验断言条数，
+    一个零断言的 RTL 会「通过形式验证」= 验证了 0 条性质被当成设计正确。
+    """
+    import pytest
+
+    if not _yosys_available():
+        pytest.skip("yosys not installed")
+
+    from fpga_toolbox.eda_campaign import tool_run_formal
+
+    rtl = tmp_path / "none.sv"
+    rtl.write_text(
+        "module dut(input logic [3:0] a, b, output logic [4:0] y);\n"
+        "  assign y = a + b;\n"
+        "endmodule\n", encoding="utf-8")
+    r = tool_run_formal(str(rtl), top="dut")
+    assert r["ok"] is False, "zero asserts must not be a pass"
+    codes = {d.get("code") for d in r.get("diagnostics", [])}
+    assert "E081" in codes, f"expected E081 (vacuous), got {codes}"
+    assert r["data"]["asserts_total"] == 0, r["data"]
+
+
+def test_run_formal_missing_file_is_error() -> None:
+    """RTL 不存在 -> ok=False，绝不隐式通过。"""
+    from fpga_toolbox.eda_campaign import tool_run_formal
+
+    res = tool_run_formal("/nonexistent/nope_formal.sv")
+    assert res["ok"] is False
+    assert "not found" in (res.get("error") or "")
+
+
 def test_run_yosys_lint_missing_file_is_error() -> None:
     """RTL 不存在 -> ok=False，绝不隐式通过。"""
     from fpga_toolbox.eda_campaign import tool_run_yosys_lint
@@ -465,6 +552,7 @@ if __name__ == "__main__":
     test_clean_pt_netlist_residual_guard()
     test_generate_remote_run_script()
     test_run_yosys_lint_missing_file_is_error()
+    test_run_formal_missing_file_is_error()
     # 带 tmp_path / pytest.skip 的 yosys 测试走 pytest 跑（__main__ 下手工补目录）。
     import pytest as _pytest  # noqa: F401  (仅在直接运行时用于一致性)
 
@@ -473,6 +561,9 @@ if __name__ == "__main__":
         test_run_yosys_lint_clean_rtl_passes(_tdp)
         test_run_yosys_lint_flags_inferred_latch(_tdp)
         test_run_yosys_lint_frontend_error_fail_closed(_tdp)
+        test_run_formal_proves_true_assert(_tdp)
+        test_run_formal_falsified_assert_is_caught(_tdp)
+        test_run_formal_no_asserts_is_vacuous_failure(_tdp)
     else:
         print("SKIP yosys tests (yosys not installed)")
     print("ALL EDA CAMPAIGN TESTS PASSED")

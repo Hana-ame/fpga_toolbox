@@ -16,6 +16,7 @@ from .eda_campaign import (
     tool_parse_vivado_qor,
     tool_parse_yosys_lint,
     tool_parse_yosys_stat,
+    tool_run_formal,
     tool_run_yosys_lint,
 )
 from .iface_extractor import tool_extract_interfaces
@@ -289,6 +290,20 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "rtl_file": {"type": "string", "description": "Path to the RTL (.v/.sv) file to synthesize and lint."},
                 "timeout": {"type": "integer", "description": "Seconds before the Yosys run is treated as timed out (default 120)."},
                 "top": {"type": "string", "description": "Optional top module name; if omitted Yosys auto-infers the hierarchy."},
+            },
+            "required": ["rtl_file"],
+            "additionalProperties": False
+        },
+    },
+    "run_formal": {
+        "fn": tool_run_formal,
+        "description": "Run built-in Yosys formal verification (sat -prove-asserts) on an RTL file containing SVA assert statements. Does NOT require SymbiYosys/sby. IMPORTANT: Yosys still exits 0 when an assertion is falsified, so this tool judges the proof from the log text, never the return code. Failure to prove (counterexample E080) and inability to determine (E081, e.g. no asserts in the RTL) both reject - fail-closed, verifying nothing is never a pass. Requires Yosys on PATH.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rtl_file": {"type": "string", "description": "Path to the RTL (.v/.sv) file containing assert statements."},
+                "top": {"type": "string", "description": "Optional top module name; if omitted Yosys auto-infers it."},
+                "timeout": {"type": "integer", "description": "Seconds before the formal run is treated as timed out (default 180)."},
             },
             "required": ["rtl_file"],
             "additionalProperties": False

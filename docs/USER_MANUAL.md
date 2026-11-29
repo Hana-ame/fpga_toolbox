@@ -1,6 +1,6 @@
 # `fpga_toolbox` 完整使用说明书、设计原理与实战示例
 
-> 版本：`v0.16.16`（25 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
+> 版本：`v0.17.0`（26 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
 
 ---
 
@@ -92,7 +92,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 
 ---
 
-## 3. 25 个注册原子工具使用说明
+## 3. 26 个注册原子工具使用说明
 
 支持三种调用方式：
 - **统一 CLI**：`python3 -m fpga_toolbox <tool_name> --param value`（object/array 参数支持 `@file.json` 或行内 JSON）
@@ -126,6 +126,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 | 23 | `parse_yosys_lint` | `--log-text|--log-path` | 解析 Yosys 综合日志，拦截推断出的 Latch（`Latch inferred` / `$dlatch`）与组合环；任一隐患即 fail-closed 拒绝（仿真通过 ≠ 综合干净） |
 | 24 | `run_yosys_lint` | `--rtl-file [--top] [--timeout]` | 直接对 RTL 跑 Yosys 综合（read_verilog -sv + hierarchy + proc + opt + stat + check）并过 lint 门禁：推断 Latch -> E070、组合环 -> E071、Yosys 前端报错 -> E072；需本机装 Yosys |
 | 25 | `detect_cdc` | `--rtl-file [--top]` | 检测跨时钟域（CDC）采样隐患：用 Yosys write_rtlil 归属每个寄存器的驱动时钟，标出「D 来自另一时钟域寄存器」的交叉。**启发式**（不代表必然亚稳态，需人工确认同步器）；需本机装 Yosys |
+| 26 | `run_formal` | `--rtl-file [--top] [--timeout]` | 用 Yosys 内建 `sat -prove-asserts` 做形式验证，**不需要 SymbiYosys/sby**。断言被推翻报 E080、无法判定/零断言（空洞真）报 E081，均 fail-closed。**关键**：Yosys 证伪时退出码仍为 0，故本工具从日志文本判定而非退出码；需本机装 Yosys |
 
 ---
 
