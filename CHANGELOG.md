@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.10.0] — 拆分 waveform_diag.py（627 → scan/diagnosis 两层）
+
+### Changed
+- **拆分 `waveform_diag.py`（627 行）为扫描/诊断两层**，延续拆分节奏：
+  - `waveform_scan.py`（459 行）—— 扫描层：格式探测（VCD/.vcd.gz/FST）、流式 VCD 解析（`_scan`）、首 X/Z 传播、复位窗口、AXI/AXI4-Stream/APB/AHB-Lite 死锁扫描、`_ready_of` 前缀剥离。纯扫描，不做结论解释。零硬依赖。
+  - `waveform_diag.py`（175 行）—— 诊断层：把 `_scan` 结果压缩成面向文本 Agent 的结论 + 信号切片渲染。从 `waveform_scan` 导入扫描符号（含 `_ready_of`，供既有 import 点）。
+- 版本号 `0.9.0` → `0.10.0`。工具总数保持 18。
+
+### Tests
+- 全套 158 项通过（1 项为 Verilator 依赖的既有失败）；standalone `test_regression.py` 全部通过。
+
 ## [0.9.0] — 拆分 sv_parser.py（1031 → lexer/builtin_parser/slang_backend）
 
 ### Changed
