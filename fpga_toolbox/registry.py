@@ -13,6 +13,7 @@ from .eda_campaign import (
     tool_parse_dc_pt_qor,
     tool_parse_uvm_log,
     tool_parse_vivado_qor,
+    tool_parse_yosys_stat,
 )
 from .iface_extractor import tool_extract_interfaces
 from .coverage_gate import tool_coverage_gate
@@ -240,6 +241,21 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "utilization_path": {"type": "string", "description": "Path to the Vivado utilization report file."},
                 "timing_text": {"type": "string", "description": "Vivado timing summary content (report_timing_summary). Provide this or timing_path."},
                 "timing_path": {"type": "string", "description": "Path to the Vivado timing summary file."},
+            },
+            "required": [],
+            "additionalProperties": False
+        },
+    },
+    "parse_yosys_stat": {
+        "fn": tool_parse_yosys_stat,
+        "description": "Parse a Yosys `stat` report (and optionally a nextpnr Device utilisation report) into FPGA synthesis metrics: number of cells/wires/wire bits, per-cell-type counts, chip area, and nextpnr resource used/available. Open-source synthesis counterpart to parse_vivado_qor. At least one of stat/nextpnr must be provided; both empty is rejected (fail-closed, never an implicit pass).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stat_text": {"type": "string", "description": "Yosys stat report content (yosys -p stat). Provide this or stat_path."},
+                "stat_path": {"type": "string", "description": "Path to the Yosys stat report file."},
+                "nextpnr_text": {"type": "string", "description": "nextpnr Device utilisation report content (optional)."},
+                "nextpnr_path": {"type": "string", "description": "Path to the nextpnr utilisation report file (optional)."},
             },
             "required": [],
             "additionalProperties": False

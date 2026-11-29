@@ -1,4 +1,4 @@
-# fpga_toolbox v0.16.4 — 融合版 AI Agent FPGA 验证工具箱
+# fpga_toolbox v0.16.5 — 融合版 AI Agent FPGA 验证工具箱
 
 将 **`fpga_toolbox`** 的 AI Agent / MCP 控制面与 **`agent/verilog`** 沉淀出的硬件验证与反静默通过护栏融为一体：
 
@@ -119,7 +119,7 @@ printf '%s\n' \
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商（支持 2025-06-18 / 2025-03-26 / 2024-11-05 / 2024-10-07，未知版本回落最新） |
-| `tools/list` / `tools/call` | 21 个工具；结果同时给出 `content[0].text` 与 **`structuredContent`**（强类型客户端可直读） |
+| `tools/list` / `tools/call` | 22 个工具；结果同时给出 `content[0].text` 与 **`structuredContent`**（强类型客户端可直读） |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `diagnose_waveform` | **波形诊断工具**：把 VCD 压缩成文本结论 —— 首个 X/Z 传播点（信号+时刻）、握手死锁窗口（VALID 拉高后 READY 从未拉高）、恒定信号；零外部依赖 |
 | `prompts/list` / `prompts/get` | 标准流程：`rtl-to-mutation-audit`、`debug-failing-simulation`、`analyze-eda-campaign` |
@@ -153,7 +153,7 @@ Markdown 是唯一事实源，HTML 由它派生（带侧栏目录 + 页内搜索
 
 | Markdown | HTML | 内容 |
 |---|---|---|
-| [`docs/FEATURES.md`](docs/FEATURES.md) | [`docs/FEATURES.html`](docs/FEATURES.html) | **功能手册**：21 个工具的用途、参数与真实输出，诊断码总表，三种调用方式，边界与已知限制 |
+| [`docs/FEATURES.md`](docs/FEATURES.md) | [`docs/FEATURES.html`](docs/FEATURES.html) | **功能手册**：22 个工具的用途、参数与真实输出，诊断码总表，三种调用方式，边界与已知限制 |
 | [`docs/EXAMPLES.md`](docs/EXAMPLES.md) | [`docs/EXAMPLES.html`](docs/EXAMPLES.html) | **示例集**：10 个可直接运行的端到端示例（契约生成链、多协议 TB、静默通过检测、变异测试、三源日志归一化、PT 网表清理、自审计、沙箱逃逸） |
 
 重新生成 HTML（改了 md 之后必须执行，CI 会校验同步）：

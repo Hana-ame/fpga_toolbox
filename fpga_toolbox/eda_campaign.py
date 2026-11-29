@@ -99,6 +99,25 @@ _VIV_FEP_RE = re.compile(r"Failing Endpoints\s*[:=]?\s*([0-9][0-9,]*)", re.I)
 # 抓不到，实测 period=None -> fmax=None。用 _parse_clock_period 表格式解析。
 _VIV_PERIOD_RE = re.compile(r"(?:Clock\s+Period|Period)\s*\((?:ns|ps)\)\s*[:=]?\s*([0-9.]+)", re.I)
 
+# ---- Yosys stat Regexes (P2: 开源综合侧解析，与 Vivado 并列) ----
+# `yosys -p stat` 报告形状：
+#   === design ===
+#      Number of cells:                  234
+#        $_AND_                          100
+#        $_DFF_P_                         80
+#      Chip area for module '\design': 12345.678
+_YOSYS_NCELLS_RE = re.compile(r"Number of cells:\s+([0-9,]+)")
+_YOSYS_NWIRES_RE = re.compile(r"Number of wires:\s+([0-9,]+)")
+_YOSYS_NBITS_RE = re.compile(r"Number of wire bits:\s+([0-9,]+)")
+_YOSYS_AREA_RE = re.compile(r"Chip area for module.*?:\s+([0-9][0-9.]*)")
+# nextpnr report 形状：
+#   Device utilisation:
+#   SLICE   1234/ 218400
+#   LUT4    1000/ 218400
+#   DSP     16/   900
+# 取分子（used），分母（available）单独留作可用量。
+_NEXTPNR_ROW_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s+([0-9]+)\s*/\s*([0-9,]+)", re.M)
+
 
 def parse_uvm_log(log_text: str, expected_frames: Optional[int] = None) -> Dict[str, Any]:
     """Parse a VCS/UVM simulation log and apply strict pass/stale-simv gates."""
@@ -404,6 +423,79 @@ def parse_vivado_qor(
             data=data,
         )
     return ok_result("parse_vivado_qor", data)
+
+
+def parse_yosys_stat(stat_text: str, nextpnr_text: str = "") -> Dict[str, Any]:
+    """Parse a Yosys `stat` report (and optional nextpnr utilization) into FPGA metrics.
+
+    P2「FPGA 综合侧门禁」开源侧解析，与 parse_vivado_qor（Vivado）并列。至少给一份
+    （stat_text / nextpnr_text），都空则 fail-closed（绝不隐式通过）。
+
+    Yosys stat：Number of cells/wires/wire bits + 每种 cell 类型的计数 + Chip area。
+    nextpnr：Device utilisation 表 `TYPE used/available`，取分子（used）与分母
+    （available）—— 资源门禁需要两者才能算占用率。
+    """
+    diags: List[Dict[str, Any]] = []
+    if not str(stat_text or "").strip() and not str(nextpnr_text or "").strip():
+        return err_result(
+            "parse_yosys_stat",
+            "Provide at least one of stat_text / nextpnr_text.",
+        )
+
+    data: Dict[str, Any] = {"tool_family": "yosys"}
+    if str(stat_text or "").strip():
+        txt = stat_text
+        def _int(pat: "re.Pattern[str]") -> Optional[int]:
+            m_ = pat.search(txt)
+            return _to_int(m_.group(1).replace(",", "")) if m_ else None
+
+        data["number_of_cells"] = _int(_YOSYS_NCELLS_RE)
+        data["number_of_wires"] = _int(_YOSYS_NWIRES_RE)
+        data["number_of_wire_bits"] = _int(_YOSYS_NBITS_RE)
+        area_m = _YOSYS_AREA_RE.search(txt)
+        data["chip_area"] = _to_float(area_m.group(1)) if area_m else None
+
+        # 逐 cell 类型计数：`$_AND_   100` 这类行（Yosys 逻辑单元/FF/MUX）
+        cells: Dict[str, int] = {}
+        in_cells = False
+        for ln in txt.splitlines():
+            s = ln.strip()
+            if s.startswith("Number of cells:"):
+                in_cells = True
+                continue
+            if in_cells:
+                parts = s.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    cells[parts[0]] = int(parts[1])
+                elif s and not s[0].isdigit():
+                    # 遇到下一个非 cell 段（Chip area 等）就停止
+                    if not s.startswith("$") and not s.startswith("\\"):
+                        in_cells = False
+        data["cell_types"] = cells
+    else:
+        data["number_of_cells"] = None
+        data["number_of_wires"] = None
+        data["number_of_wire_bits"] = None
+        data["chip_area"] = None
+        data["cell_types"] = {}
+
+    if str(nextpnr_text or "").strip():
+        utilization: Dict[str, Dict[str, int]] = {}
+        for m in _NEXTPNR_ROW_RE.finditer(nextpnr_text):
+            kind, used, avail = m.group(1), _to_int(m.group(2)), _to_int(m.group(3).replace(",", ""))
+            utilization[kind] = {"used": used or 0, "available": avail or 0}
+        data["nextpnr_utilization"] = utilization
+    else:
+        data["nextpnr_utilization"] = {}
+
+    if diags:
+        return err_result(
+            "parse_yosys_stat",
+            f"Detected {len(diags)} Yosys/nextpnr report issue(s).",
+            diagnostics=diags,
+            data=data,
+        )
+    return ok_result("parse_yosys_stat", data)
 
 
 def _first_float_v(pat: "re.Pattern[str]", txt: str) -> Optional[float]:
@@ -987,6 +1079,36 @@ def tool_parse_vivado_qor(
     return {
         "ok": bool(res.get("ok")),
         "tool": "parse_vivado_qor",
+        "data": res.get("data") or {},
+        "diagnostics": res.get("diagnostics") or [],
+        "error": res.get("error"),
+    }
+
+
+def tool_parse_yosys_stat(
+    stat_text: str = "",
+    stat_path: str = "",
+    nextpnr_text: str = "",
+    nextpnr_path: str = "",
+) -> Dict[str, Any]:
+    """解析 Yosys stat 报告（+ 可选 nextpnr utilization）为 FPGA 综合侧指标。
+
+    P2「FPGA 综合侧门禁」开源侧落地项：把开源综合器 Yosys 的统计输出解析成
+    cells/wires/area 计数，nextpnr 报告解析成 Device utilisation（used/available），
+    与 parse_vivado_qor（Vivado）并列。至少给一份（都空则 fail-closed 拒绝）。
+    """
+    res_stat, err_s = _read_text_arg(
+        stat_text, stat_path, "Yosys stat report", tool="parse_yosys_stat")
+    if err_s is not None and (stat_path or stat_text):
+        return err_s
+    res_nxt, err_n = _read_text_arg(
+        nextpnr_text, nextpnr_path, "nextpnr report", tool="parse_yosys_stat")
+    if err_n is not None and (nextpnr_path or nextpnr_text):
+        return err_n
+    res = parse_yosys_stat(stat_text=res_stat or "", nextpnr_text=res_nxt or "")
+    return {
+        "ok": bool(res.get("ok")),
+        "tool": "parse_yosys_stat",
         "data": res.get("data") or {},
         "diagnostics": res.get("diagnostics") or [],
         "error": res.get("error"),

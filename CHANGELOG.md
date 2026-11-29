@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.16.5] — Yosys/nextpnr 解析（P2 FPGA 综合侧门禁，开源侧）
+
+P2「FPGA 综合侧门禁」开源侧落地：解析 Yosys `stat` + nextpnr Device utilisation，
+与 0.16.4 的 parse_vivado_qor（Vivado）并列，覆盖开源综合/布局布线链路。
+
+### Added
+- **新工具 `parse_yosys_stat`**（第 22 个）：
+  - Yosys `stat`：cells/wires/wire bits 计数、逐 cell 类型计数（`$_AND_`/`$_DFF_`/
+    `$_MUX_`…）、chip area。
+  - nextpnr Device utilisation：`TYPE used/available` 两列（门禁要算占用率，光有
+    used 不够）。
+  - 至少给一份（stat/nextpnr），都空则 fail-closed 拒绝（绝不隐式通过）。
+- `eda_campaign.py`：`parse_yosys_stat` + `tool_parse_yosys_stat` + Yosys/nextpnr
+  正则（`_YOSYS_*`/`_NEXTPNR_ROW_RE`）。
+- `registry.py`：注册为第 22 个工具。
+- 测试：`test_parse_yosys_stat_and_nextpnr` 锁 cells/wires/bits/area/逐 cell 计数、
+  nextpnr used+available、都空 fail-closed。
+
+### Changed
+- 版本号 `0.16.4` → `0.16.5`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.4] — Vivado QoR 解析（P2 FPGA 综合侧门禁首个落地项）
 
 P2「FPGA 专属能力」首个落地：补齐 Vivado utilization/timing 报告解析，与已有的

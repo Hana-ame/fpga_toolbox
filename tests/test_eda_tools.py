@@ -213,6 +213,44 @@ def test_parse_vivado_qor_resources_and_timing() -> None:
         assert byp["ok"] and byp["data"]["wns"] == -0.123, byp
 
 
+def test_parse_yosys_stat_and_nextpnr() -> None:
+    print("coverage: parse_yosys_stat 开源综合侧解析（cells/wires/area + nextpnr utilisation）")
+    yosys = (
+        "=== design ===\n\n"
+        "   Number of wires:                 1234\n"
+        "   Number of wire bits:             5678\n"
+        "   Number of cells:                  234\n"
+        "     $_AND_                          100\n"
+        "     $_DFF_P_                         80\n"
+        "     $_MUX_                           54\n"
+        "   Chip area for module '\\\\design': 12345.678\n"
+    )
+    r = call_tool("parse_yosys_stat", {"stat_text": yosys})
+    assert r["ok"], r.get("error")
+    d = r["data"]
+    assert d["number_of_cells"] == 234, d["number_of_cells"]
+    assert d["number_of_wires"] == 1234, d["number_of_wires"]
+    assert d["number_of_wire_bits"] == 5678, d["number_of_wire_bits"]
+    assert d["chip_area"] == 12345.678, d["chip_area"]
+    assert d["cell_types"] == {"$_AND_": 100, "$_DFF_P_": 80, "$_MUX_": 54}, d["cell_types"]
+
+    # nextpnr utilisation：取 used/available 两列（门禁要算占用率）
+    nxt = (
+        "Device utilisation:\n"
+        "   SLICE   1234/ 218400\n"
+        "   LUT4    1000/ 218400\n"
+        "   DSP     16/   900\n"
+    )
+    r2 = call_tool("parse_yosys_stat", {"nextpnr_text": nxt})
+    u = r2["data"]["nextpnr_utilization"]
+    assert u["SLICE"] == {"used": 1234, "available": 218400}, u.get("SLICE")
+    assert u["DSP"] == {"used": 16, "available": 900}, u.get("DSP")
+
+    # 都空 -> fail-closed（绝不隐式通过）
+    r3 = call_tool("parse_yosys_stat", {})
+    assert r3["ok"] is False, r3
+
+
 def test_generate_remote_run_script_tool() -> None:
     print("coverage: generate_remote_run_script tool")
     ok = call_tool("generate_remote_run_script", {
