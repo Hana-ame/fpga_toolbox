@@ -387,3 +387,20 @@ def test_signal_slice_markdown_ascii(tmp_path):
     assert sl["signals_missing"] == []
     assert "### 波形切片" in sl["markdown"]
     assert "`clk`" in sl["markdown"]
+
+
+def test_coverage_gate_pass_and_fail(tmp_path):
+    """v0.13.0: coverage_gate 解析 Verilator 覆盖率并强制最低门禁。"""
+    from fpga_toolbox.coverage_gate import tool_coverage_gate
+    cov = tmp_path / "coverage.txt"
+    cov.write_text(
+        "# SystemC::Coverage-3\nL 90 100\nT 80 100\nB 70 100\n", encoding="utf-8")
+    # PASS: all above floors
+    r = tool_coverage_gate(str(cov), min_line=90, min_toggle=80, min_branch=70)
+    assert r["ok"] is True and r["data"]["passed"] is True
+    # FAIL: line below floor
+    r2 = tool_coverage_gate(str(cov), min_line=95)
+    assert r2["ok"] is False and r2["data"]["violation_count"] >= 1
+    # coverage_gate is registered as a tool
+    from fpga_toolbox import TOOL_REGISTRY
+    assert "coverage_gate" in TOOL_REGISTRY

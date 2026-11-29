@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.14.0] — 覆盖率门禁测试（coverage_gate 回归防护）
+
+### Tests
+- 新增 `test_coverage_gate_pass_and_fail`：验证 coverage_gate 解析 Verilator 覆盖率文本报告、强制最低门禁（PASS/FAIL 两路径）、工具已注册。全套 162 项通过。
+
 ## [0.13.0] — 覆盖率门禁（coverage_gate，Verilator 覆盖率闭环）
 
 ### Added
