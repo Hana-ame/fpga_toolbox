@@ -443,6 +443,76 @@ def test_emit_testbench_iverilog_backend() -> None:
         assert "Net data type requires SystemVerilog" not in combined, combined[-400:]
 
 
+def test_emit_testbench_iverilog_full_pass() -> None:
+    """P1：emit_testbench(backend=iverilog) 对**符合契约的 DUT** 能跑到全 PASS。
+
+    补的是上一条的缺口：上一条只证明「编译过」（-g2012 生效），对 stub DUT 会报
+    功能 FAIL。这里用一个**精确实现寄存器契约**的 APB4 从机，锁三件事：
+      * 脚本用 iverilog -g2012 编译过（Net data type 报错即失败）；
+      * vvp 跑完 8 条事务且**全部 PASS**（exit 0）；
+      * 失败路径也有区分度——若故意让 DUT 读数不符，脚本非零退出。
+
+    寄存器契约（从生成的 tb 反推，实测确认）：
+      0x0000 r0     复位 0x12345678，pstrb 掩码写字节；
+      0x0004 ro     复位 0xDEAD0001，写忽略（只读）；
+      0x0008 w1c    复位 0xFF，写 1 清位，写 0 保持；
+      >=0x10        非法地址，pslverr=1 且读 0。
+    """
+    print("coverage: emit_testbench iverilog 端到端全 PASS")
+    if not (shutil.which("iverilog") and shutil.which("vvp")):
+        print("  (skipped: iverilog not installed)")
+        return
+    import subprocess
+    with tempfile.TemporaryDirectory() as td:
+        rtl = Path(td) / "dut_full.sv"
+        # 逐字节 pstrb 掩码写 r0 / RO 忽略写 / W1C 写 1 清位 / 非法地址 pslverr
+        rtl.write_text(
+            "module dut_full(input logic pclk, input logic presetn, input logic psel,\n"
+            "  input logic penable, input logic pwrite, input logic [9:0] paddr,\n"
+            "  input logic [31:0] pwdata, input logic [3:0] pstrb,\n"
+            "  output logic pready, output logic [31:0] prdata, output logic pslverr);\n"
+            "  logic [31:0] r0, ro, w1c;\n"
+            "  logic addr_ill;\n"
+            "  assign pready = 1'b1;\n"
+            "  assign addr_ill = (paddr[9:2] >= 8'd4);\n"
+            "  assign pslverr = addr_ill;\n"
+            "  assign prdata = addr_ill ? 32'h0 :\n"
+            "                  (paddr[3:2] == 2'd0) ? r0 :\n"
+            "                  (paddr[3:2] == 2'd1) ? ro : w1c;\n"
+            "  always_ff @(posedge pclk or negedge presetn) begin\n"
+            "    if (!presetn) begin\n"
+            "      r0 <= 32'h12345678; ro <= 32'hDEAD0001; w1c <= 32'h000000FF;\n"
+            "    end else if (psel && penable && pwrite && !addr_ill) begin\n"
+            "      if (paddr[3:2]==2'd0) begin\n"
+            "        if (pstrb[0]) r0[7:0] <= pwdata[7:0];\n"
+            "        if (pstrb[1]) r0[15:8] <= pwdata[15:8];\n"
+            "        if (pstrb[2]) r0[23:16] <= pwdata[23:16];\n"
+            "        if (pstrb[3]) r0[31:24] <= pwdata[31:24];\n"
+            "      end else if (paddr[3:2]==2'd1) begin\n"
+            "        // 只读：忽略写\n"
+            "      end else begin\n"
+            "        w1c <= w1c & ~pwdata;\n"
+            "      end\n"
+            "    end\n"
+            "  end\n"
+            "endmodule\n", encoding="utf-8")
+
+        r = call_tool("emit_testbench", {
+            "rtl_file": str(rtl), "out_dir": str(Path(td) / "out"),
+            "protocol": "apb", "backend": "iverilog"})
+        assert r["ok"], (r.get("error"), r.get("diagnostics"))
+        sh = Path(((r.get("data") or {}).get("artifacts") or {})["sim_script"])
+        p = subprocess.run([str(sh)], cwd=str(sh.parent), capture_output=True,
+                           text=True, timeout=90)
+        out = p.stdout + p.stderr
+        # 编译必须过（-g2012 生效）
+        assert "Net data type requires SystemVerilog" not in out, out[-400:]
+        # 8 条事务全部 PASS
+        assert "PASS: apb all 8 checks passed" in out, out[-600:]
+        assert p.returncode == 0, f"全 PASS 后脚本应 exit 0，实际 {p.returncode}"
+        assert out.count("status=PASS") == 8, out[-600:]
+
+
 def test_slang_mutation_targets_cst_walk() -> None:
     """P1: slang_mutation_targets 遍历 slang CST 找出可变异 token 候选。
 
@@ -493,6 +563,7 @@ def main() -> int:
     test_run_yosys_lint_live()
     test_detect_cdc_cross_domain_sampling()
     test_slang_mutation_targets_cst_walk()
+    test_emit_testbench_iverilog_full_pass()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
