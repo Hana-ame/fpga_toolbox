@@ -140,6 +140,42 @@ def test_strip_comments_single_pass_and_string_aware() -> None:
     assert "assign y = a;" in o5, o5
 
 
+def test_eval_int_expr_power_clog2_unknown_and_malformed() -> None:
+    """位宽表达式求值的三个 fail-soft 缺陷。
+
+    1) `2**ADDR_W`（SV 幂运算）不支持 -> 返回 None。真实 RTL 常用
+       `parameter DEPTH = 2**ADDR_W`，位宽推导直接失效。
+    2) `$clog2(未知参数)` -> 旧实现静默返回 **0**（把「未知」当成「深度 1」），
+       端口位宽错乱且无任何报错。必须返回 None 让调用方走保守路径。
+    3) `1:2?3`（冒号在问号前的畸形三元）-> 旧实现 `index(":", _q)` 抛
+       ValueError 冒泡成堆栈，把「表达式不认识」变成「工具崩溃」。
+    """
+    from fpga_toolbox.core.lexer import eval_int_expr
+
+    # 幂运算（含参数化指数）
+    assert eval_int_expr("2**3", {}) == 8
+    assert eval_int_expr("2**8", {}) == 256
+    assert eval_int_expr("2**ADDR_W", {"ADDR_W": 10}) == 1024
+    # 指数过大必须 fail-soft 而不是卡死/爆内存
+    assert eval_int_expr("2**100000", {}) is None
+
+    # $clog2 未知参数必须传播 None，不能静默变 0
+    assert eval_int_expr("$clog2(UNK)", {}) is None
+    assert eval_int_expr("$clog2(1024)", {}) == 10
+    assert eval_int_expr("$clog2(1)", {}) == 0  # IEEE: $clog2(1)==0
+
+    # 畸形三元不得崩溃
+    assert eval_int_expr("1:2?3", {}) is None
+    # 正常三元仍要工作
+    assert eval_int_expr("SEL ? 64 : 32", {"SEL": 1}) == 64
+    assert eval_int_expr("SEL ? 64 : 32", {"SEL": 0}) == 32
+
+    # 基础运算不回归
+    assert eval_int_expr("4+4", {}) == 8
+    assert eval_int_expr("DW*2", {"DW": 8}) == 16
+    assert eval_int_expr("8/0", {}) is None
+
+
 def test_sv_parser_tokenizer_and_header_fixes() -> None:
     """Defect 130: builtin SV 解析器的 5 处缺陷（分词器 / header / 多维位宽）。
 
@@ -919,6 +955,7 @@ def main() -> int:
     test_sv_parser_non_ansi_and_bitfield_width()
     test_s1_sv_literal_constant_stub()
     test_strip_comments_single_pass_and_string_aware()
+    test_eval_int_expr_power_clog2_unknown_and_malformed()
     test_sv_parser_tokenizer_and_header_fixes()
     test_typedef_port_width_placeholders_are_legal()
     test_unexpanded_sv_interface_ports_are_reported()

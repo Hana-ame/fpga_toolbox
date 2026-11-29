@@ -52,6 +52,18 @@ _TOKEN_RE = re.compile(
     re.VERBOSE,
 )
 
+def _bounded_pow(base: int, exp: int) -> int:
+    """受限幂运算：SV 的 `**`，但指数上限 64 以防 CPython 构造天量整数。
+
+    `2**10000000` 会真的尝试分配 ~1.25MB 的整数（还算可控），但 `10**10**9`
+    直接卡死。位宽表达式里的指数绝不超过 64，超出视为「未知」由调用方
+    fail-soft 处理。
+    """
+    if not (0 <= exp <= 64):
+        raise ValueError("exponent out of supported range for width expression")
+    return base ** exp
+
+
 _SAFE_BINOPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -64,6 +76,10 @@ _SAFE_BINOPS = {
     ast.BitAnd: operator.and_,
     ast.BitOr: operator.or_,
     ast.BitXor: operator.xor,
+    # SystemVerilog 幂运算 `**`（常见于位宽推导，如 `2**ADDR_W`）。
+    # 指数必须设上限：`2**10000000` 会让 CPython 尝试构造天文数字整数而卡死。
+    # 位宽表达式里的指数不会超过 64，超出即抛 -> 外层 fail-soft 返回 None。
+    ast.Pow: _bounded_pow,
 }
 
 # 比较运算：三元条件 `localparam DW = SEL ? 64 : 32` 里要用。
@@ -179,14 +195,26 @@ def eval_int_expr(expr: str, params: Dict[str, int]) -> Optional[int]:
     expr = expr.strip()
     if not expr:
         return None
-    expr = re.sub(
-        r"\$clog2\s*\(([^()]+)\)",
-        # $clog2(n) = ceil(log2(n))，且 IEEE 1800 定义 $clog2(1) == 0
-        # （$clog2(0) 也定义为 0）。原式 max(1, (v-1).bit_length()) 在 v=1 时
-        # 得 1 —— 一个只需要 0 位索引的深度-1 存储器会被算成 1 位地址。
-        lambda m: str(_clog2(eval_int_expr(m.group(1), params))),
-        expr,
-    )
+    # $clog2 的内层求值可能返回 None（如 $clog2(未知参数)）。**必须让 None
+    # 向上传播**，绝不能 str(None) 或退化成 0 —— 否则「位宽未知」会被静默
+    # 当成「位宽 0/1」，端口位宽错乱且无任何报错。实测旧实现
+    # `$clog2(UNK)` -> 0。
+    _clog2_failed = False
+
+    def _clog2_sub(m: "re.Match[str]") -> str:
+        nonlocal _clog2_failed
+        inner = eval_int_expr(m.group(1), params)
+        if inner is None:
+            _clog2_failed = True
+            return "0"  # 占位，下面会因 _clog2_failed 直接返回 None
+        # $clog2(n) = ceil(log2(n))；IEEE 1800 定义 $clog2(1)==0、$clog2(0)==0。
+        # 原式 max(1, (v-1).bit_length()) 在 v=1 时得 1 —— 一个只需要 0 位索引
+        # 的深度-1 存储器会被算成 1 位地址。
+        return str(_clog2(inner))
+
+    expr = re.sub(r"\$clog2\s*\(([^()]+)\)", _clog2_sub, expr)
+    if _clog2_failed:
+        return None
     expr = re.sub(
         r"[0-9]+'[sS]?[bBdDhHoO][0-9a-fA-FxXzZ_]+",
         lambda m: str(_parse_sv_literal(m.group(0)) or 0),
@@ -198,11 +226,21 @@ def eval_int_expr(expr: str, params: Dict[str, int]) -> Optional[int]:
     # 保持"未知"而不是猜）。
     if expr.count("?") == 1 and expr.count(":") == 1:
         _q = expr.index("?")
-        _c = expr.index(":", _q)
+        # 冒号必须出现在问号**之后**才是三元。畸形表达式如 "1:2?3"（冒号在
+        # 问号之前）会让 index(":", _q) 抛 ValueError 冒泡成堆栈 —— 实测确认。
+        _c = expr.find(":", _q)
+        if _c == -1:
+            return None
         _cond = expr[:_q].strip()
         _then = expr[_q + 1:_c].strip()
         _else = expr[_c + 1:].strip()
         expr = f"({_then}) if ({_cond}) else ({_else})"
+    elif "?" in expr:
+        # 三元数量/冒号不匹配（如畸形表达式 "1:2?3"，冒号在三元之前）。
+        # 旧实现直接 expr.index(":", _q) -> ValueError 冒泡成堆栈，把「表达式
+        # 不认识」变成「工具崩溃」。位宽解析必须是 fail-soft：返回 None 表示
+        # 未知，让调用方走保守退化路径。
+        return None
 
     try:
         node = ast.parse(expr, mode="eval").body
