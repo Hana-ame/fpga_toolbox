@@ -26,6 +26,7 @@ if __package__ in (None, ""):
     __package__ = "fpga_toolbox"
 
 from .core.types import err_result, ok_result
+from .core.slang_backend import _requires_tool
 
 # ---- VCS / UVM Golden Regexes (Paper 1 DLR-MAC §1.2) ----
 # 数字模式：允许千分位逗号（真实 VCS/DC 日志常写 `10,000`）。
@@ -1311,6 +1312,7 @@ def tool_run_yosys_lint(
     return out
 
 
+@_requires_tool("yosys")
 def _parse_rtlil_dff_domains(rtlil_text: str) -> Dict[str, str]:
     """从 Yosys write_rtlil 输出提取每个寄存器 -> 驱动它的时钟。
 
@@ -1347,6 +1349,7 @@ def _parse_rtlil_dff_domains(rtlil_text: str) -> Dict[str, str]:
     return domain
 
 
+@_requires_tool("yosys")
 def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     """检测跨时钟域（CDC）采样隐患：一个时钟域的寄存器被另一个域的寄存器采样。
 
@@ -1497,6 +1500,7 @@ def tool_generate_remote_run_script(
     })
 
 
+@_requires_tool("yosys")
 def parse_formal_result(log_text: str) -> Dict[str, Any]:
     """解析 Yosys ``sat -prove-asserts`` 的输出，判定断言是否被证明。
 

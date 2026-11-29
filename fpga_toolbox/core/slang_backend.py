@@ -364,6 +364,7 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
     return targets
 
 
+@_requires_tool("slang")
 def _iter_cst_nodes(node: Any, kind: Optional[str] = None):
     """递归产出 CST/AST 里的 dict 节点（可选按 kind 过滤）。"""
     if isinstance(node, dict):
@@ -379,6 +380,7 @@ def _iter_cst_nodes(node: Any, kind: Optional[str] = None):
             yield from _iter_cst_nodes(v, kind)
 
 
+@_requires_tool("slang")
 def slang_mutation_targets(rtl_path: Path) -> Optional[List[str]]:
     """用 slang CST 找出值得变异的表达式文本（操作数 / 标识符）。
 

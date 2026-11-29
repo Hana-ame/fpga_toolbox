@@ -500,21 +500,28 @@ def test_run_formal_no_asserts_is_vacuous_failure(tmp_path: "Path") -> None:
 
 
 def test_run_formal_missing_file_is_error() -> None:
-    """RTL 不存在 -> ok=False，绝不隐式通过。"""
+    """RTL 不存在 -> ok=False，绝不隐式通过（零 EDA 下先报 E020 亦然）。"""
     from fpga_toolbox.eda_campaign import tool_run_formal
 
     res = tool_run_formal("/nonexistent/nope_formal.sv")
     assert res["ok"] is False
-    assert "not found" in (res.get("error") or "")
+    msg = (res.get("error") or "").lower()
+    assert "not found" in msg or "not installed" in msg, msg
 
 
 def test_run_yosys_lint_missing_file_is_error() -> None:
-    """RTL 不存在 -> ok=False，绝不隐式通过。"""
+    """RTL 不存在 -> ok=False，绝不隐式通过。
+
+    零 EDA 环境下工具会先报 E020「Yosys 没装」——同样必须是 ok=False，
+    只是错误文案不同。CI 的 test-no-eda job 就在无 yosys 下跑本文件，
+    这里必须两种环境都成立。
+    """
     from fpga_toolbox.eda_campaign import tool_run_yosys_lint
 
     res = tool_run_yosys_lint("/nonexistent/does_not_exist_xyz.v")
     assert res["ok"] is False
-    assert "not found" in (res.get("error") or "")
+    msg = (res.get("error") or "").lower()
+    assert "not found" in msg or "not installed" in msg, msg
 
 
 def test_run_yosys_lint_frontend_error_fail_closed(tmp_path: "Path") -> None:
