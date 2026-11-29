@@ -15,6 +15,7 @@ from .eda_campaign import (
 from .iface_extractor import tool_extract_interfaces
 from .mutation_runner import tool_run_mutation
 from .repo_indexer import tool_index_repo, tool_resolve_deps
+from .suggest_mutations import tool_suggest_mutations
 from .result_normalizer import tool_normalize_sim_result
 from .sandbox_copier import tool_copy_sandbox
 from .self_auditor import tool_audit_harness
@@ -179,6 +180,22 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "required": ["workdir", "mutation_spec", "test_cmd"],
             "additionalProperties": False
             },
+    },
+    "suggest_mutations": {
+        "fn": tool_suggest_mutations,
+        "description": "Auto-generate mutation specs from RTL source: comparison/boundary/logical/bitwise operator mutations matching the mutation_runner spec contract. Solves the roadmap's 'hand-writing mutations.yaml is expensive' item. Deterministic for a given RTL + seed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rtl_file": {"type": "string", "description": "RTL file to parse for mutation candidates."},
+                "seed": {"type": "integer", "description": "Random seed for candidate ordering (deterministic)."},
+                "max_per_op": {"type": "integer", "description": "Max candidates per mutation operator (default 5)."},
+                "ops": {"type": "array", "items": {"type": "string"}, "description": "Optional filter to only these operators (eq_neq/lt_le/gt_ge/and_or/bitand_bitor)."},
+                "out_spec": {"type": "string", "description": "Optional path to write the generated YAML spec (feed directly into run_mutation)."},
+            },
+            "required": ["rtl_file"],
+            "additionalProperties": False
+        },
     },
     "parse_uvm_log": {
         "fn": tool_parse_uvm_log,

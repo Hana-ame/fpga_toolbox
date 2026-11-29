@@ -1759,3 +1759,49 @@ def test_uart_i2c_wishbone_emitters_emit_and_lint() -> None:
             assert lnt["ok"] and lnt["data"]["error_count"] == 0, (
                 f"{proto} lint_tb failed: {lnt}"
             )
+
+
+def test_suggest_mutations_generates_valid_spec(tmp_path: Path):
+    """v0.9.0: suggest_mutations 自动生成变异规格（解决手写 mutations.yaml 成本高）。
+
+    生成的 spec 必须能被 mutation_runner.load_mutations 直接消费（round-trip），
+    且覆盖多种算子（比较/边界/逻辑）。
+    """
+    import json
+    from fpga_toolbox.mutation_runner import load_mutations
+    from fpga_toolbox.suggest_mutations import tool_suggest_mutations
+
+    rtl = tmp_path / "cnt.sv"
+    rtl.write_text(
+        "module cnt(input logic clk, input logic rst_n, input logic en,\n"
+        "  input logic [7:0] din, output logic [7:0] cnt_o);\n"
+        "  always_ff @(posedge clk or negedge rst_n) begin\n"
+        "    if (!rst_n) cnt_o <= 0;\n"
+        "    else if (en && din == 8'hFF) cnt_o <= cnt_o + 1;\n"
+        "  end\n"
+        "  always_comb begin\n"
+        "    if (cnt_o > 8'd100 && en) state = 3'd7;\n"
+        "  end\n"
+        "endmodule\n", encoding="utf-8")
+    spec_out = tmp_path / "muts.yaml"
+    r = tool_suggest_mutations(str(rtl), seed=1, out_spec=str(spec_out))
+    assert r["ok"], r.get("error")
+    assert r["data"]["suggested"] >= 1
+    # 多种算子被覆盖
+    assert len(r["data"]["by_op"]) >= 2
+    # round-trip: 生成的 spec 能被 mutation_runner 直接加载
+    spec = load_mutations(spec_out)
+    assert len(spec) == r["data"]["suggested"]
+    assert all(set(m) >= {"id", "file", "old", "new", "desc"} for m in spec)
+
+
+def test_suggest_mutations_deterministic(tmp_path: Path):
+    from fpga_toolbox.suggest_mutations import tool_suggest_mutations
+    rtl = tmp_path / "cnt.sv"
+    rtl.write_text(
+        "module c(input logic clk, input logic a, input logic b, output logic y);\n"
+        "  always_comb y = (a == b) && a;\n"
+        "endmodule\n", encoding="utf-8")
+    a = tool_suggest_mutations(str(rtl), seed=1)
+    b = tool_suggest_mutations(str(rtl), seed=1)
+    assert a["data"]["mutations"] == b["data"]["mutations"]  # 同 seed 确定性

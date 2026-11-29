@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.11.0] — 自动生成变异规格（suggest_mutations，覆盖率驱动变异前半）
+
+### Added
+- **新工具 `suggest_mutations`（第 19 个原子工具）**，落地 v0.9.0 roadmap「覆盖率驱动变异」前半——解决点名的「手写 mutations.yaml 成本高」：
+  - 解析 RTL 源码，按结构自动产出 `mutation_runner` 可直接消费的变异 spec（`file`/`old`/`new`/`desc`）。
+  - 变异算子覆盖 5 类典型 RTL 缺陷：等值反转（`==`→`!=`）、边界偏移（`<`→`<=`、`>`→`>=`）、逻辑替换（`&&`→`||`）、位运算替换（`&`→`|`）。
+  - 每个 `old` 带足上下文（±30 字符窗口），确保文件内唯一可定位（避免 mutation_runner 改错地方）。
+  - **确定性**：同 RTL + 同 seed 产出同 spec（失败可复现）。
+  - `out_spec` 直接落 YAML，管道进 `run_mutation`；`ops` 可按算子过滤。
+  - round-trip 契约：生成的 spec 能被 `mutation_runner.load_mutations` 直接加载。
+
+### Changed
+- 版本号 `0.10.0` → `0.11.0`（`pyproject.toml`）。工具总数 18 → 19。
+
+### Tests
+- 新增 2 项：`test_suggest_mutations_generates_valid_spec`（round-trip + 多算子覆盖）、`test_suggest_mutations_deterministic`（同 seed 确定性）。全套 161 项通过。
+
 ## [0.10.0] — 拆分 waveform_diag.py（627 → scan/diagnosis 两层）
 
 ### Changed
