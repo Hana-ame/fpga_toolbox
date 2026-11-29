@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.16.7] — Yosys 综合 Lint 门禁（拦截推断 Latch 与组合环）
+
+P2「可综合性与 Lint 门禁」落地：解析 Yosys 综合日志，拦截「仿真通过但综合后行为
+不确定/不可时序收敛」的隐患 —— 这正是「反静默通过」定位在综合侧的延伸。
+
+### Added
+- **新工具 `parse_yosys_lint`**（第 23 个）：
+  - 拦截**推断出的 Latch**（`Latch inferred for signal` 行 + stat 里的
+    `$dlatch` / `$_DLATCH_*` cell）。组合逻辑缺 else/default 分支即推断锁存器，
+    仿真可能碰巧通过，综合后行为不确定。
+  - 拦截**组合环**（`Found a combinational loop`）—— 不可时序收敛。
+  - fail-closed：任一隐患即 `ok=False`（与 coverage_gate 口径一致）。
+- `eda_campaign.py`：`parse_yosys_lint` + `tool_parse_yosys_lint`。
+- `registry.py`：注册为第 23 个工具。
+- 测试：`test_parse_yosys_lint_gate` 锁 latch（E070）、组合环（E071）、干净设计
+  通过、空输入 fail-closed 四条路径。
+
+### Changed
+- 版本号 `0.16.6` → `0.16.7`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.6] — Vivado QoR 时序门禁（E060/E061 回归门禁）
 
 P2「资源与时序门禁」补上门禁层：0.16.4 的 parse_vivado_qor 只产数据，**门禁才

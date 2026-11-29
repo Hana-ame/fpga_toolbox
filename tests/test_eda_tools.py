@@ -251,6 +251,46 @@ def test_parse_yosys_stat_and_nextpnr() -> None:
     assert r3["ok"] is False, r3
 
 
+def test_parse_yosys_lint_gate() -> None:
+    """P2: parse_yosys_lint 拦截推断 latch 与组合环（综合侧 Lint 门禁）。
+
+    仿真通过 ≠ 综合干净：组合逻辑缺 else 分支会推断出锁存器，综合后行为不确定、
+    不可时序收敛，但前端仿真可能碰巧 PASS。fail-closed：发现任一隐患即 ok=False。
+    """
+    print("coverage: parse_yosys_lint 综合 lint 门禁（latch + comb loop）")
+    # 真实 Yosys 0.33 日志（推断 latch）：stat 里有 $dlatch cell
+    latch_log = (
+        "  Latch inferred for signal `\\latchy.\\q' from process "
+        "`\\latchy.$proc$1': $auto$proc_dlatch.cc:427:proc_dlatch$15\n"
+        "   Number of cells:                  1\n"
+        "     $dlatch                         1\n"
+    )
+    r = call_tool("parse_yosys_lint", {"log_text": latch_log})
+    assert r["ok"] is False, r  # fail-closed：有 latch 必失败
+    d = r["data"]
+    assert d["latch_signals"] == ["\\latchy.\\q"], d["latch_signals"]
+    assert d["dlatch_cells"] == 1, d["dlatch_cells"]
+    codes = {x.get("code") for x in (r.get("diagnostics") or [])}
+    assert "E070" in codes, codes
+
+    # 组合环 -> E071
+    loop_log = "Found a combinational loop in module `comb'.\n"
+    r2 = call_tool("parse_yosys_lint", {"log_text": loop_log})
+    d2 = r2["data"]
+    assert r2["ok"] is False and d2["comb_loops"], d2
+    codes2 = {x.get("code") for x in (r2.get("diagnostics") or [])}
+    assert "E071" in codes2, codes2
+
+    # 干净设计 -> ok=True
+    clean_log = "   Number of cells:                  4\n     $_AND_        4\n"
+    r3 = call_tool("parse_yosys_lint", {"log_text": clean_log})
+    assert r3["ok"] is True and r3["data"]["synth_clean"] is True, r3
+
+    # 空 -> fail-closed 拒绝（绝不隐式通过）
+    r4 = call_tool("parse_yosys_lint", {})
+    assert r4["ok"] is False, r4
+
+
 def test_generate_remote_run_script_tool() -> None:
     print("coverage: generate_remote_run_script tool")
     ok = call_tool("generate_remote_run_script", {

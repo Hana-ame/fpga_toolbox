@@ -1,6 +1,6 @@
 # `fpga_toolbox` 完整使用说明书、设计原理与实战示例
 
-> 版本：`v0.16.6`（22 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
+> 版本：`v0.16.7`（23 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
 
 ---
 
@@ -92,7 +92,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 
 ---
 
-## 3. 22 个注册原子工具使用说明
+## 3. 23 个注册原子工具使用说明
 
 支持三种调用方式：
 - **统一 CLI**：`python3 -m fpga_toolbox <tool_name> --param value`（object/array 参数支持 `@file.json` 或行内 JSON）
@@ -123,6 +123,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 | 20 | `coverage_gate` | `--coverage-path [--min-line] [--min-toggle] [--min-branch]` | 解析 Verilator 覆盖率报告并强制最低覆盖率门禁；解析不出即失败（fail-closed，绝不隐式通过） |
 | 21 | `parse_vivado_qor` | `--utilization-text|--utilization-path [--timing-text|--timing-path]` | 解析 Vivado utilization + timing 报告为资源计数（LUT/Registers/BRAM/DSP）与时序指标（WNS/TNS/Failing Endpoints/Fmax，由 clock period+WNS 推）；至少给一份，都空则 fail-closed 拒绝（绝不隐式通过） |
 | 22 | `parse_yosys_stat` | `--stat-text|--stat-path [--nextpnr-text|--nextpnr-path]` | 解析 Yosys `stat` 报告为综合指标（cells/wires/wire bits/逐 cell 类型计数/chip area）+ 可选 nextpnr Device utilisation（used/available）；开源综合侧，与 `parse_vivado_qor` 并列；至少给一份，都空则 fail-closed 拒绝 |
+| 23 | `parse_yosys_lint` | `--log-text|--log-path` | 解析 Yosys 综合日志，拦截推断出的 Latch（`Latch inferred` / `$dlatch`）与组合环；任一隐患即 fail-closed 拒绝（仿真通过 ≠ 综合干净） |
 
 ---
 

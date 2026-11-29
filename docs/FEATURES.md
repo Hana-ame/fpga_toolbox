@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，22 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，23 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -724,6 +724,13 @@ python3 -m fpga_toolbox audit_harness
 | `E090` | 覆盖率报告无法解析（不是 `# SystemC::Coverage` 报告且 `verilator_coverage` 不可用）；fail-closed，绝不隐式通过 |
 | `E091` | 覆盖率门禁失败：line/toggle/branch 覆盖率低于配置下限（`min_line`/`min_toggle`/`min_branch`） |
 
+### `parse_yosys_lint` 专用（综合侧 Lint 门禁）
+
+| 码 | 含义 |
+|---|---|
+| `E070` | 综合推断出 Latch（`Latch inferred` / `$dlatch` / `$_DLATCH_*` cell）；仿真可能碰巧通过，综合后行为不确定 —— fail-closed |
+| `E071` | 检测到组合环（`combinational loop`）；不可时序收敛 —— fail-closed |
+
 ---
 
 ## 5. 三种调用方式
@@ -773,7 +780,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 22 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 23 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

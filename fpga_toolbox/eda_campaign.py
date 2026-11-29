@@ -530,6 +530,71 @@ def parse_yosys_stat(stat_text: str, nextpnr_text: str = "") -> Dict[str, Any]:
     return ok_result("parse_yosys_stat", data)
 
 
+def parse_yosys_lint(log_text: str) -> Dict[str, Any]:
+    """Parse a Yosys synthesis log and flag synthesizability hazards (P2 综合侧 Lint 门禁).
+
+    拦截两类「仿真通过但综合不了/行为不对」的隐患：
+
+    * **推断出 Latch** —— ``Latch inferred for signal`` 行（以及 stat 里的
+      ``$_DLATCH_*`` / ``$dlatch`` cell）。组合逻辑缺 else/default 分支就会推断出
+      锁存器，仿真可能碰巧通过，综合后行为不确定且不可时序收敛。
+    * **组合环** —— ``Found a combinational loop`` / ``feedback path`` 行。
+
+    fail-closed：发现任一隐患即 ok=False（与 coverage_gate 口径一致），绝不隐式通过。
+    无 latch 也无 loop 时 ok=True（那是「综合干净」的正向结论，不是缺失数据）。
+    """
+    diags: List[Dict[str, Any]] = []
+    text = log_text or ""
+
+    # Latch 推断：逐信号捕获（`\mod.sig`），便于 Agent 定位到具体寄存器。
+    latches: List[str] = []
+    for m in re.finditer(r"Latch inferred for signal `([^']+)'", text):
+        sig = m.group(1)
+        if sig not in latches:
+            latches.append(sig)
+
+    # stat 里的 latch cell（opt 后的最终形态，如 `$dlatch` / `$_DLATCH_P_`）。
+    dlatch_cells = 0
+    for ln in text.splitlines():
+        s = ln.strip()
+        parts = s.split()
+        if len(parts) == 2 and parts[1].isdigit() and "DLATCH" in parts[0].upper():
+            dlatch_cells += int(parts[1])
+
+    # 组合环。
+    loops: List[str] = []
+    for m in re.finditer(r"(Found (?:a |the )?combinational loop[^\n]*)", text, re.I):
+        loops.append(m.group(1).strip())
+
+    if latches or dlatch_cells:
+        diags.append({
+            "severity": "ERROR", "code": "E070", "path": "yosys.lint",
+            "message": (f"Inferred latch(es) detected: signals={latches}, "
+                        f"dlatch_cells={dlatch_cells}. "
+                        "Incomplete comb branch -> non-deterministic post-synth behavior."),
+        })
+    if loops:
+        diags.append({
+            "severity": "ERROR", "code": "E071", "path": "yosys.lint",
+            "message": f"Combinational loop detected: {loops[0]}.",
+        })
+
+    data: Dict[str, Any] = {
+        "latch_signals": latches,
+        "dlatch_cells": dlatch_cells,
+        "comb_loops": loops,
+        "synth_clean": not (latches or dlatch_cells or loops),
+    }
+    if diags:
+        return err_result(
+            "parse_yosys_lint",
+            f"Synthesizability check failed: {len(diags)} hazard(s).",
+            diagnostics=diags,
+            data=data,
+        )
+    return ok_result("parse_yosys_lint", data)
+
+
 def _first_float_v(pat: "re.Pattern[str]", txt: str) -> Optional[float]:
     if not txt:
         return None
@@ -1148,6 +1213,29 @@ def tool_parse_yosys_stat(
     return {
         "ok": bool(res.get("ok")),
         "tool": "parse_yosys_stat",
+        "data": res.get("data") or {},
+        "diagnostics": res.get("diagnostics") or [],
+        "error": res.get("error"),
+    }
+
+
+def tool_parse_yosys_lint(
+    log_text: str = "",
+    log_path: str = "",
+) -> Dict[str, Any]:
+    """解析 Yosys 综合日志，拦截推断出的 Latch 与组合环（P2 综合侧 Lint 门禁）。
+
+    fail-closed：发现推断 latch（E070）或组合环（E071）即 ok=False，绝不隐式通过。
+    至少给一份日志（log_text / log_path），都空则 fail-closed 拒绝。
+    """
+    res_log, err = _read_text_arg(log_text, log_path, "Yosys synthesis log",
+                                  tool="parse_yosys_lint")
+    if err is not None:
+        return err
+    res = parse_yosys_lint(res_log or "")
+    return {
+        "ok": bool(res.get("ok")),
+        "tool": "parse_yosys_lint",
         "data": res.get("data") or {},
         "diagnostics": res.get("diagnostics") or [],
         "error": res.get("error"),

@@ -13,6 +13,7 @@ from .eda_campaign import (
     tool_parse_dc_pt_qor,
     tool_parse_uvm_log,
     tool_parse_vivado_qor,
+    tool_parse_yosys_lint,
     tool_parse_yosys_stat,
 )
 from .iface_extractor import tool_extract_interfaces
@@ -259,6 +260,19 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "stat_path": {"type": "string", "description": "Path to the Yosys stat report file."},
                 "nextpnr_text": {"type": "string", "description": "nextpnr Device utilisation report content (optional)."},
                 "nextpnr_path": {"type": "string", "description": "Path to the nextpnr utilisation report file (optional)."},
+            },
+            "required": [],
+            "additionalProperties": False
+        },
+    },
+    "parse_yosys_lint": {
+        "fn": tool_parse_yosys_lint,
+        "description": "Parse a Yosys synthesis log and flag synthesizability hazards: inferred latches (Latch inferred / $_DLATCH_* / $dlatch cells) and combinational loops. These pass simulation but produce non-deterministic or non-timing-closable hardware. Fail-closed: any hazard rejects (never an implicit pass). At least a log must be provided; empty is rejected.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "log_text": {"type": "string", "description": "Yosys synthesis log content. Provide this or log_path."},
+                "log_path": {"type": "string", "description": "Path to the Yosys synthesis log file."},
             },
             "required": [],
             "additionalProperties": False
