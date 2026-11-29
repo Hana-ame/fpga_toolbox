@@ -56,6 +56,7 @@ module tb_{mod}_wishbone;
   logic [{aw_w-1}:0] {adr} = 0;
   logic [{dw-1}:0] {dat_w} = 0;
   logic [{dw-1}:0] {dat_r};
+  logic [{dw-1}:0] wb_rd_data;  // 接 wb_read 的 output 实参
   logic [3:0]    {sel} = 4'hF;
 
   {mod} dut (
@@ -101,7 +102,7 @@ module tb_{mod}_wishbone;
     repeat (2) @(posedge {clk});
 
     wb_write({aw_w}'h{test_addr:04X}, {dw}'h{test_data:08X});
-    wb_read({aw_w}'h{test_addr:04X}, );  // readback
+    wb_read({aw_w}'h{test_addr:04X}, wb_rd_data);  // readback -> output 实参
 
     repeat (5) @(posedge {clk});
 

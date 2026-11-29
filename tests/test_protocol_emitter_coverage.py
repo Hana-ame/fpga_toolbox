@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1831,9 +1832,59 @@ def test_native_emitters_generate_clock(tmp_path: Path):
         tb = Path(res["data"]["artifacts"]["sv_testbench"]).read_text(encoding="utf-8")
         # 自由运行时钟（对时钟取反），否则 TB 挂死。时钟名跟 DUT 走
         # （可能是 clk/aclk/...），用反向引用匹配 `always #N <clk> = ~<clk>;`
-        import re
         assert re.search(r"always\s+#\d+\s+(\w+)\s*=\s*~\s*\1\s*;", tb), (
             f"{proto} TB 没有时钟产生 (always #N <clk> = ~<clk>;) -> 仿真会挂死")
+
+
+def test_wishbone_read_has_output_arg(tmp_path: Path):
+    """v0.15.4: wishbone 模板的 wb_read 调用必须传 output 实参。
+
+    缺陷：模板 emit `wb_read(<addr>, );` —— 留空参数，而 wb_read 的第二参数是
+    `output logic [...] d`。空参数是非法 SV，Verilator 直接报
+    "Missing argument on non-defaulted argument 'd' in function call to TASK
+    'wb_read'"，整个 TB 编译不过（ Wishbone 路径完全跑不起来）。
+    改为传一个模块级变量接读回值。这条不依赖 Verilator，纯结构断言。
+    """
+    rtl = tmp_path / "wb.v"
+    rtl.write_text(
+        "module wb_dut(input logic clk, input logic rst_n, input logic wb_cyc,\n"
+        " input logic wb_stb, input logic wb_we, input logic [15:0] wb_adr,\n"
+        " input logic [31:0] wb_dat_w, input logic [3:0] wb_sel,\n"
+        " output logic wb_ack, output logic [31:0] wb_dat_r);\n"
+        " assign wb_ack = wb_cyc; assign wb_dat_r = 32'h0; endmodule\n",
+        encoding="utf-8")
+    res = emit_protocol_testbench(str(rtl), str(tmp_path / "out"), protocol="wishbone")
+    assert res["ok"], str(res.get("error"))[:300]
+    tb = Path(res["data"]["artifacts"]["sv_testbench"]).read_text(encoding="utf-8")
+    # 不允许空实参调用 wb_read
+    assert "wb_read(" not in tb or not re.search(r"wb_read\s*\([^,]*,\s*\)", tb), (
+        "wb_read 调用留空 output 实参 -> 非法 SV，编译不过")
+    # 且确实传了实参
+    assert re.search(r"wb_read\s*\([^,]+,\s*\w+\s*\)", tb), (
+        "wb_read 必须传一个变量接 output")
+
+
+def test_i2c_target_addr_no_width_expand(tmp_path: Path):
+    """v0.15.4: i2c 的 TARGET_ADDR 字面量不得触发 WIDTHEXPAND。
+
+    缺陷：`localparam int TARGET_ADDR = 7'h50;` —— int 是 32 位但字面量是 7 位，
+    触发 WIDTHEXPAND，warning-as-error 时直接编译失败（整个 i2c TB 编译不过）。
+    改为 `'h50`（无位宽前缀）。这条不依赖 Verilator，纯结构断言。
+    """
+    rtl = tmp_path / "i2c.v"
+    rtl.write_text(
+        "module i2c_dut(input logic clk, input logic rst_n,"
+        " input wire i2c_scl, inout wire i2c_sda);"
+        " assign i2c_sda = 1'bz; endmodule\n", encoding="utf-8")
+    res = emit_protocol_testbench(str(rtl), str(tmp_path / "out"), protocol="i2c")
+    assert res["ok"], str(res.get("error"))[:300]
+    tb = Path(res["data"]["artifacts"]["sv_testbench"]).read_text(encoding="utf-8")
+    m = re.search(r"localparam\s+int\s+TARGET_ADDR\s*=\s*(\S+);", tb)
+    assert m, "TARGET_ADDR 声明缺失"
+    init = m.group(1)
+    # 不能是带窄位宽前缀的整型字面量（如 7'h50 / 8'h50）
+    assert not re.match(r"\d+'h", init), (
+        f"TARGET_ADDR = {init} 触发 WIDTHEXPAND（int 接窄字面量）；应用 'h 前缀")
 
 
 def test_suggest_mutations_generates_valid_spec(tmp_path: Path):

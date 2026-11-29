@@ -53,7 +53,9 @@ module tb_{mod}_i2c;
   );
   always #5 {clk} = ~{clk};
 
-  localparam int TARGET_ADDR = 7'h{target_addr:02X};
+  // TARGET_ADDR 是 int（32 位），字面量不能再带 7'h 位宽前缀，否则触发
+  // WIDTHEXPAND（warning-as-error 时直接编译失败）。
+  localparam int TARGET_ADDR = 'h{target_addr:02X};
   localparam int NBYTES = {nbytes};
 
   // ---- 监测 START 条件（SCL 高时 SDA 下降）----

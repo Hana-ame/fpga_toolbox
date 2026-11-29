@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.15.4] — wishbone/i2c 模板编译不过（端到端扫描发现）
+
+对全部 15 个协议发射器做端到端 Verilator 扫描（此前只有 3 个协议有真实跑通，
+其余只 emit+lint —— axi4_stream/uart 两轮的真实 bug 都藏在这类盲区里），又抓出两个：
+
+### Fixed
+- **`wishbone` 模板 `wb_read` 调用留空 output 实参 -> 非法 SV，整 TB 编译不过**：
+  - 模板 emit `wb_read(<addr>, );`，但 wb_read 第二参数是 `output logic [...] d`。
+  - 空参数非法，Verilator 报 "Missing argument on non-defaulted argument 'd' in
+    function call to TASK 'wb_read'" -> Wishbone 路径完全跑不起来。
+  - 改为传模块级变量 `wb_rd_data` 接读回值。改后真实 Verilator 跑通（PASS）。
+- **`i2c` 模板 `TARGET_ADDR = 7'h50` 触发 WIDTHEXPAND -> warning-as-error 编译失败**：
+  - `int` 是 32 位但字面量带 7'h 位宽前缀 -> 宽度不匹配 -> Verilator 报
+    WIDTHEXPAND，warning-as-error 时整个 i2c TB 编译不过。
+  - 改为 `'h50`（无位宽前缀）。改后编译通过、仿真正常终止。
+  - 注意：模板注释里不能出现裸 `verilator` 字样（会被当成 lint pragma）。
+
+### Tests
+- 新增 `test_wishbone_read_has_output_arg`：不依赖 Verilator，断言 wb_read 调用传了 output 实参、无空参数。
+- 新增 `test_i2c_target_addr_no_width_expand`：不依赖 Verilator，断言 TARGET_ADDR 字面量不带窄位宽前缀。
+
 ## [0.15.3] — uart 模板缺失时钟产生（仿真挂死）
 
 ### Fixed
