@@ -1709,3 +1709,53 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_uart_i2c_wishbone_emitters_emit_and_lint() -> None:
+    """v0.10.0: uart/i2c/wishbone 原生协议模板发射 + lint 通过。
+
+    Phase 3「原生协议模板侧补齐 wishbone/i2c/uart」的回归防护：三个新协议
+    都必须 emit ok 且通过 lint_tb（0 error），否则模板退化不会被发现。
+    """
+    print("coverage: uart/i2c/wishbone native emitters emit + lint clean")
+    with tempfile.TemporaryDirectory() as td:
+        # 每个协议一份最小合法 RTL（端口名匹配 canonical_iface 别名）
+        rtls = {
+            "uart": """(
+  input  logic clk,
+  input  logic rst_n,
+  input  logic uart_rxd,
+  output logic uart_txd
+); assign uart_txd = uart_rxd; endmodule""",
+            "i2c": """(
+  input  logic clk,
+  input  logic rst_n,
+  input  wire i2c_scl,
+  inout wire i2c_sda
+); endmodule""",
+            "wishbone": """(
+  input  logic clk,
+  input  logic rst_n,
+  input  wire wb_cyc,
+  input  wire wb_stb,
+  input  wire wb_we,
+  input  wire [15:0] wb_adr,
+  input  wire [31:0] wb_dat_w,
+  input  wire [3:0] wb_sel,
+  output wire wb_ack,
+  output wire [31:0] wb_dat_r
+); assign wb_ack = wb_cyc; assign wb_dat_r = 32'h0; endmodule""",
+        }
+        for proto, body in rtls.items():
+            rtl = Path(td) / f"{proto}.v"
+            rtl.write_text(f"module {proto}_dut {body}\n", encoding="utf-8")
+            out_sub = Path(td) / proto
+            res = emit_protocol_testbench(str(rtl), str(out_sub), protocol=proto)
+            assert res["ok"], f"{proto} emit failed: {res}"
+            tb_p = Path(res["data"]["artifacts"]["sv_testbench"])
+            sh_p = Path(res["data"]["artifacts"]["sim_script"])
+            assert tb_p.is_file() and sh_p.is_file()
+            lnt = tool_lint_tb(str(out_sub))
+            assert lnt["ok"] and lnt["data"]["error_count"] == 0, (
+                f"{proto} lint_tb failed: {lnt}"
+            )
