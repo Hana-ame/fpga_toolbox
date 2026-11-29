@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.16.15] — slang_mutation_targets：CST 遍历修复（第 24 个工具）
+## [0.16.15] — slang_mutation_targets：CST 遍历修复（slang_backend 辅助函数，非注册工具）
 
 P1「slang AST 变异定位」落地：`slang_mutation_targets` 用 slang CST 找出可变异
 token 候选（操作符/字面量/标识符），作为 AST 变异定位的替代方案。
