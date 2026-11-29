@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.15.1] — run_sim cocotb make 失败可操作指引 + 版本号一致性
+
+### Fixed
+- **`run_sim` cocotb 后端 `make` 失败给出可操作指引**（缺陷 88 后半段，cocotb 装好后暴露）：
+  - Makefile 类型检测能拦住 `bash Makefile`（127），但 cocotb 可用时 `run_sim` 真去 `make -C <dir> SIM=verilator`。
+  - 一旦 Makefile 不可构建（缺 targets / 缺 VERILOG_SOURCES），make 报 `"No targets. Stop."`，返回值只剩 `"Simulation exited with code 2."` —— 用户不知道往哪查。
+  - 现在识别 make 构建期失败（`No targets` / `*** ` / `no rule to make target`），补上与「工具链缺失」分支同一套 actionable hint（`run it with make` / `VERILATOR_TRACE=1`）。
+- **`__version__` 版本号不一致**：`__init__.py` 的 `__version__` 停在 `0.7.7`，而 `pyproject.toml` 已到 `0.15.0`。`__version__` 是 CLI `-V` 和 MCP server 实际读取的版本号，长期误报。对齐到 `0.15.1`。
+
+### Changed
+- 版本号 `0.15.0` → `0.15.1`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.15.0] — iface_extractor 检测 uart/i2c/wishbone
 
 ### Added
