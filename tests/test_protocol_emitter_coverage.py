@@ -1760,6 +1760,7 @@ def main() -> int:
         test_suggest_mutations_generates_valid_spec(_tdp)
         test_suggest_mutations_deterministic(_tdp)
         test_suggest_mutations_coverage_driven(_tdp)
+        test_suggest_mutations_all_ops_bidirectional()
         test_suggest_mutations_coverage_path_in_schema()
     print("ALL test_protocol_emitter_coverage.py TESTS PASSED")
     return 0
@@ -2077,6 +2078,65 @@ def test_suggest_mutations_coverage_driven(tmp_path: Path):
     assert d_other["coverage_driven"] is False
     assert d_other["suggested"] == n_base
     assert "coverage_note" in d_other and "inactive" in d_other["coverage_note"]
+
+
+def test_suggest_mutations_all_ops_bidirectional():
+    """v0.16.16: 变异算子必须**双向**覆盖，且绝不误伤非阻塞赋值。
+
+    历史缺陷：`_MUTATION_OPS` 每类只登记了一个方向（== -> !=，&& -> ||，
+    & -> |，< -> <=，> -> >=），**反向全部不可达** —— 即 `!=`、`||`、`|` 这
+    三个运算符永远产不出任何 mutant。对变异测试工具这是实打实的覆盖率盲区：
+    被测 RTL 只要用 `!=`/`||`/`|`，回归里就完全没有针对这些算子的变异体。
+
+    同时锁一个**反向陷阱**：`<=` 在 Verilog 里绝大多数是**非阻塞赋值**
+    （`q <= d;` 远比比较 `a <= b` 常见），纯正则分不开二者。实测把 <= -> <
+    会把 `q <= d;` 变成非法的 `q < d;`。因此 <=/>= 明确保持不可变 ——
+    宁可少变异，也不能产出编译不过的假 mutant。本测试同时断言这两点。
+    """
+    print("coverage: suggest_mutations bidirectional ops + nonblocking assignment guard")
+    from fpga_toolbox.registry import call_tool
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = _P(td)
+
+        # 1) 八个安全算子都必须能产出 mutant
+        rtl = tdp / "ops.sv"
+        rtl.write_text(
+            "module ops(input logic [7:0] a, b, input logic x, y,\n"
+            "  output logic [7:0] y1,y2,y3,y4,y5,y6,y7,y8);\n"
+            "  assign y1 = (a == b);\n"
+            "  assign y2 = (a != b);\n"
+            "  assign y3 = (a < b) ? 8'd1 : 8'd0;\n"
+            "  assign y4 = (a > b) ? 8'd1 : 8'd0;\n"
+            "  assign y5 = (x && y) ? 8'd1 : 8'd0;\n"
+            "  assign y6 = (x || y) ? 8'd1 : 8'd0;\n"
+            "  assign y7 = a & b;\n"
+            "  assign y8 = a | b;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("suggest_mutations", {"rtl_file": str(rtl), "max_per_op": 2})
+        assert r["ok"], r.get("error")
+        by_op = r["data"]["by_op"]
+        for op in ("eq_neq", "neq_eq", "lt_le", "gt_ge",
+                   "and_or", "or_and", "bitand_bitor", "bitor_bitand"):
+            assert op in by_op, f"算子 {op} 未产出任何 mutant：{by_op}"
+
+        # 2) 反向陷阱：非阻塞赋值 q <= d 不得被任何算子命中
+        seq = tdp / "seq.sv"
+        seq.write_text(
+            "module seq(input logic clk, d, output logic q);\n"
+            "  always_ff @(posedge clk) q <= d;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("suggest_mutations", {"rtl_file": str(seq)})
+        assert r2["ok"], r2.get("error")
+        assert r2["data"]["suggested"] == 0, (
+            f"非阻塞赋值被误变异（会产出非法 q < d;）：{r2['data']['mutations']}")
+
+        # 3) 每个产出的 old 上下文必须在源码里唯一（mutation_runner 的硬要求）
+        src = rtl.read_text(encoding="utf-8")
+        for m in r["data"]["mutations"]:
+            assert src.count(m["old"]) == 1, f"{m['id']} 的 old 上下文不唯一：{m['old']!r}"
 
 
 def test_suggest_mutations_coverage_path_in_schema():

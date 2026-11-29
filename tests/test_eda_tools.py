@@ -550,6 +550,17 @@ def test_slang_mutation_targets_cst_walk() -> None:
         # 不含空白/注释（CST text 天然干净）
         assert all(t == t.strip() for t in r), f"候选含空白: {r}"
 
+        # 传 str 必须与传 Path 等价：_find_slang_context 内部会 .resolve()，
+        # 早先只传 str 会抛 AttributeError: 'str' object has no attribute
+        # 'resolve'（对外 API 没有类型强制，是真实可达的崩溃路径）。
+        r_str = slang_mutation_targets(str(rtl))
+        assert r_str == r, "slang_mutation_targets(str) 与 Path 结果不一致"
+
+        from fpga_toolbox.core.slang_backend import slang_instantiation_targets
+        inst_path = slang_instantiation_targets(rtl)
+        inst_str = slang_instantiation_targets(str(rtl))
+        assert inst_path == inst_str, "slang_instantiation_targets(str) 与 Path 不一致"
+
 
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()

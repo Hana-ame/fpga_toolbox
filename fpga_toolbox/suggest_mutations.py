@@ -33,19 +33,30 @@ from .core.types import err_result, ok_result
 _MUTATION_OPS: List[Dict[str, Any]] = [
     {
         "op": "eq_neq",
-        "pattern": re.compile(r"(?<!=)==(?!=)"),
+        "pattern": re.compile(r"(?<![=!])==(?!=)"),
         "repl": "!=",
         "desc": "等值判断反转 (== -> !=)",
     },
     {
+        "op": "neq_eq",
+        "pattern": re.compile(r"!=(?!=)"),
+        "repl": "==",
+        "desc": "不等判断反转 (!= -> ==)",
+    },
+    {
         "op": "lt_le",
-        "pattern": re.compile(r"(?<![<>=])<(?!=)"),
+        "pattern": re.compile(r"(?<![<>=])<(?![<=])"),
         "repl": "<=",
         "desc": "边界含等号 ( < -> <= )",
     },
+    # 注意：**不要**为 `<=` / `>=` 加「反向」变异算子（如 <= -> <）。
+    # Verilog 里 `<=` 绝大多数场合是非阻塞赋值（`q <= d;` 远比 `a <= b` 常见），
+    # 纯正则无法区分赋值与比较，盲目变异会把 `q <= d;` 改成非法的 `q < d;`。
+    # 实测确认过该危害（mutant 直接语法错误），故 `<=`/`>=` 保持不可变 ——
+    # 宁可少一半边界变异，也不能产出编译不过的假 mutant。
     {
         "op": "gt_ge",
-        "pattern": re.compile(r"(?<![<>=])>(?!=)"),
+        "pattern": re.compile(r"(?<![<>=])>(?![>=])"),
         "repl": ">=",
         "desc": "边界含等号 ( > -> >= )",
     },
@@ -56,10 +67,22 @@ _MUTATION_OPS: List[Dict[str, Any]] = [
         "desc": "逻辑与 -> 逻辑或 (&& -> ||)",
     },
     {
+        "op": "or_and",
+        "pattern": re.compile(r"\|\|"),
+        "repl": "&&",
+        "desc": "逻辑或 -> 逻辑与 (|| -> &&)",
+    },
+    {
         "op": "bitand_bitor",
         "pattern": re.compile(r"(?<![&|])&(?![&=])"),
         "repl": "|",
         "desc": "位与 -> 位或 (& -> |)",
+    },
+    {
+        "op": "bitor_bitand",
+        "pattern": re.compile(r"(?<![&|])\|(?![|=])"),
+        "repl": "&",
+        "desc": "位或 -> 位与 (| -> &)",
     },
 ]
 

@@ -311,7 +311,11 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
     列表；不可用（或解析失败）返回 None，调用方退回旧启发式且不报未知例化。
 
     返回 None 表示「无法判断」，返回 [] 表示「确实没有例化」，两者不可混用。
+
+    ``rtl_path`` 接受 ``Path`` 或 ``str``（内部会 ``.resolve()``，传 str 早先
+    抛 ``AttributeError``，是真实可达的崩溃路径）。
     """
+    rtl_path = Path(rtl_path)
     slang_bin = shutil.which("slang")
     if not slang_bin:
         return None
@@ -383,7 +387,12 @@ def slang_mutation_targets(rtl_path: Path) -> Optional[List[str]]:
     CST 节点自带精确 text，天然避开注释与空白（比正则扫源码少假匹配）。
 
     每个候选都要求其 CST 节点文本在**同文件**出现，并去重去空。slang 不可用返回 None。
+
+    ``rtl_path`` 接受 ``Path`` 或 ``str`` —— 内部 `_find_slang_context` 会
+    ``.resolve()``，早先只传 str 会抛 ``AttributeError: 'str' object has no
+    attribute 'resolve'``（对外 API 没有类型强制，是真实可达的崩溃路径）。
     """
+    rtl_path = Path(rtl_path)
     slang_bin = shutil.which("slang")
     if not slang_bin:
         return None
