@@ -702,6 +702,8 @@ python3 -m fpga_toolbox audit_harness
 | `W057` | `emit_testbench` | 同一 RTL 文件里还有别的模块带相同协议接口，但 TB 只针对选中的那个 |
 | `W058` | `index_repo` | 同一 module 在多个文件中定义（旧版本/备份残留），一起编译会 `Duplicate declaration` |
 | `W060` | `parse_vivado_qor` | utilization 报告非空但未解析出任何资源行（表格格式可能不匹配；不假通过） |
+| `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
+| `E061` | `parse_vivado_qor` | 时序门禁失败：`require_timing_clean=true` 但 WNS<0 或有 failing endpoints；fail-closed |
 | `W101` | `copy_sandbox` | 被 include 的文件未进沙箱 |
 | `W102` | `index_repo` | 例化了仓库内无定义的模块 |
 

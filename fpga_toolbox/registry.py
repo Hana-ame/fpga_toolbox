@@ -241,6 +241,8 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "utilization_path": {"type": "string", "description": "Path to the Vivado utilization report file."},
                 "timing_text": {"type": "string", "description": "Vivado timing summary content (report_timing_summary). Provide this or timing_path."},
                 "timing_path": {"type": "string", "description": "Path to the Vivado timing summary file."},
+                "min_fmax_ghz": {"type": "number", "description": "Optional regression gate: reject (E060) if derived Fmax is below this value (GHz). Omit to skip."},
+                "require_timing_clean": {"type": "boolean", "description": "Optional regression gate: reject (E061) if timing is not clean (WNS<0 or failing endpoints present). Default false."},
             },
             "required": [],
             "additionalProperties": False

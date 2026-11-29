@@ -344,6 +344,8 @@ def parse_dc_pt_qor(report_text: str, raw_log_text: str = "") -> Dict[str, Any]:
 def parse_vivado_qor(
     utilization_text: str = "",
     timing_text: str = "",
+    min_fmax_ghz: Optional[float] = None,
+    require_timing_clean: bool = False,
 ) -> Dict[str, Any]:
     """Parse a Vivado utilization (.rpt) + timing summary into resource/timing gates.
 
@@ -357,6 +359,11 @@ def parse_vivado_qor(
 
     Fmax：Vivado 不直接报，从 Clock Period 与 WNS 推导 —— WNS<0 时实际可达周期
     为 period+|WNS|，Fmax=1/该周期（GHz）。
+
+    门禁（P2「资源与时序门禁」）：解析只产数据，**门禁才产生回归价值**。给
+    ``min_fmax_ghz`` 时 Fmax 低于该值记一条 E060 违例；``require_timing_clean=True``
+    时 WNS<0 / 有违例端点记 E061。都给则两项都查。门禁违例会令 ok=False（与
+    coverage_gate 的 fail-closed 一致），绝不静默放行。
     """
     diags: List[Dict[str, Any]] = []
     if not str(utilization_text or "").strip() and not str(timing_text or "").strip():
@@ -415,6 +422,31 @@ def parse_vivado_qor(
         "clock_period_ns": period,
         "timing_clean": timing_clean,
     }
+
+    # 时序门禁（P2「资源与时序门禁」）：解析只产数据，**门禁才产生回归价值**。
+    # 给 min_fmax_ghz 时 Fmax 低于该值记 E060；require_timing_clean=True 时
+    # WNS<0 或有违例端点记 E061。任一违例即令 ok=False（与 coverage_gate 的
+    # fail-closed 一致），绝不静默放行。
+    if require_timing_clean and not timing_clean:
+        diags.append({
+            "severity": "ERROR", "code": "E061", "path": "vivado.timing",
+            "message": (f"Timing not clean: WNS={wns}, TNS={tns}, "
+                        f"failing_endpoints={fep}."),
+        })
+    if min_fmax_ghz is not None:
+        if fmax_ghz is None:
+            diags.append({
+                "severity": "ERROR", "code": "E060", "path": "vivado.timing",
+                "message": ("min_fmax_ghz given but Fmax could not be derived "
+                            "(no clock period); cannot verify "
+                            f">= {min_fmax_ghz} GHz."),
+            })
+        elif fmax_ghz < min_fmax_ghz:
+            diags.append({
+                "severity": "ERROR", "code": "E060", "path": "vivado.timing",
+                "message": f"Fmax {fmax_ghz} GHz below floor {min_fmax_ghz} GHz.",
+            })
+
     if diags:
         return err_result(
             "parse_vivado_qor",
@@ -1052,14 +1084,19 @@ def tool_parse_vivado_qor(
     utilization_path: str = "",
     timing_text: str = "",
     timing_path: str = "",
+    min_fmax_ghz: Optional[float] = None,
+    require_timing_clean: bool = False,
 ) -> Dict[str, Any]:
     """解析 Vivado utilization (.rpt) + timing summary 为资源/时序门禁指标。
 
-    P2「资源与时序报告解析」：补齐 Vivado 侧的 LUT/BRAM/DSP/WNS/Fmax 解析，
+    P2「资源与时序报告解析 + 门禁」：补齐 Vivado 侧的 LUT/BRAM/DSP/WNS/Fmax 解析，
     与已有的 parse_dc_pt_qor（Synopsys）并列。两份报告都可选，但**至少给一份**
     （都空则 fail-closed，绝不隐式通过）。utilization 取每行 Used 列（不取
     Available，否则把资源总量当已用量、门禁形同虚设）；timing 表格式汇总
     （WNS/TNS 在表头、值在下一行）由 _parse_timing_table 按语义取值。
+
+    门禁：给 ``min_fmax_ghz`` 时 Fmax 低于该值 -> E060；``require_timing_clean=True``
+    时 WNS<0 或有违例端点 -> E061。任一违例即 ok=False（fail-closed）。
     """
     res_util, err_u = _read_text_arg(
         utilization_text, utilization_path, "Vivado utilization report",
@@ -1075,6 +1112,8 @@ def tool_parse_vivado_qor(
     res = parse_vivado_qor(
         utilization_text=res_util or "",
         timing_text=res_tim or "",
+        min_fmax_ghz=min_fmax_ghz,
+        require_timing_clean=require_timing_clean,
     )
     return {
         "ok": bool(res.get("ok")),

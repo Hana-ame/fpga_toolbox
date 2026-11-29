@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.16.6] — Vivado QoR 时序门禁（E060/E061 回归门禁）
+
+P2「资源与时序门禁」补上门禁层：0.16.4 的 parse_vivado_qor 只产数据，**门禁才
+产生回归价值** —— 现在支持强制最低 Fmax 与时序清洁度。
+
+### Added
+- **`parse_vivado_qor` 时序门禁**：
+  - `min_fmax_ghz`：Fmax 低于该值（GHz）记 `E060`；给了该参数但无 clock period
+    无法推导 Fmax 时同样记 `E060`（不静默放行）。
+  - `require_timing_clean`：WNS<0 或有 failing endpoints 记 `E061`。
+  - 任一违例即 `ok=False`（与 coverage_gate 的 fail-closed 一致）。
+- `registry.py`：`min_fmax_ghz` / `require_timing_clean` 暴露在 schema（否则
+  call_tool 会把 `require_timing_clean` 当 unknown param 拒掉 —— 实测踩中）。
+- `eda_campaign.py`：`tool_parse_vivado_qor` 接收并转发两个门禁参数。
+- 测试：`test_parse_vivado_qor_resources_and_timing` 覆盖 E061（不干净时序）与
+  E060（Fmax 低于下限）两路径。
+
+### Changed
+- 版本号 `0.16.5` → `0.16.6`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.5] — Yosys/nextpnr 解析（P2 FPGA 综合侧门禁，开源侧）
 
 P2「FPGA 综合侧门禁」开源侧落地：解析 Yosys `stat` + nextpnr Device utilisation，
