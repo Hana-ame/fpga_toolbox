@@ -23,6 +23,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fpga_toolbox import call_tool  # noqa: E402
 
+import pytest
+
+
+@pytest.fixture
+def tmp(tmp_path: Path) -> Path:
+    """Alias for tmp_path — the tests in this file use `tmp` as the fixture name."""
+    return tmp_path
+
+
 RTL = """`include "defs.svh"
 module reg_slave #(parameter int ADDR_W = 12, DATA_W = 32) (
     input  logic              {clk},
