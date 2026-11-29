@@ -246,6 +246,38 @@ def test_timing_table_integer_wns_does_not_eat_failing_endpoints() -> None:
     assert "E061" in {d.get("code") for d in r.get("diagnostics", [])}, r
 
 
+def test_dc_pt_qor_clean_timing_without_violation_row() -> None:
+    """全正 slack 且报告无 "Violating Paths" 行时，timing_clean 必须是 True。
+
+    缺陷：`worst_wns >= 0.0 and total_viols == 0` 在 total_viols 为 None
+    （报告里没有该行）时得 False，于是**干净设计被判成时序脏**。实测
+    "Critical Path Slack: 0.100 / 0.250" -> wns=0.1 却 timing_clean=False，
+    让 Agent 去追一个不存在的违例。
+
+    同时锁住三态语义：读不到 slack 时是 None（未知），不是 False。
+    """
+    from fpga_toolbox.registry import call_tool
+
+    # 1) 全正 slack、无违例行 -> clean=True
+    r = call_tool("parse_dc_pt_qor",
+                  {"report_text": "Critical Path Slack: 0.100\nCritical Path Slack: 0.250\n"})
+    assert r["data"]["wns"] == 0.1, r["data"]
+    assert r["data"]["timing_clean"] is True, r["data"]
+
+    # 2) 负 slack -> clean=False
+    r2 = call_tool("parse_dc_pt_qor", {"report_text": "Critical Path Slack: -0.5\n"})
+    assert r2["data"]["timing_clean"] is False, r2["data"]
+
+    # 3) 正 slack 但明确有违例 -> clean=False（不能只信 slack）
+    r3 = call_tool("parse_dc_pt_qor",
+                   {"report_text": "Critical Path Slack: 0.1\nNo. of Violating Paths: 2\n"})
+    assert r3["data"]["timing_clean"] is False, r3["data"]
+
+    # 4) 读不到 slack -> None（未知，不撒谎）
+    r4 = call_tool("parse_dc_pt_qor", {"report_text": "Leaf Cell Count: 100\n"})
+    assert r4["data"]["timing_clean"] is None, r4["data"]
+
+
 def test_clean_netlist_for_pt() -> None:
     raw_v = """
 module sub_cfg (input clk, output [1:0] q_a, output q_b);
@@ -716,6 +748,7 @@ if __name__ == "__main__":
     test_parse_dc_pt_qor_and_pitfalls()
     test_parse_dc_pt_qor_rejects_unparseable_text()
     test_timing_table_integer_wns_does_not_eat_failing_endpoints()
+    test_dc_pt_qor_clean_timing_without_violation_row()
     test_parse_yosys_stat_rejects_unparseable_text()
     test_parse_yosys_stat_real_report_still_passes()
     test_success_path_warnings_are_not_dropped()

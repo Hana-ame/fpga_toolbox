@@ -335,8 +335,14 @@ def parse_dc_pt_qor(report_text: str, raw_log_text: str = "") -> Dict[str, Any]:
         # timing_clean 只在**真的读到 WNS**时才有语义。认证「干净」需要证据，
         # 读不到 WNS 时给 None（未知），不撒谎成 False「时序脏」——那会让
         # Agent 误以为设计有问题并去追一个不存在的违例。
+        # 注意 `total_viols` 可能是 None（报告里没有 "No. of Violating Paths"
+        # 这一行）。旧写法 `total_viols == 0` 对 None 得 False，于是**全正 slack
+        # 的干净设计被判成 timing_clean=False** —— 实测 "Critical Path Slack:
+        # 0.100 / 0.250" 得到 wns=0.1 却 timing_clean=False，让 Agent 去追一个
+        # 不存在的违例。缺违例行时以 slack 为准；只有明确读到 >0 才算违例。
         "timing_clean": (None if worst_wns is None
-                         else (worst_wns >= 0.0 and total_viols == 0)),
+                         else (worst_wns >= 0.0
+                               and (total_viols is None or total_viols == 0))),
     }
 
     # fail-closed：报告非空却一个指标都没解析出来 = 格式不匹配，不能算成功。
