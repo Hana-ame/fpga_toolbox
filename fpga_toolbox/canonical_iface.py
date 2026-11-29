@@ -395,6 +395,34 @@ CANONICAL_INTERFACES: Dict[str, CanonInterface] = {
             _sig("tuser", "in", required=False),
         ),
     ),
+    "uart": CanonInterface(
+        protocol="uart",
+        min_signals=2,
+        role_probes=("txd",),
+        signals=(
+            _sig("txd", "out", required=False), _sig("rxd", "in", required=False),
+            _sig("tx", "out", required=False), _sig("rx", "in", required=False),
+        ),
+    ),
+    "i2c": CanonInterface(
+        protocol="i2c",
+        min_signals=2,
+        role_probes=("scl", "sda"),
+        signals=(
+            _sig("scl", "inout", required=False), _sig("sda", "inout", required=False),
+        ),
+    ),
+    "wishbone": CanonInterface(
+        protocol="wishbone",
+        min_signals=4,
+        role_probes=("cyc", "stb"),
+        signals=(
+            _sig("cyc", "out"), _sig("stb", "out"), _sig("we", "out"),
+            _sig("ack", "in"), _sig("adr", "out", "addr"),
+            _sig("dat_w", "out", "data"), _sig("dat_r", "in", "data"),
+            _sig("sel", "out", required=False),
+        ),
+    ),
 }
 
 

@@ -37,6 +37,9 @@ from .hbm import _emit_hbm_tb
 from .pcie import _emit_pcie_tb
 from .postprocess import _emit_run_script, add_lint_off, add_waveform_dump
 from .spi import _emit_spi_tb
+from .uart import _emit_uart_tb
+from .i2c import _emit_i2c_tb
+from .wishbone import _emit_wishbone_tb
 
 
 def emit_protocol_testbench(
@@ -380,6 +383,12 @@ def emit_protocol_testbench(
         tb_src = _emit_ddr5_tb(mod_name, clk, rst, chosen)
     elif proto == "spi":
         tb_src = _emit_spi_tb(mod_name, clk, rst, chosen)
+    elif proto == "uart":
+        tb_src = _emit_uart_tb(mod_name, clk, rst, chosen)
+    elif proto == "i2c":
+        tb_src = _emit_i2c_tb(mod_name, clk, rst, chosen)
+    elif proto == "wishbone":
+        tb_src = _emit_wishbone_tb(mod_name, clk, rst, chosen)
     elif proto == "ethernet":
         tb_src = _emit_ethernet_tb(mod_name, clk, rst, chosen)
     elif proto == "hbm":
