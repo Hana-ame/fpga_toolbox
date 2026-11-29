@@ -660,6 +660,11 @@ python3 -m fpga_toolbox audit_harness
 | `E000` | 缺必需段 |
 | `E001` | 必需端口未映射 |
 | `E002` | 数据宽度非法（非 32/64）|
+| `E007` | 契约/规格参数缺失 | `validate_contract` / `emit_testbench`：`spec_path` 为空或所指文件不存在。空值报「spec_path is empty」并说明该传什么；路径不存在报「Spec file not found」——两者归因不同，便于 agent 立即定位 |
+| `E008` | 网表参数缺失 | `clean_pt_netlist`：`in_verilog` 为空或网表文件不存在 |
+| `E009` | 仿真脚本参数缺失 | `run_sim`：`sim_script` 为空或脚本不存在 |
+| `E010` | RTL 路径参数缺失 | `extract_interfaces` / `detect_cdc` / `run_formal` / `run_yosys_lint` / `suggest_mutations`：`rtl_file` 为空或文件不存在 |
+| `E011` | 变异参数缺失 | `run_mutation`：`workdir` / `mutation_spec` 为空或路径不存在 |
 | `E010` | `out_of_scope_ports` 的输入端口缺 `tie_off` |
 | `E011` | 契约端口在 RTL 中不存在 |
 | `E012` | 端口方向不符 |

@@ -182,7 +182,20 @@ def tool_suggest_mutations(
 
     p = Path(rtl_file)
     if not p.is_file():
-        return err_result("suggest_mutations", f"RTL file not found: {rtl_file}")
+        if not str(rtl_file or "").strip():
+            return err_result(
+                "suggest_mutations",
+                "rtl_file is empty: provide the path to the RTL (.v/.sv) file.",
+                diagnostics=[{"severity": "ERROR", "code": "E010",
+                              "path": "rtl_file", "message": "rtl_file is empty."}],
+            )
+        return err_result(
+            "suggest_mutations",
+            f"RTL file not found: {rtl_file}",
+            diagnostics=[{"severity": "ERROR", "code": "E010",
+                          "path": rtl_file,
+                          "message": "The RTL path does not exist or is not a file."}],
+        )
 
     try:
         src = p.read_text(encoding="utf-8", errors="replace")

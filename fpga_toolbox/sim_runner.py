@@ -326,7 +326,21 @@ def tool_run_sim(
 
     script_p = Path(sim_script)
     if not script_p.is_file():
-        return err_result("run_sim", f"Simulation entry script not found: {sim_script}")
+        # 同理：空字符串 = 没给，不是"路径不存在"。空消息会让调用方困惑。
+        if not str(sim_script or "").strip():
+            return err_result(
+                "run_sim",
+                "sim_script is empty: provide the path to the simulation entry "
+                "script (e.g. run_<mod>_<proto>.sh).",
+                diagnostics=[{"severity": "ERROR", "code": "E009", "path": "sim_script",
+                              "message": "sim_script is empty."}],
+            )
+        return err_result(
+            "run_sim",
+            f"Simulation entry script not found: {sim_script}",
+            diagnostics=[{"severity": "ERROR", "code": "E009", "path": sim_script,
+                          "message": "The script path does not exist or is not a file."}],
+        )
 
     is_makefile = (script_p.suffix.lower() in (".mk",)
                    or script_p.name in ("Makefile", "makefile", "GNUmakefile"))

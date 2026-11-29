@@ -215,7 +215,20 @@ def tool_coverage_gate(
 
     p = Path(coverage_path)
     if not p.is_file():
-        return err_result("coverage_gate", f"Coverage file not found: {coverage_path}")
+        if not str(coverage_path or "").strip():
+            return err_result(
+                "coverage_gate",
+                "coverage_path is empty: provide a coverage.dat or a "
+                "verilator_coverage text report.",
+                diagnostics=[{"severity": "ERROR", "code": "E090", "path": "coverage_path",
+                              "message": "coverage_path is empty."}],
+            )
+        return err_result(
+            "coverage_gate",
+            f"Coverage file not found: {coverage_path}",
+            diagnostics=[{"severity": "ERROR", "code": "E090", "path": coverage_path,
+                          "message": "The coverage path does not exist or is not a file."}],
+        )
 
     text = p.read_text(encoding="utf-8", errors="replace")
     if text.startswith("# SystemC::Coverage"):

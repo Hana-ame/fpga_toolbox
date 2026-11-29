@@ -31,6 +31,51 @@ from fpga_toolbox.registry import call_tool  # noqa: E402
 from fpga_toolbox.visual_renderer import tool_render_visual_report  # noqa: E402
 
 
+def test_required_string_params_never_yield_empty_path_errors() -> None:
+    """必填 string 参数传空串时，错误信息必须可操作（不能是 `xxx not found: `）。
+
+    实测系统性问题：registry 只校验「参数存在」不校验空值（注释明确写了
+    「空值语义由各工具自己决定」），于是 11 处工具把空串当路径去查文件，报出
+
+        Coverage file not found:            <- 冒号后什么都没有
+        RTL file not found:
+
+    调用方看不出是自己漏传了参数还是路径写错，也无法据此修正。
+
+    修法：每个工具区分「空值」与「路径不存在」两种归因：
+        空值        -> "<param> is empty: provide ..."（告诉该传什么）
+        路径不存在  -> "<X> file not found: <path>"（带具体路径）
+    本条遍历所有工具的 string 必填参数做空串注入，断言不出现空路径消息。
+    """
+    import re
+
+    from fpga_toolbox import TOOL_REGISTRY
+    from fpga_toolbox.registry import call_tool
+
+    bad: list = []
+    for tool, meta in sorted(TOOL_REGISTRY.items()):
+        schema = meta.get("inputSchema") or {}
+        props = schema.get("properties") or {}
+        for r in (schema.get("required") or []):
+            if props.get(r, {}).get("type") != "string":
+                continue
+            args = {}
+            for rr in schema.get("required") or []:
+                t = props.get(rr, {}).get("type", "string")
+                args[rr] = ("" if t == "string"
+                            else [] if t == "array"
+                            else {} if t == "object"
+                            else 0)
+            r_ = call_tool(tool, args)
+            msg = r_.get("error") or ""
+            # 空路径消息的特征：**以冒号结尾**（路径为空，冒号后什么都没有）。
+            # 注意不能用 `"''" in msg` 判定 —— `Invalid host ''` 是**正确**的
+            # 消息（明确说明空值是非法的），会误判。
+            if re.search(r":\s*$", msg):
+                bad.append((tool, r, msg[:60]))
+    assert not bad, f"存在不可操作的空路径错误信息: {bad}"
+
+
 def test_cli_numeric_flags_are_coerced() -> None:
     """CLI 必须把 schema 的 integer/number 参数真正转成 int/float。
 
@@ -657,6 +702,7 @@ def test_netlist_cleaner_ties_off_blackbox_outputs() -> None:
 
 
 def main() -> int:
+    test_required_string_params_never_yield_empty_path_errors()
     test_cli_numeric_flags_are_coerced()
     test_cli_in_process_all_paths()
     test_cli_atfile_errors_structured()

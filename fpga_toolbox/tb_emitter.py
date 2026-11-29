@@ -514,7 +514,20 @@ async def test_axil_rules(dut):
 def tool_validate_contract(spec_path: str, rtl_file: Optional[str] = None) -> Dict[str, Any]:
     sp = Path(spec_path)
     if not sp.is_file():
-        return err_result("validate_contract", f"Spec not found: {spec_path}")
+        if not str(spec_path or "").strip():
+            return err_result(
+                "validate_contract",
+                "spec_path is empty: provide the path to the register-map "
+                "contract (YAML/JSON).",
+                diagnostics=[{"severity": "ERROR", "code": "E007", "path": "spec_path",
+                              "message": "spec_path is empty."}],
+            )
+        return err_result(
+            "validate_contract",
+            f"Spec file not found: {spec_path}",
+            diagnostics=[{"severity": "ERROR", "code": "E007", "path": spec_path,
+                          "message": "spec_path does not exist or is not a file."}],
+        )
     unit, diags = build_and_validate_ir(load_raw_spec(sp), Path(rtl_file) if rtl_file else None)
     dd = [asdict(d) for d in diags]
     if unit is None:
@@ -602,7 +615,38 @@ def tool_emit_testbench(
                                        protocol=protocol, backend=backend)
     sp = Path(spec_path)
     if not sp.is_file():
-        return err_result("emit_testbench", f"Spec not found: {spec_path}")
+        # 准确归因：用户给了 rtl_file 却没给 protocol 时，本工具**不使用**
+        # rtl_file（无 protocol 走契约驱动路径，需要 spec_path）。旧实现直接报
+        # `Spec not found: `（spec_path 为空，消息里跟一个空串），调用方既不知道
+        # 缺的是哪个参数、也不知道 rtl_file 在此路径下被忽略。
+        # 实测：emit_testbench(rtl_file="/nonexistent.sv", out_dir=...) 报
+        # "Spec not found: " —— 归因错误（用户根本没传 spec_path）。
+        if rtl_file and not spec_path:
+            return err_result(
+                "emit_testbench",
+                f"rtl_file={rtl_file!r} was given but no spec_path and no protocol: "
+                "without a protocol this tool is contract-driven and requires "
+                "spec_path (a register-map YAML/JSON). Pass either "
+                "spec_path=<contract.yaml>, or protocol=<apb|axi4|...> together "
+                "with rtl_file to use the protocol-driven path.",
+                diagnostics=[{
+                    "severity": "ERROR", "code": "E007", "path": "spec_path",
+                    "message": ("Missing spec_path: rtl_file alone cannot drive "
+                                "testbench emission without a protocol."),
+                }],
+            )
+        if not spec_path:
+            return err_result(
+                "emit_testbench",
+                "Either spec_path (contract-driven) or protocol + rtl_file "
+                "(protocol-driven) is required.",
+            )
+        return err_result(
+            "emit_testbench",
+            f"Spec file not found: {spec_path}",
+            diagnostics=[{"severity": "ERROR", "code": "E007", "path": spec_path,
+                          "message": "spec_path does not exist or is not a file."}],
+        )
     unit, diags = build_and_validate_ir(load_raw_spec(sp), Path(rtl_file) if rtl_file else None)
     dd = [asdict(d) for d in diags]
     hard_errors = [d for d in dd if str(d.get("severity", "")).upper() == "ERROR"]

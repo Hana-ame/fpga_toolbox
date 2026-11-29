@@ -198,9 +198,35 @@ def tool_run_mutation(
     wd = Path(workdir)
     sp = Path(mutation_spec)
     if not wd.is_dir():
-        return err_result("run_mutation", f"Working directory not found: {workdir}")
+        if not str(workdir or "").strip():
+            return err_result(
+                "run_mutation",
+                "workdir is empty: provide the directory containing the RTL to "
+                "mutate (an isolated sandbox is recommended).",
+                diagnostics=[{"severity": "ERROR", "code": "E011", "path": "workdir",
+                              "message": "workdir is empty."}],
+            )
+        return err_result(
+            "run_mutation",
+            f"Working directory not found: {workdir}",
+            diagnostics=[{"severity": "ERROR", "code": "E011", "path": workdir,
+                          "message": "The workdir path does not exist or is not a directory."}],
+        )
     if not sp.is_file():
-        return err_result("run_mutation", f"Mutation spec not found: {mutation_spec}")
+        if not str(mutation_spec or "").strip():
+            return err_result(
+                "run_mutation",
+                "mutation_spec is empty: provide the path to the mutation spec "
+                "(YAML/JSON listing mutations).",
+                diagnostics=[{"severity": "ERROR", "code": "E011", "path": "mutation_spec",
+                              "message": "mutation_spec is empty."}],
+            )
+        return err_result(
+            "run_mutation",
+            f"Mutation spec file not found: {mutation_spec}",
+            diagnostics=[{"severity": "ERROR", "code": "E011", "path": mutation_spec,
+                          "message": "The spec path does not exist or is not a file."}],
+        )
     if not test_cmd:
         return err_result("run_mutation", "test_cmd must be a non-empty command list.")
 

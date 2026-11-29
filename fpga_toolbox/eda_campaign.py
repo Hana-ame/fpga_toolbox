@@ -1232,7 +1232,23 @@ def tool_clean_pt_netlist(
     """Tool wrapper: clean unresolved blackboxes from a DC Verilog netlist for PrimeTime."""
     inp = Path(in_verilog)
     if not inp.is_file():
-        return err_result("clean_pt_netlist", f"Netlist not found: {in_verilog}")
+        # 空字符串是"没给"，不是"路径不存在"。旧实现报 `Netlist not found: `
+        # （冒号后跟空串），调用方看不出是自己漏传了参数还是路径写错。
+        # registry 只校验"参数存在"，不校验空值 —— 空值语义由工具自己负责。
+        if not str(in_verilog or "").strip():
+            return err_result(
+                "clean_pt_netlist",
+                "in_verilog is empty: provide the gate-level netlist text or a "
+                "path to it (in_verilog / in_verilog_path).",
+                diagnostics=[{"severity": "ERROR", "code": "E008", "path": "in_verilog",
+                              "message": "in_verilog is empty."}],
+            )
+        return err_result(
+            "clean_pt_netlist",
+            f"Netlist file not found: {in_verilog}",
+            diagnostics=[{"severity": "ERROR", "code": "E008", "path": in_verilog,
+                          "message": "The netlist path does not exist or is not a file."}],
+        )
     # 与 sv_parser.py / validator.py 一致：DC 导出的网表注释里可能有
     # GBK/Shift-JIS/latin-1 字节，裸 read_text(utf-8) 会抛 UnicodeDecodeError
     # 带堆栈冒泡（"which byte" 之类信息全无）。errors="replace" 只影响注释文本，
@@ -1491,7 +1507,19 @@ def tool_run_yosys_lint(
         )
     p = Path(rtl_file)
     if not p.is_file():
-        return err_result("run_yosys_lint", f"RTL file not found: {rtl_file}")
+        if not str(rtl_file or "").strip():
+            return err_result(
+                "run_yosys_lint",
+                "rtl_file is empty: provide the path to the RTL (.v/.sv) file.",
+                diagnostics=[{"severity": "ERROR", "code": "E010",
+                              "path": "rtl_file", "message": "rtl_file is empty."}],
+            )
+        return err_result(
+            "run_yosys_lint",
+            f"RTL file not found: {rtl_file}",
+            diagnostics=[{"severity": "ERROR", "code": "E010", "path": rtl_file,
+                          "message": "The RTL path does not exist or is not a file."}],
+        )
 
     import subprocess
     safe_top = _safe_yosys_top(top)
@@ -1649,7 +1677,19 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         )
     p = Path(rtl_file)
     if not p.is_file():
-        return err_result("detect_cdc", f"RTL file not found: {rtl_file}")
+        if not str(rtl_file or "").strip():
+            return err_result(
+                "detect_cdc",
+                "rtl_file is empty: provide the path to the RTL (.v/.sv) file.",
+                diagnostics=[{"severity": "ERROR", "code": "E010",
+                              "path": "rtl_file", "message": "rtl_file is empty."}],
+            )
+        return err_result(
+            "detect_cdc",
+            f"RTL file not found: {rtl_file}",
+            diagnostics=[{"severity": "ERROR", "code": "E010", "path": rtl_file,
+                          "message": "The RTL path does not exist or is not a file."}],
+        )
 
     import subprocess
     top_cmd = f"hierarchy -check -top {shlex_quote(top)};" if top else "hierarchy -check;"
@@ -2043,7 +2083,19 @@ def tool_run_formal(
         )
     p = _P(rtl_file)
     if not p.is_file():
-        return err_result("run_formal", f"RTL file not found: {rtl_file}")
+        if not str(rtl_file or "").strip():
+            return err_result(
+                "run_formal",
+                "rtl_file is empty: provide the path to the RTL (.v/.sv) file.",
+                diagnostics=[{"severity": "ERROR", "code": "E010",
+                              "path": "rtl_file", "message": "rtl_file is empty."}],
+            )
+        return err_result(
+            "run_formal",
+            f"RTL file not found: {rtl_file}",
+            diagnostics=[{"severity": "ERROR", "code": "E010", "path": rtl_file,
+                          "message": "The RTL path does not exist or is not a file."}],
+        )
 
     safe_top = _safe_yosys_top(top)
     if safe_top is None:

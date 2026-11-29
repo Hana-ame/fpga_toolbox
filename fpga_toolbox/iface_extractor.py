@@ -504,7 +504,20 @@ def tool_extract_interfaces(
 ) -> Dict[str, Any]:
     p = Path(rtl_file)
     if not p.is_file():
-        return err_result("extract_interfaces", f"RTL file not found: {rtl_file}")
+        if not str(rtl_file or "").strip():
+            return err_result(
+                "extract_interfaces",
+                "rtl_file is empty: provide the path to the RTL (.v/.sv) file.",
+                diagnostics=[{"severity": "ERROR", "code": "E010",
+                              "path": "rtl_file", "message": "rtl_file is empty."}],
+            )
+        return err_result(
+            "extract_interfaces",
+            f"RTL file not found: {rtl_file}",
+            diagnostics=[{"severity": "ERROR", "code": "E010",
+                          "path": rtl_file,
+                          "message": "The RTL path does not exist or is not a file."}],
+        )
     # `staged_rtl_files` 的语义是「与目标文件同批编译」，所以每个条目都必须是
     # 真实存在的**文件**。缺陷 161 前该参数只被写进返回值的 rtl_files 字段，
     # 从未传给解析器 —— 不存在的路径、目录都能通过，且对解析结果零影响。
