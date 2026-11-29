@@ -81,6 +81,67 @@ def test_parse_dc_pt_qor_and_pitfalls() -> None:
     assert {"E046", "E047", "E048", "E049"}.issubset(codes)
 
 
+
+def test_parse_yosys_stat_rejects_unparseable_text() -> None:
+    """非空但解析不出任何指标的 stat 报告必须 fail-closed（W061）。
+
+    缺陷：早先 `diags` 初始化后**从未 append**，末尾的 `if diags:` 是死代码，
+    于是「给了非空文本、一个指标都没解析出来」会返回 ok=True + 全 None。
+    调用方（Agent）会把「什么都没读到」当成「解析成功但设计是空的」——
+    最典型的静默通过。与 parse_vivado_qor 的 W060 口径对齐。
+    """
+    from fpga_toolbox.registry import call_tool
+
+    r = call_tool("parse_yosys_stat", {"stat_text": "garbage with no stats"})
+    assert r["ok"] is False, "unparseable stat must not pass"
+    codes = {d.get("code") for d in r.get("diagnostics", [])}
+    assert "W061" in codes, f"expected W061, got {codes}"
+    # 数据仍返回，便于调用方查看解析到了什么（全 None）
+    assert r["data"]["number_of_cells"] is None
+
+    # nextpnr 侧同理
+    r2 = call_tool("parse_yosys_stat", {"nextpnr_text": "nothing here"})
+    assert r2["ok"] is False
+    assert "W062" in {d.get("code") for d in r2.get("diagnostics", [])}
+
+
+def test_parse_yosys_stat_real_report_still_passes() -> None:
+    """真 stat 报告必须正常解析且无诊断（修复不能误伤正常路径）。"""
+    from fpga_toolbox.registry import call_tool
+
+    real = (
+        "Number of cells:                 1234\n"
+        "  $_AND_                          100\n"
+        "  $_DFF_P_                         50\n"
+        "  $add                             20\n"
+        "Number of wires:                  500\n"
+        "Number of wire bits:             2000\n"
+        "Chip area for module '\\top':  12345.67\n"
+    )
+    r = call_tool("parse_yosys_stat", {"stat_text": real})
+    assert r["ok"] is True, (r.get("error"), r.get("diagnostics"))
+    d = r["data"]
+    assert d["number_of_cells"] == 1234
+    assert d["number_of_wires"] == 500
+    assert d["number_of_wire_bits"] == 2000
+    assert len(d["cell_types"]) == 3
+    assert r.get("diagnostics") == []
+
+
+def test_success_path_warnings_are_not_dropped() -> None:
+    """ok_result 必须透传 diagnostics —— 否则 W 级警告在成功路径上被静默吞掉。
+
+    缺陷：eda_campaign 里 5 个解析器的 ok_result(...) 都没传 diagnostics，
+    只传了 data。于是任何「有产出、但有警告」的结论里 diagnostics 恒为空，
+    调用方永远看不到。这里用 W061 这条真实警告锁住透传行为。
+    """
+    from fpga_toolbox.eda_campaign import parse_yosys_stat
+
+    res = parse_yosys_stat("garbage text")
+    assert res["ok"] is False
+    assert res["diagnostics"], "warning diagnostics must reach the caller"
+
+
 def test_clean_netlist_for_pt() -> None:
     raw_v = """
 module sub_cfg (input clk, output [1:0] q_a, output q_b);
@@ -549,6 +610,9 @@ def test_run_yosys_lint_frontend_error_fail_closed(tmp_path: "Path") -> None:
 if __name__ == "__main__":
     test_parse_uvm_log_and_medians()
     test_parse_dc_pt_qor_and_pitfalls()
+    test_parse_yosys_stat_rejects_unparseable_text()
+    test_parse_yosys_stat_real_report_still_passes()
+    test_success_path_warnings_are_not_dropped()
     test_clean_netlist_for_pt()
     test_clean_netlist_param_and_comment_edges()
     test_aggregate_rejects_toolresult_envelope()

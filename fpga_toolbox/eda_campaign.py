@@ -341,7 +341,7 @@ def parse_dc_pt_qor(report_text: str, raw_log_text: str = "") -> Dict[str, Any]:
             diagnostics=diags,
             data=data,
         )
-    return ok_result("parse_dc_pt_qor", data)
+    return ok_result("parse_dc_pt_qor", data, diagnostics=diags)
 
 
 def parse_vivado_qor(
@@ -457,7 +457,7 @@ def parse_vivado_qor(
             diagnostics=diags,
             data=data,
         )
-    return ok_result("parse_vivado_qor", data)
+    return ok_result("parse_vivado_qor", data, diagnostics=diags)
 
 
 def parse_yosys_stat(stat_text: str, nextpnr_text: str = "") -> Dict[str, Any]:
@@ -523,6 +523,28 @@ def parse_yosys_stat(stat_text: str, nextpnr_text: str = "") -> Dict[str, Any]:
     else:
         data["nextpnr_utilization"] = {}
 
+    # fail-closed：给了非空文本却一个指标都没解析出来 = 报告格式不匹配。
+    # 早先这里直接返回 ok=True + 全 None，调用方（Agent）会把「什么都没读到」
+    # 当成「解析成功但设计是空的」，是最典型的静默通过。与 parse_vivado_qor
+    # 的 W060 口径保持一致：有输入、无产出 -> 必须报诊断，不能隐式通过。
+    _stat_parsed = any(
+        data.get(k) is not None
+        for k in ("number_of_cells", "number_of_wires",
+                  "number_of_wire_bits", "chip_area")
+    ) or bool(data.get("cell_types"))
+    _nextpnr_parsed = bool(data.get("nextpnr_utilization"))
+    if str(stat_text or "").strip() and not _stat_parsed:
+        diags.append({
+            "severity": "WARNING", "code": "W061", "path": "yosys.stat",
+            "message": ("stat 报告非空但未解析出 Number of cells/wires/wire bits、"
+                        "Chip area 或任何 cell 行（格式可能不匹配）。"),
+        })
+    if str(nextpnr_text or "").strip() and not _nextpnr_parsed:
+        diags.append({
+            "severity": "WARNING", "code": "W062", "path": "nextpnr.utilization",
+            "message": "nextpnr 报告非空但未解析出任何 Device utilisation 行（格式可能不匹配）。",
+        })
+
     if diags:
         return err_result(
             "parse_yosys_stat",
@@ -530,7 +552,7 @@ def parse_yosys_stat(stat_text: str, nextpnr_text: str = "") -> Dict[str, Any]:
             diagnostics=diags,
             data=data,
         )
-    return ok_result("parse_yosys_stat", data)
+    return ok_result("parse_yosys_stat", data, diagnostics=diags)
 
 
 def parse_yosys_lint(log_text: str) -> Dict[str, Any]:
@@ -599,7 +621,7 @@ def parse_yosys_lint(log_text: str) -> Dict[str, Any]:
             diagnostics=diags,
             data=data,
         )
-    return ok_result("parse_yosys_lint", data)
+    return ok_result("parse_yosys_lint", data, diagnostics=diags)
 
 
 def _first_float_v(pat: "re.Pattern[str]", txt: str) -> Optional[float]:
@@ -1562,7 +1584,7 @@ def parse_formal_result(log_text: str) -> Dict[str, Any]:
                 "Vacuous formal success: no assert statement was found in the RTL.",
                 diagnostics=diags, data=data)
         data["proved"] = [f"assert #{i+1}" for i in range(len(proved))]
-        return ok_result("run_formal", data)
+        return ok_result("run_formal", data, diagnostics=diags)
 
     # 既没有 SUCCESS 也没有 FAIL：没跑到断言 / Yosys 前端就挂了 -> fail-closed
     data["undetermined"] = True
