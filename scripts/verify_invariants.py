@@ -350,8 +350,24 @@ def _check_layer5_intent_and_docs() -> Tuple[bool, str]:
                 return False, (f"{label} claims {claimed} tools but TOOL_REGISTRY has "
                                f"{n_tools} (stale doc tool count)")
 
+    # 6. pyproject.toml 版本与 __version__ 对账（P0 治理项）：上面对账只覆盖了
+    #    三份 Markdown 文档，漏掉 pyproject.toml。若只改 __init__.__version__
+    #    忘了 pyproject.toml（或反之），打包/发布版本会与包内 __version__ 不一致，
+    #    而 README/USER_MANUAL 恰好同步时这道分叉查不出来。实测本会话踩过：
+    #    pyproject 停在 0.16.15 而 __version__ 已是 0.16.15 之外（或反之）无人发现。
+    pyproject_p = ROOT / "pyproject.toml"
+    if pyproject_p.is_file():
+        m_pp = re.search(r'^version\s*=\s*"([^"]+)"',
+                         pyproject_p.read_text(encoding="utf-8"), re.MULTILINE)
+        if not m_pp:
+            return False, "cannot parse version in pyproject.toml"
+        if m_pp.group(1) != actual_version:
+            return False, (f"pyproject.toml version {m_pp.group(1)} != package "
+                           f"__version__ {actual_version} (stale release version)")
+
     return True, (f"version {actual_version} + {n_tools} tools consistent across "
-                  f"README/USER_MANUAL/FEATURES + {len(TOOL_REGISTRY)} tools documented + "
+                  f"pyproject.toml + README/USER_MANUAL/FEATURES + "
+                  f"{len(TOOL_REGISTRY)} tools documented + "
                   f"HTML docs in sync + 0 broken links + {len(declared)} diagnostic codes documented")
 
 
