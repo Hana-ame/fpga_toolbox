@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，20 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，21 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -701,6 +701,7 @@ python3 -m fpga_toolbox audit_harness
 | `W056` | `emit_testbench` | DUT 还有其它总线接口未被该 TB 驱动/检查，其端口保持悬空 |
 | `W057` | `emit_testbench` | 同一 RTL 文件里还有别的模块带相同协议接口，但 TB 只针对选中的那个 |
 | `W058` | `index_repo` | 同一 module 在多个文件中定义（旧版本/备份残留），一起编译会 `Duplicate declaration` |
+| `W060` | `parse_vivado_qor` | utilization 报告非空但未解析出任何资源行（表格格式可能不匹配；不假通过） |
 | `W101` | `copy_sandbox` | 被 include 的文件未进沙箱 |
 | `W102` | `index_repo` | 例化了仓库内无定义的模块 |
 
@@ -770,7 +771,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 20 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 21 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

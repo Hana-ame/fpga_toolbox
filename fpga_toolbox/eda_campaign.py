@@ -72,6 +72,33 @@ _QOR_LEAF_RE = re.compile(r"Leaf Cell Count:\s*(" + _NUM + r")")
 _QOR_COMB_RE = re.compile(r"Combinational Area:\s*([0-9.,]+)")
 _QOR_NONCOMB_RE = re.compile(r"Noncombinat(?:ional|orial) Area:\s*([0-9.,]+)")
 
+# ---- Vivado utilization/timing Regexes (P2: FPGA 资源与时序门禁) ----
+# utilization 报告表格形如：
+#   Slice LUTs | 1234 | 218400 | 0.56
+#   Slice Registers | 567 | 436800 | 0.13
+#   Block RAM Tile | 8 | 432 | 1.85
+#   DSPs | 16 | 900 | 1.78
+# 取每行「Used」列（第 2 个数字），不取 Available/Fixed/Unplaced。
+_VIV_RES_ROW_RE = re.compile(
+    r"^[|\s]*(CLB LUTs|Slice LUTs|LUT as Logic|LUT as Memory|Slice Registers|"
+    r"Block RAM Tile|Block RAM|RAMB36|RAMB18|DSPs|DSP Blocks)\s*\|"
+    r"\s*([0-9][0-9,]*)\s*\|",
+    re.M)
+# timing 报告（report_timing_summary）两种真实形状：
+#   (a) 汇总表：WNS(ns) 是表头、值在下一行（同一列序）—— 难用单正则，改用
+#       「表头出现 WNS(ns)」+「后续 -?[0-9.]+ 数字」的宽容匹配；
+#   (b) check_timing / 纯文本：WNS(ns): -0.123 这种 key: value 形式。
+# 先试 (b)，失败再退 (a) 的列序解析。
+_VIV_WNS_RE = re.compile(r"WNS\((?:ns|ps)\)\s*[:=]?\s*(-?[0-9.]+)", re.I)
+_VIV_WHS_RE = re.compile(r"WHS\((?:ns|ps)\)\s*[:=]?\s*(-?[0-9.]+)", re.I)
+_VIV_TNS_RE = re.compile(r"TNS\((?:ns|ps)\)\s*[:=]?\s*(-?[0-9.]+)", re.I)
+_VIV_FEP_RE = re.compile(r"Failing Endpoints\s*[:=]?\s*([0-9][0-9,]*)", re.I)
+# Fmax：Vivado 不直接给，从 Clock Period 与 WNS 推 —— WNS<0 时实际可达周期 =
+# period+|WNS|，Fmax=1000/该周期(ns) 得 GHz。
+# Clock Summary 是**表格式**（表头 Period(ns)、值在时钟数据行同列），inline 正则
+# 抓不到，实测 period=None -> fmax=None。用 _parse_clock_period 表格式解析。
+_VIV_PERIOD_RE = re.compile(r"(?:Clock\s+Period|Period)\s*\((?:ns|ps)\)\s*[:=]?\s*([0-9.]+)", re.I)
+
 
 def parse_uvm_log(log_text: str, expected_frames: Optional[int] = None) -> Dict[str, Any]:
     """Parse a VCS/UVM simulation log and apply strict pass/stale-simv gates."""
@@ -293,6 +320,205 @@ def parse_dc_pt_qor(report_text: str, raw_log_text: str = "") -> Dict[str, Any]:
             data=data,
         )
     return ok_result("parse_dc_pt_qor", data)
+
+
+def parse_vivado_qor(
+    utilization_text: str = "",
+    timing_text: str = "",
+) -> Dict[str, Any]:
+    """Parse a Vivado utilization (.rpt) + timing summary into resource/timing gates.
+
+    为什么要分开传：Vivado 的 utilization 和 timing 是**两个独立报告文件**
+    （report_utilization / report_timing_summary），不像 DC 那样合成一个 qor。
+    两个都可选 —— 只给 utilization 就只出资源，只给 timing 就只出时序，都空则
+    报错（fail-closed，绝不隐式通过）。
+
+    资源解析取每行的 **Used** 列（表格第 2 个数字），不取 Available/Fixed，否则
+    会把「资源总量」当成「已用量」，资源门禁就形同虚设。
+
+    Fmax：Vivado 不直接报，从 Clock Period 与 WNS 推导 —— WNS<0 时实际可达周期
+    为 period+|WNS|，Fmax=1/该周期（GHz）。
+    """
+    diags: List[Dict[str, Any]] = []
+    if not str(utilization_text or "").strip() and not str(timing_text or "").strip():
+        return err_result(
+            "parse_vivado_qor",
+            "Provide at least one of utilization_text / timing_text.",
+        )
+
+    resources: Dict[str, int] = {}
+    for m in _VIV_RES_ROW_RE.finditer(utilization_text or ""):
+        name = m.group(1).strip()
+        used = _to_int(m.group(2).replace(",", ""))
+        if used is not None:
+            resources[name] = used
+
+    if utilization_text and str(utilization_text).strip() and not resources:
+        diags.append({
+            "severity": "WARNING", "code": "W060", "path": "vivado.utilization",
+            "message": "utilization 报告非空但未解析出任何资源行（表格格式可能不匹配）。",
+        })
+
+    # 时序解析：先试 key:value 形式（check_timing），失败再解析汇总表（header 行
+    # 含 WNS(ns)/TNS(ns)，值在紧随其后的一行同列序）。真实 report_timing_summary
+    # 是后者 —— 纯 key:value 正则抓不到，实测 wns/tns 全 None。
+    wns = _first_float_v(_VIV_WNS_RE, timing_text)
+    whs = _first_float_v(_VIV_WHS_RE, timing_text)
+    tns = _first_float_v(_VIV_TNS_RE, timing_text)
+    fep = _first_int_v(_VIV_FEP_RE, timing_text)
+    period = _first_float_v(_VIV_PERIOD_RE, timing_text)
+    if period is None:
+        # Vivado Clock Summary 是表格式（表头 Period(ns)、值在时钟数据行），inline
+        # 正则抓不到，实测 period=None -> fmax=None。用表格式解析兜底。
+        period = _parse_clock_period(timing_text or "")
+
+    if wns is None:
+        _tbl = _parse_timing_table(timing_text or "")
+        wns, tns, fep = (_tbl.get(k) for k in ("wns", "tns", "failing_endpoints"))
+
+    fmax_ghz: Optional[float] = None
+    if period is not None and period > 0:
+        # WNS<0 说明时序违例，实际可达周期 = period + |WNS|
+        eff_period = period + abs(wns) if (wns is not None and wns < 0) else period
+        if eff_period > 0:
+            fmax_ghz = round(1000.0 / eff_period, 4)  # ns -> GHz
+
+    timing_clean = (wns is not None and wns >= 0.0 and tns is not None and tns >= 0.0)
+
+    data: Dict[str, Any] = {
+        "tool_family": "vivado",
+        "resources": resources,
+        "wns": wns,
+        "whs": whs,
+        "tns": tns,
+        "failing_endpoints": fep,
+        "fmax_ghz": fmax_ghz,
+        "clock_period_ns": period,
+        "timing_clean": timing_clean,
+    }
+    if diags:
+        return err_result(
+            "parse_vivado_qor",
+            f"Detected {len(diags)} Vivado report issue(s).",
+            diagnostics=diags,
+            data=data,
+        )
+    return ok_result("parse_vivado_qor", data)
+
+
+def _first_float_v(pat: "re.Pattern[str]", txt: str) -> Optional[float]:
+    if not txt:
+        return None
+    m = pat.search(txt)
+    return _to_float(m.group(1)) if m else None
+
+
+def _parse_clock_period(txt: str) -> Optional[float]:
+    """解析 Vivado Clock Summary，取第一个时钟的 Period(ns)。
+
+    两种真实形状：
+      (a) 表头含 Period(ns)，值在下一行同列：
+            Clock     Period(ns)  Waveform(ns)
+            sys_clk   10.000      {0.000 5.000}
+      (b) Clock Summary 段（表头只是 Clock Summary，无 Period(ns) 字样），数据行
+            Clock Summary
+            sys_clk   10.000      {0.000 5.000}
+            这里值行的第一个浮点就是周期。
+
+    inline 正则抓不到（Period(ns) 若是表头、值在下一行；或 Clock Summary 段无
+    Period(ns) 字样），实测 period=None -> fmax=None。两种都覆盖。
+    """
+    lines = [ln.strip() for ln in (txt or "").splitlines()]
+    header_idx: Optional[int] = None
+    for i, ln in enumerate(lines):
+        if "Period(ns)" in ln:
+            header_idx = i
+            break
+    if header_idx is None:
+        # 形状 (b)：Clock Summary 段之后紧跟的第一个数据行
+        for i, ln in enumerate(lines):
+            if ln.lower().strip() == "clock summary":
+                header_idx = i
+                break
+    if header_idx is None:
+        return None
+    j = header_idx + 1
+    while j < len(lines):
+        if any(ch.isdigit() for ch in lines[j]):
+            for tok in lines[j].split():
+                try:
+                    return _to_float(tok)
+                except (ValueError, TypeError):
+                    continue
+        j += 1
+    return None
+
+
+def _first_int_v(pat: "re.Pattern[str]", txt: str) -> Optional[int]:
+    if not txt:
+        return None
+    m = pat.search(txt)
+    return _to_int(m.group(1)) if m else None
+
+
+def _parse_timing_table(txt: str) -> Dict[str, Optional[float]]:
+    """解析 Vivado report_timing_summary 的**表格式**汇总（header + 下一行同列序）。
+
+    真实形状（WNS/TNS/Failing Endpoints 是表头、值在紧随其后一行）：
+
+        WNS(ns)  TNS(ns)  Failing Endpoints  Worst Hold Slack
+        -0.123   -45.678        12               0.045
+
+    做法简单稳健：找到含这些表头关键字的行，取它下面的第一个数据行，
+    按列序对齐取值。返回 {wns, tns, failing_endpoints}，缺列给 None。
+    """
+    lines = [ln.strip() for ln in (txt or "").splitlines()]
+    heads = ("wns", "tns", "failing endpoints")
+    out: Dict[str, Optional[float]] = {"wns": None, "tns": None,
+                                       "failing_endpoints": None}
+    for i, ln in enumerate(lines):
+        low = ln.lower()
+        if "wns(" not in low and "wns " not in low and not low.startswith("wns"):
+            continue
+        # 找紧跟的**数据行**：Vivado 的表头和值行之间通常有一条 `----` 分隔线，
+        # 而分隔线的每个 token 都是纯 `-`（含负号），会被 `_to_float` 当成 "负号"
+        # 抛 ValueError（实测 ValueError: could not convert '-'). 数据行必然含
+        # 至少一个数字字符，因此用它来区分数据行与分隔线。
+        j = i + 1
+        while j < len(lines):
+            cand = lines[j]
+            if cand and any(ch.isdigit() for ch in cand):
+                break  # 找到数据行
+            j += 1
+        if j >= len(lines):
+            break
+        cols = lines[j].split()
+        if not cols:
+            continue
+        # 不能按 header 列序对齐 —— header 里 "Failing Endpoints"/"Total Required
+        # Time(ns)" 是多词，列数与数据行对不上。改为按语义取值：数据行前两个可解析
+        # 浮点依次是 WNS、TNS（Vivado 的 Design Timing Summary 固定此顺序），其后
+        # 第一个纯非负整数是 Failing Endpoints。
+        def _safe_float(tok: str) -> Optional[float]:
+            # 数据行里可能有纯 "-"（空 TNS(%) 列）或 ".."，_to_float 会抛 ValueError
+            # —— 这里容错成 None，绝不让它冒泡成堆栈。
+            try:
+                return _to_float(tok)
+            except (ValueError, TypeError):
+                return None
+
+        floats: List[float] = [v for v in (_safe_float(t) for t in cols) if v is not None]
+        if len(floats) >= 1:
+            out["wns"] = floats[0]
+        if len(floats) >= 2:
+            out["tns"] = floats[1]
+        for tok in cols:
+            iv = _to_int(tok) if tok.lstrip("-").isdigit() else None
+            if iv is not None and iv >= 0:
+                out["failing_endpoints"] = iv
+                break
+        break
+    return out
 
 
 def verify_paired_baseline_reproducibility(run_a: Dict[str, Any], run_b: Dict[str, Any]) -> Dict[str, Any]:
@@ -723,6 +949,44 @@ def tool_parse_dc_pt_qor(
     return {
         "ok": bool(res.get("ok")),
         "tool": "parse_dc_pt_qor",
+        "data": res.get("data") or {},
+        "diagnostics": res.get("diagnostics") or [],
+        "error": res.get("error"),
+    }
+
+
+def tool_parse_vivado_qor(
+    utilization_text: str = "",
+    utilization_path: str = "",
+    timing_text: str = "",
+    timing_path: str = "",
+) -> Dict[str, Any]:
+    """解析 Vivado utilization (.rpt) + timing summary 为资源/时序门禁指标。
+
+    P2「资源与时序报告解析」：补齐 Vivado 侧的 LUT/BRAM/DSP/WNS/Fmax 解析，
+    与已有的 parse_dc_pt_qor（Synopsys）并列。两份报告都可选，但**至少给一份**
+    （都空则 fail-closed，绝不隐式通过）。utilization 取每行 Used 列（不取
+    Available，否则把资源总量当已用量、门禁形同虚设）；timing 表格式汇总
+    （WNS/TNS 在表头、值在下一行）由 _parse_timing_table 按语义取值。
+    """
+    res_util, err_u = _read_text_arg(
+        utilization_text, utilization_path, "Vivado utilization report",
+        tool="parse_vivado_qor")
+    # 只给了 timing（没给 utilization）时允许：utilization 为空不是错误
+    if err_u is not None and (utilization_path or utilization_text):
+        return err_u
+    res_tim, err_t = _read_text_arg(
+        timing_text, timing_path, "Vivado timing report",
+        tool="parse_vivado_qor")
+    if err_t is not None and (timing_path or timing_text):
+        return err_t
+    res = parse_vivado_qor(
+        utilization_text=res_util or "",
+        timing_text=res_tim or "",
+    )
+    return {
+        "ok": bool(res.get("ok")),
+        "tool": "parse_vivado_qor",
         "data": res.get("data") or {},
         "diagnostics": res.get("diagnostics") or [],
         "error": res.get("error"),

@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.16.4] — Vivado QoR 解析（P2 FPGA 综合侧门禁首个落地项）
+
+P2「FPGA 专属能力」首个落地：补齐 Vivado utilization/timing 报告解析，与已有的
+parse_dc_pt_qor（Synopsys）并列，把工具箱从前端仿真域延伸到综合侧。
+
+### Added
+- **新工具 `parse_vivado_qor`**（第 21 个）：解析 Vivado utilization (.rpt) +
+  timing summary 为资源计数与时序指标。
+  - 资源取每行 **Used 列**（表格第 2 个数字），不取 Available —— 否则会把资源
+    总量当已用量、门禁形同虚设。
+  - 时序解析支持表格式汇总（WNS/TNS 在表头、值在下一行同列），按语义取值而非
+    列序对齐（表头多词如 Failing Endpoints 会与数据行列数对不上）。
+  - Fmax：Vivado 不直接给，从 Clock Period + WNS 推（WNS<0 时实际可达周期 =
+    period+|WNS|，Fmax=1000/该周期 ns 得 GHz）。Clock Summary 两种真实形状都覆盖
+    （表头含 Period(ns) 或只有 Clock Summary 段）。
+  - 至少给一份报告（utilization/timing），都空则 fail-closed 拒绝（绝不隐式通过）。
+- `eda_campaign.py`：`parse_vivado_qor` + `tool_parse_vivado_qor` + Vivado 正则 +
+  `_parse_timing_table`/`_parse_clock_period` 表格式解析 helper。
+- `registry.py`：注册为第 21 个工具。
+- 测试：`test_parse_vivado_qor_resources_and_timing` 锁资源 Used 列、WNS/TNS/FEP、
+  Fmax 推导、只给 utilization 不假通过、都空 fail-closed、path 读取。
+
+### Changed
+- 版本号 `0.16.3` → `0.16.4`（`pyproject.toml` + `__init__.__version__`）。
+
 ## [0.16.3] — MCP 进度通知（notifications/progress）避免长任务误判超时
 
 P2「进度通知与取消机制」首个落地项。

@@ -165,6 +165,54 @@ def test_aggregate_seed_medians_tool() -> None:
     assert bad2["ok"] is False and "runs[1]" in (bad2.get("error") or ""), bad2
 
 
+def test_parse_vivado_qor_resources_and_timing() -> None:
+    print("coverage: parse_vivado_qor 资源+时序解析（P2 FPGA 综合侧门禁）")
+    util = (
+        "|      CLB LUTs |  12345 | 218400 | 5.65 |\n"
+        "| Slice Registers |  6789 | 436800 | 1.55 |\n"
+        "| Block RAM Tile |     8 |    432 | 1.85 |\n"
+        "|           DSPs |    16 |    900 | 1.78 |\n"
+    )
+    timing = (
+        "Design Timing Summary\n"
+        "    WNS(ns)      TNS(ns)  TNS(%)  Failing Endpoints\n"
+        "    -------      -------  ------  -----------------\n"
+        "     -0.123     -45.678     -            12\n"
+        "Clock Summary\n"
+        "   sys_clk   10.000     {0.000 5.000}\n"
+    )
+    r = call_tool("parse_vivado_qor", {"utilization_text": util, "timing_text": timing})
+    assert r["ok"], r.get("error")
+    d = r["data"]
+    # 资源取 Used 列（第 2 个数字），不是 Available —— 否则门禁形同虚设
+    assert d["resources"] == {"CLB LUTs": 12345, "Slice Registers": 6789,
+                              "Block RAM Tile": 8, "DSPs": 16}, d["resources"]
+    assert d["wns"] == -0.123, d["wns"]
+    assert d["tns"] == -45.678, d["tns"]
+    assert d["failing_endpoints"] == 12, d["failing_endpoints"]
+    # Fmax 从 period+|WNS| 推：1000/(10+0.123) ≈ 98.78 GHz
+    assert d["fmax_ghz"] is not None and abs(d["fmax_ghz"] - 98.78) < 0.05, d["fmax_ghz"]
+    assert d["timing_clean"] is False  # WNS<0
+
+    # 只给 utilization（时序指标为 None，不假通过）
+    r2 = call_tool("parse_vivado_qor", {"utilization_text": util})
+    assert r2["ok"] and r2["data"]["wns"] is None and r2["data"]["fmax_ghz"] is None, r2
+
+    # 都空 -> fail-closed（绝不隐式通过）
+    r3 = call_tool("parse_vivado_qor", {})
+    assert r3["ok"] is False, r3
+
+    # 通过 path 读取
+    with tempfile.TemporaryDirectory() as td:
+        uf = Path(td) / "util.rpt"
+        tf = Path(td) / "timing.rpt"
+        uf.write_text(util, encoding="utf-8")
+        tf.write_text(timing, encoding="utf-8")
+        byp = call_tool("parse_vivado_qor", {
+            "utilization_path": str(uf), "timing_path": str(tf)})
+        assert byp["ok"] and byp["data"]["wns"] == -0.123, byp
+
+
 def test_generate_remote_run_script_tool() -> None:
     print("coverage: generate_remote_run_script tool")
     ok = call_tool("generate_remote_run_script", {

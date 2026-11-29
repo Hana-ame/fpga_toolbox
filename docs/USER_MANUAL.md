@@ -1,6 +1,6 @@
 # `fpga_toolbox` 完整使用说明书、设计原理与实战示例
 
-> 版本：`v0.16.3`（20 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
+> 版本：`v0.16.4`（21 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
 
 ---
 
@@ -92,7 +92,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 
 ---
 
-## 3. 20 个注册原子工具使用说明
+## 3. 21 个注册原子工具使用说明
 
 支持三种调用方式：
 - **统一 CLI**：`python3 -m fpga_toolbox <tool_name> --param value`（object/array 参数支持 `@file.json` 或行内 JSON）
@@ -121,6 +121,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 | 18 | `diagnose_waveform` | `--waveform-path [--signals] [--max-time]` | 把 VCD 波形压缩成文本结论：首个 X/Z 传播点（信号+时刻）、恒定信号、AXI/AXIS 握手死锁窗口；零外部依赖 |
 | 19 | `suggest_mutations` | `--rtl-file [--seed] [--max-per-op] [--ops] [--out-spec] [--coverage-path]` | 自动生成 `run_mutation` 可消费的变异 spec（比较/边界/逻辑/位运算符）；给 `--coverage-path` 时进入覆盖率驱动模式：只对已覆盖行产变异，未覆盖热点反馈补用例 |
 | 20 | `coverage_gate` | `--coverage-path [--min-line] [--min-toggle] [--min-branch]` | 解析 Verilator 覆盖率报告并强制最低覆盖率门禁；解析不出即失败（fail-closed，绝不隐式通过） |
+| 21 | `parse_vivado_qor` | `--utilization-text|--utilization-path [--timing-text|--timing-path]` | 解析 Vivado utilization + timing 报告为资源计数（LUT/Registers/BRAM/DSP）与时序指标（WNS/TNS/Failing Endpoints/Fmax，由 clock period+WNS 推）；至少给一份，都空则 fail-closed 拒绝（绝不隐式通过） |
 
 ---
 

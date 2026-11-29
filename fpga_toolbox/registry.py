@@ -12,6 +12,7 @@ from .eda_campaign import (
     tool_generate_remote_run_script,
     tool_parse_dc_pt_qor,
     tool_parse_uvm_log,
+    tool_parse_vivado_qor,
 )
 from .iface_extractor import tool_extract_interfaces
 from .coverage_gate import tool_coverage_gate
@@ -228,6 +229,21 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "required": [],
             "additionalProperties": False
             },
+    },
+    "parse_vivado_qor": {
+        "fn": tool_parse_vivado_qor,
+        "description": "Parse a Vivado utilization report and/or timing summary into FPGA resource counts (LUT/Registers/BRAM/DSP) and timing metrics (WNS/TNS/Failing Endpoints/Fmax, derived from clock period + WNS). At least one of utilization/timing must be provided; both empty is rejected (fail-closed, never an implicit pass).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "utilization_text": {"type": "string", "description": "Vivado utilization report content (report_utilization). Provide this or utilization_path."},
+                "utilization_path": {"type": "string", "description": "Path to the Vivado utilization report file."},
+                "timing_text": {"type": "string", "description": "Vivado timing summary content (report_timing_summary). Provide this or timing_path."},
+                "timing_path": {"type": "string", "description": "Path to the Vivado timing summary file."},
+            },
+            "required": [],
+            "additionalProperties": False
+        },
     },
     "aggregate_seed_medians": {
         "fn": tool_aggregate_seed_medians,
