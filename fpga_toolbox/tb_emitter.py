@@ -611,6 +611,20 @@ def tool_emit_testbench(
         return err_result("emit_testbench", "Compilation failed.", diagnostics=dd)
 
     if not unit.boundary.axil.port_map:
+        # 纯 APB 契约：AXI4-Lite wrapper 路径要求 axil boundary，但契约本身可以只
+        # 声明 APB 寄存器文件（apb-regfile-spec/v2）。与其直接拒绝，改路由到已实现、
+        # 已实测的原生 APB 测试台生成器（emitters/apb.py + 运行脚本），把死胡同报错
+        # 变成可用产物。两个前置条件缺一不可：
+        #   * 必须有 apb.port_map（否则没有 APB 信号可驱动）；
+        #   * 必须给了 rtl_file —— 原生 APB 模板要连 RTL 真实端口（self_auditor 的
+        #     A8 探针用无 rtl_file 的纯寄存器契约，正是用来锁「缺输入必须 fail-fast
+        #     且错误指向 axi4_lite/boundary」这条护栏的，不能把它改判成 ok=True）。
+        if (unit.boundary.apb is not None and unit.boundary.apb.port_map
+                and rtl_file):
+            # 局部 import（避免顶层循环 import）；注意：上面 protocol 分支里也有同名
+            # 局部 import，故此名字在本函数内是局部的，这里必须自己 import 才能拿到绑定。
+            from .protocol_tb_emitter import emit_protocol_testbench as _emit_proto
+            return _emit_proto(rtl_file=rtl_file, out_dir=out_dir, protocol="apb")
         return err_result(
             "emit_testbench",
             "Spec has no AXI4-Lite boundary (boundary.axi4_lite.port_map is empty). "
