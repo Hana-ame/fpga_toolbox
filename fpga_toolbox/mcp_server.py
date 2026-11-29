@@ -120,6 +120,18 @@ class McpServer:
     def handle(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """处理一条消息，返回响应 dict；通知（无 id）返回 None。"""
         if not isinstance(msg, dict):
+            # 空 batch（`[]`）会走到这里：JSON-RPC 2.0 §6 规定空数组必须回
+            # 单个 -32600 错误对象（不是数组、也不是静默丢弃）。给一条能自解释
+            # 的消息，避免调用方看到 "request must be a JSON object" 却不明白
+            # 自己发的是数组。
+            if isinstance(msg, list):
+                if not msg:
+                    return _error(None, INVALID_REQUEST,
+                                  "empty batch: a JSON-RPC batch must contain at least "
+                                  "one request (JSON-RPC 2.0 §6)")
+                return _error(None, INVALID_REQUEST,
+                              "batch must be handled by the transport layer, "
+                              "not passed as a single request")
             return _error(None, INVALID_REQUEST, "request must be a JSON object")
         if msg.get("jsonrpc") != "2.0":
             return _error(msg.get("id"), INVALID_REQUEST,
@@ -133,11 +145,21 @@ class McpServer:
                 return None
             return _error(msg.get("id"), INVALID_REQUEST,
                           "missing 'method' (expected a request or notification)")
-        params = msg.get("params") or {}
-        if not isinstance(params, dict):
-            if not has_id:
-                return None
-            return _error(msg.get("id"), INVALID_PARAMS, "'params' must be an object")
+        # params 的 JSON-RPC 语义：**缺省**（键不存在）等价于 {}；但**显式给出**
+        # 且类型不是 object 时必须报 -32602。旧写法 `msg.get("params") or {}`
+        # 把 falsy 的非法值（[]、""、0、false）一起吞成 {}，于是
+        #   {"method":"ping","params":[]}  ->  result: {}
+        # 调用方发错了类型却收到「成功」，属于静默接受非法输入。
+        # 用「键是否存在」而不是 truthiness 判断。
+        if "params" in msg:
+            params = msg["params"]
+            if not isinstance(params, dict):
+                if not has_id:
+                    return None
+                return _error(msg.get("id"), INVALID_PARAMS,
+                              "'params' must be an object (JSON-RPC 2.0 §4.2)")
+        else:
+            params = {}
 
         # 通知：不需要响应
         if not has_id:
@@ -228,6 +250,21 @@ class McpServer:
             raw_args = {}
         if not isinstance(raw_args, dict):
             raise _RpcError(INVALID_PARAMS, "'arguments' must be a JSON object")
+        # 传输层参数（`_` 前缀，如 `_progress`）由 **server 自己**注入，不接受
+        # 客户端提供。registry.call_tool 有意放行 `_` 前缀键（内部调用方需要
+        # 传进度回调），但那是**进程内**约定；若客户端能从 JSON-RPC 里塞
+        # `_progress`，就等于用一个非 schema 字段穿透参数校验。
+        # 实测：emit 存在时 server 的 cb 会覆盖它（无害）；但 emit=None
+        # （纯函数式单测 / 内嵌调用）时会一路透传到工具内部。纵深防御要求
+        # 在入口就把这条通道关掉，而不是依赖"后面正好覆盖了"。
+        _client_transport = [k for k in raw_args if k.startswith("_") and k != "_"]
+        if _client_transport:
+            raise _RpcError(
+                INVALID_PARAMS,
+                f"'arguments' must not contain transport-layer keys "
+                f"{sorted(_client_transport)}; they are injected by the server, "
+                "not supplied by clients.",
+                {"offending": sorted(_client_transport)})
 
         # 关键：工具执行期间 stdout 必须干净。把 sys.stdout 临时换到 **trap**
         # 缓冲区：工具 print 的内容既不会污染协议流（客户端看不到），又能被
@@ -327,10 +364,17 @@ def serve(stdin: Optional[TextIO] = None, stdout: Optional[TextIO] = None) -> in
         else:
             if isinstance(msg, list):
                 # JSON-RPC 批量请求：逐条处理，过滤掉通知（无响应）
-                batch = [server.handle(m) for m in msg]
-                resp = [r for r in batch if r is not None]
-                if not resp:
-                    resp = None
+                # **空 batch `[]` 必须回 -32600**（JSON-RPC 2.0 §6），不能静默
+                # 丢弃 —— 旧实现 `resp=[] -> None` 让客户端永远等不到响应。
+                if not msg:
+                    resp = _error(None, INVALID_REQUEST,
+                                  "empty batch: a JSON-RPC batch must contain at "
+                                  "least one request (JSON-RPC 2.0 §6)")
+                else:
+                    batch = [server.handle(m) for m in msg]
+                    resp = [r for r in batch if r is not None]
+                    if not resp:
+                        resp = None
             else:
                 resp = server.handle(msg)
         if resp is not None:
@@ -410,6 +454,15 @@ def serve_http(host: str = "127.0.0.1", port: int = 8815) -> int:
                 return
             # 批量请求：逐条处理，返回数组；通知-only 批量返回 202 无 body
             if isinstance(msg, list):
+                # 空 batch 必须 400 + -32600（JSON-RPC 2.0 §6），不能回 202。
+                # 202 的语义是「通知已接收、无需响应」，而空 batch 是**错误**。
+                if not msg:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None,
+                                          "error": {"code": INVALID_REQUEST,
+                                                    "message": "empty batch: a JSON-RPC "
+                                                               "batch must contain at least "
+                                                               "one request (JSON-RPC 2.0 §6)"}})
+                    return
                 batch = [server.handle(m) for m in msg]
                 resp = [r for r in batch if r is not None]
                 if not resp:

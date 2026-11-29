@@ -510,6 +510,53 @@ def test_mcp_progress_notifications() -> None:
         "未声明 _progress 的工具不应发进度帧，也不能因多出的 _progress 形参报错")
 
 
+def test_mcp_jsonrpc_edge_cases() -> None:
+    """JSON-RPC 2.0 边界：空 batch、非法 params 类型、传输层键注入。
+
+    三条实测缺陷：
+    1) 空 batch `[]` 被静默丢弃（stdio 不响应 / HTTP 回 202）。§6 规定必须回
+       单个 -32600 错误。
+    2) `params` 为 falsy 但类型非法（[]、""、0、false）时被 `or {}` 吞成 {}，
+       返回 result:{} —— 调用方发错类型却收到"成功"。必须 -32602。
+    3) 客户端可在 arguments 里塞 `_progress` 等 `_` 前缀传输层键，绕过 schema。
+       registry 层有意放行 `_` 键（内部调用方需要），但 MCP 入口必须挡住。
+    """
+    print("coverage: MCP JSON-RPC 边界（空batch / 非法params / 传输键注入）")
+    import json as _json
+
+    from fpga_toolbox.mcp_server import McpServer
+
+    srv = McpServer()
+
+    # 1) 空 batch -> -32600（不是静默丢弃、不是数组）
+    r = srv.handle([])
+    assert isinstance(r, dict), r
+    assert r["error"]["code"] == -32600, r
+    assert "empty batch" in r["error"]["message"], r
+
+    # 2) falsy 但类型非法的 params -> -32602
+    for bad in ([], "", 0, False, None):
+        rr = srv.handle({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": bad})
+        assert rr["error"]["code"] == -32602, (bad, rr)
+    # 缺省 params 与显式 {} 仍必须正常工作
+    ok1 = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    ok2 = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
+    assert "result" in ok1 and "result" in ok2, (ok1, ok2)
+
+    # 3) 客户端注入传输层键 -> -32602，且不能抵达工具
+    inj = srv.handle({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "parse_yosys_lint",
+                   "arguments": {"log_text": "x", "_progress": "EVIL"}}})
+    assert inj["error"]["code"] == -32602, inj
+    assert "_progress" in inj["error"]["message"], inj
+    # 正常调用不受影响
+    good = srv.handle({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "parse_yosys_lint", "arguments": {"log_text": "x"}}})
+    assert good["result"]["structuredContent"]["ok"] is True, good
+
+
 def test_mcp_http_transport() -> None:
     """P2: Streamable HTTP 传输（--http）与 stdio 复用同一 handle 分发逻辑。
 
@@ -604,6 +651,7 @@ def main() -> int:
     test_mcp_main_entry_points()
     test_mcp_batch_requests()
     test_mcp_progress_notifications()
+    test_mcp_jsonrpc_edge_cases()
     test_mcp_http_transport()
     print("\nALL MCP SERVER TESTS PASSED")
     return 0
