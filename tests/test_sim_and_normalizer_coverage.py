@@ -85,6 +85,54 @@ def test_junit_no_triple_counting_and_bool_not_numeric() -> None:
         assert (ok["data"] or {}).get("coverage_summary", {}).get("line") == 50, ok
 
 
+def test_run_sim_no_suite_header_warns(tmp_path: "Path") -> None:
+    """脚本跑完但日志零套件头时必须给 W016 告警（不能静默无提示）。
+
+    核查过程（记录了两次修正）：
+      * 审计称「无 header 脚本返回 ok=True」——这一半成立：不指定
+        expected_suites 时确实 ok=True。
+      * 但「指定了 expected_suites 却零套件头」**不是**缺陷：旧代码已经通过
+        missing=['apb'] -> all_verified=False -> E023 判负。我最初的测试假设
+        错了，实测旧代码就是 False，所以那个断言不成立。
+      * 真正的问题是**零诊断**：既没指定期望套件、日志里也没有任何套件头时，
+        ok=True 且 diagnostics=[] —— 调用方看到「仿真成功」却完全不知道没有
+        任何断言被验证过。
+
+    修法：给 W016 告警（不改 ok，因为「只跑编译/清屏脚本」是合法用法）。
+    """
+    import stat
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    td = _P(tmp_path)
+
+    def _mk(name: str, body: str) -> _P:
+        f = td / name
+        f.write_text(body, encoding="utf-8")
+        f.chmod(f.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        return f
+
+    # 1) 零套件头（未指定期望套件）-> ok=True 但必须带 W016
+    bare = _mk("bare.sh", "#!/bin/bash\necho 'output'\nexit 0\n")
+    r = call_tool("run_sim", {"sim_script": str(bare)})
+    assert r["ok"] is True, r
+    codes = {d["code"] for d in r.get("diagnostics", [])}
+    assert "W016" in codes, f"零套件头必须给 W016 告警，实际 diagnostics={r.get('diagnostics')}"
+
+    # 2) 指定期望套件 + 零套件头 -> E023 失败（这是既有正确行为，勿回归）
+    r2 = call_tool("run_sim", {"sim_script": str(bare), "expected_suites": ["apb"]})
+    assert r2["ok"] is False, r2
+    assert "E023" in {d["code"] for d in r2.get("diagnostics", [])}, r2
+
+    # 3) 正常脚本有套件头 -> 不得出现 W016
+    good = _mk("good.sh", "#!/bin/bash\necho '== sim: apb (top=tb) =='\n"
+                          "echo 'PASS: apb all checks passed'\nexit 0\n")
+    r3 = call_tool("run_sim", {"sim_script": str(good)})
+    assert r3["ok"] is True, r3
+    assert "W016" not in {d["code"] for d in r3.get("diagnostics", [])}, r3
+
+
 def test_sim_runner_fst_probe() -> None:
     print("coverage: sim_runner._fst_available probe")
     # Missing binary must cleanly return (False, reason)
@@ -908,6 +956,10 @@ def test_lint_tb_zero_matches_is_not_silent_clean() -> None:
 
 
 def main() -> int:
+    import tempfile as _tf
+    from pathlib import Path as _P
+    _td = _tf.TemporaryDirectory()
+    _tmp = _P(_td.name)
     test_sim_runner_fst_probe()
     test_suite_identity_requires_per_suite_summary()
     test_normalizer_rejects_malformed_and_unnamed_results()
@@ -918,12 +970,14 @@ def main() -> int:
     test_check_lines_and_suite_summary_precedence()
     test_suite_level_fail_is_sticky_against_later_pass()
     test_junit_no_triple_counting_and_bool_not_numeric()
+    test_run_sim_no_suite_header_warns(_tmp)
     test_empty_report_cannot_claim_pass()
     test_summary_payloads_are_type_checked()
     test_suite_verification_works_without_expected_list()
     test_log_files_are_deduplicated()
     test_artifact_collectors_are_pure_filesystem_functions()
     test_lint_tb_zero_matches_is_not_silent_clean()
+    _td.cleanup()
     print("ALL test_sim_and_normalizer_coverage.py TESTS PASSED")
     return 0
 

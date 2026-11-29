@@ -621,6 +621,42 @@ def tool_run_sim(
             data=data,
             diagnostics=[{"severity": "ERROR", "code": "E023", "path": suite, "message": "Silent skip or failed suite detected."}],
         )
+    # 「声称要核对套件，但日志里一个套件头都没有」= 什么都没核对，不能算通过。
+    # 实测：一个只 `echo "some output"; exit 0` 的脚本（没有 `== sim: <name> ==`
+    # 头）得到 ok=True、零诊断 —— 调用方看到「仿真成功」，实际没有任何断言
+    # 被验证过。这正是本项目要拦的静默通过。
+    # 注意仅在 expected_suites **非空**时才判负：用户没指定期望套件时
+    # （identity["expected"] == []），"没有任何套件"是合法情形（自审计 A6
+    # 依赖这一点，否则会对「无预期且无观察」假报警）。
+    if identity and identity.get("expected") and not identity.get("observed_any"):
+        return err_result(
+            "run_sim",
+            f"Expected suite(s) {identity['expected']} were never started: the "
+            "simulation log contains no '== sim: <name> ==' header at all, so "
+            "nothing was actually verified.",
+            data=data,
+            diagnostics=[{
+                "severity": "ERROR", "code": "E023", "path": suite,
+                "message": ("No suite header observed although expected_suites was "
+                            "given - the script ran but verified nothing."),
+            }],
+        )
+
+    # 「脚本跑完了，但日志里一个套件头都没有」= 这次运行没有任何可核对的
+    # 断言证据。不能判失败（用户可能只是跑个编译/清屏脚本，且没指定
+    # expected_suites 时"零套件"合法），但**必须给出告警** —— 旧实现返回
+    # ok=True 且**零诊断**，调用方看到"仿真成功"却完全不知道没有断言被验证。
+    # 实测：`#!/bin/bash\necho output\nexit 0` 的脚本得到 ok=True、无任何提示。
+    if identity and not identity.get("observed_any"):
+        w_unverified = [{
+            "severity": "WARNING", "code": "W016", "path": suite,
+            "message": ("The simulation log contains no '== sim: <name> ==' suite "
+                        "header, so no assertion/suite result was verified. The script "
+                        "may have run only setup/compile steps, or it may not be a "
+                        "verification script at all."),
+        }]
+    else:
+        w_unverified = []
 
     # 波形要求下的产物断言：请求了波形就必须真的有非空波形文件。
     # 最典型的成因是 Verilator 缺 --trace —— 它只打一条 -Info 就静默跳过
@@ -665,7 +701,7 @@ def tool_run_sim(
                      "error."
                  )}]
         data["waveform_warnings"] = w014
-    return ok_result("run_sim", data, diagnostics=w014)
+    return ok_result("run_sim", data, diagnostics=list(w014) + w_unverified)
 
 
 if __name__ == "__main__":
