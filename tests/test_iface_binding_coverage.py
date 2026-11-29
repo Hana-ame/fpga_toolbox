@@ -22,6 +22,52 @@ from fpga_toolbox.protocol_tb_emitter import emit_protocol_testbench  # noqa: E4
 from fpga_toolbox.registry import call_tool  # noqa: E402
 
 
+def test_unresolvable_width_is_reported_not_silently_1bit() -> None:
+    """位宽表达式无法求值时必须是 width=0（未知）+ W015，不能静默当 1 bit。
+
+    实测缺陷：`logic [W-1:0] a` 而 W 未定义时，`_parse_range` 里
+    `dim_w = 1` 是默认值，msb/lsb 求值失败后**静默保持 1** —— 端口被当成
+    1 bit，下游按 1 位生成 TB 驱动/采样，宽度全错且无任何诊断提示。
+    这是最难排查的一类缺陷：生成的 TB 看起来正常，只是宽度悄悄错了。
+
+    修法：`_parse_range` 记录无法求值的维度，端口 width 置 0（与 typedef 端口
+    既有「未知」约定一致），并在 iface_extractor 上报 W015 指明具体表达式。
+    """
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1) 正常 RTL 不得出现 W015，位宽如实解析
+        ok = _P(td) / "ok.sv"
+        ok.write_text(
+            "module m(input logic clk, rst_n, input logic [7:0] a,"
+            " output logic [7:0] y);\n  assign y = a;\nendmodule\n",
+            encoding="utf-8")
+        r = call_tool("extract_interfaces",
+                      {"rtl_file": str(ok), "parser_backend": "builtin"})
+        assert not any(d["code"] == "W015" for d in r.get("diagnostics", [])), r
+        mod = r["data"]["modules"][0]
+        widths = {p["port"]: p["width"] for p in mod["out_of_scope_ports"]}
+        assert widths.get("a") == 8, widths
+
+        # 2) 未定义参数导致位宽不可解析 -> width=0 + W015
+        bad = _P(td) / "bad.sv"
+        bad.write_text(
+            "module m(input logic clk, rst_n, input logic [W-1:0] a,"
+            " output logic y);\n  assign y = a[0];\nendmodule\n",
+            encoding="utf-8")
+        r2 = call_tool("extract_interfaces",
+                       {"rtl_file": str(bad), "parser_backend": "builtin"})
+        diags = {d["code"]: d for d in r2.get("diagnostics", [])}
+        assert "W015" in diags, f"未解析位宽必须报 W015: {list(diags)}"
+        assert "W-1:0" in diags["W015"]["message"], diags["W015"]["message"]
+        mod2 = r2["data"]["modules"][0]
+        w2 = {p["port"]: p["width"] for p in mod2["out_of_scope_ports"]}
+        assert w2.get("a") == 0, f"未知位宽必须是 0 而不是 1: {w2}"
+
+
 def test_all_11_protocol_classifiers_and_clean_pt_registry() -> None:
     print("coverage: all 11 protocol classifiers + clean_pt_netlist via call_tool")
     ref = ROOT / "examples" / "multi_bus_ref"
@@ -647,6 +693,7 @@ def main() -> int:
     test_canonical_interface_binding_engine()
     test_nonstandard_prefix_dut_ports_are_bound_and_wired()
     test_bind_order_is_derived_from_canonical_declarations()
+    test_unresolvable_width_is_reported_not_silently_1bit()
     test_draft_yaml_exports_all_protocols_and_validates()
     print("ALL test_iface_binding_coverage.py TESTS PASSED")
     return 0

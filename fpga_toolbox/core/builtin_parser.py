@@ -23,6 +23,10 @@ class SVModuleParser:
 
     def __init__(self, tokens: List[SVToken], file_path: str):
         self.tokens, self.file_path, self.i, self.n = tokens, file_path, 0, len(tokens)
+        # 无法求值的 packed 维度表达式（如 `logic [W-1:0]` 而 W 未定义）。
+        # 这些端口的位宽会被保守退化成 1，调用方据此上报告警 —— 静默退化会让
+        # 下游生成的 TB 用错误宽度驱动/采样，是最难排查的一类缺陷。
+        self.unresolved_ranges: List[str] = []
 
     def _peek(self, off: int = 0) -> Optional[SVToken]:
         idx = self.i + off
@@ -140,13 +144,22 @@ class SVModuleParser:
                 end += 1
             colon = next((i for i, t in enumerate(inner) if t.value == ":"), None)
             dim_w = 1
+            unresolvable = False
             if colon is not None:
                 msb = eval_int_expr(" ".join(t.value for t in inner[:colon]), params)
                 lsb = eval_int_expr(" ".join(t.value for t in inner[colon + 1:]), params)
                 if msb is not None and lsb is not None:
                     dim_w = abs(msb - lsb) + 1
+                else:
+                    # 位宽表达式无法求值（典型：`logic [W-1:0] a` 里 W 未定义）。
+                    # 旧实现静默保持 dim_w=1 —— 端口被当成 1 bit，下游生成的
+                    # TB 驱动/采样宽度全错，而且**没有任何诊断**提示这件事。
+                    # 记下来，由调用方决定是「报未知」还是「保守退化」。
+                    unresolvable = True
             total_w *= dim_w
             dims += 1
+            if unresolvable:
+                self.unresolved_ranges.append(" ".join(t.value for t in inner))
         if dims == 0:
             return "1", 1, end
         expr = "".join(t.value for t in toks[expr_start:end])
@@ -247,8 +260,14 @@ class SVModuleParser:
                         cur_wexpr, cur_w = str(self._TYPE_WIDTH[v]), self._TYPE_WIDTH[v]
                     idx += 1
                 elif v == "[":
+                    _before = len(self.unresolved_ranges)
                     cur_wexpr, cur_w, idx = self._parse_range(item, idx, params)
                     explicit_range = True
+                    if len(self.unresolved_ranges) > _before:
+                        # 位宽表达式无法求值：把 width 置 0（与 typedef 端口的
+                        # 既有约定一致 = 「未知」），让下游按 width==0 走保守
+                        # 路径并上报，而不是把端口当成 1 bit 静默生成错宽度 TB。
+                        cur_w = 0
                 else:
                     break
             tail_idents: List[SVToken] = []

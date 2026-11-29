@@ -457,9 +457,14 @@ def classify_module(mod: SVModuleAST) -> Dict[str, Any]:
                                    f"(typedef/interface type); tie_off uses unsized '0"}
             if _is_clock(p.name) or _is_reset(p.name):
                 item["warning"] = "clock/reset-like port left out of scope; verify tie-off is intended"
+            # 带上原始位宽表达式，便于 W015 指出到底是哪个表达式解析不了
+            # （如 `W-1:0` 而 W 未定义），而不是只报一个空字符串。
+            item["width_expr"] = getattr(p, "width_expr", "") or ""
             oos.append(item)
         else:
-            oos.append({"port": p.name, "dir": p.direction, "width": p.width, "observe_only": True})
+            oos.append({"port": p.name, "dir": p.direction, "width": p.width,
+                        "observe_only": True,
+                        "width_expr": getattr(p, "width_expr", "") or ""})
     return {
         "module_name": mod.name,
         "rtl_file": mod.file_path,
@@ -564,6 +569,20 @@ def tool_extract_interfaces(
             diagnostics.append({"severity": "WARNING", "code": "W010", "path": m["module_name"], "message": "No clock port detected; defaulting to aclk@100MHz."})
         if m["reset"] is None:
             diagnostics.append({"severity": "WARNING", "code": "W011", "path": m["module_name"], "message": "No reset port detected; defaulting to aresetn active-low."})
+        # 位宽表达式无法求值的端口（典型 `logic [W-1:0]` 而 W 未定义）会被
+        # 保守退化成 width=0（未知）。这必须**明确告知**调用方 —— 旧实现静默
+        # 当成 1 bit，下游按 1 位生成 TB 驱动/采样，宽度全错且无任何提示。
+        for op in m.get("out_of_scope_ports") or []:
+            if isinstance(op, dict) and op.get("width") == 0:
+                diagnostics.append({
+                    "severity": "WARNING",
+                    "code": "W015",
+                    "path": f"{m['module_name']}.{op.get('port')}",
+                    "message": (f"Port '{op.get('port')}' has an unresolvable width "
+                                f"expression {op.get('width_expr') or '(empty)'!r} (parameter "
+                                "undefined?); width reported as 0 (unknown) instead of "
+                                "silently defaulting to 1 bit."),
+                })
         for iface in m["interfaces"]:
             if "sv_interface" in iface and m.get("parser_backend") != "slang":
                 diagnostics.append({
