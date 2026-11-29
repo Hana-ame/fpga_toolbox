@@ -1468,6 +1468,56 @@ def _parse_rtlil_dff_domains(rtlil_text: str) -> Dict[str, str]:
 
 
 @_requires_tool("yosys")
+def _parse_rtlil_derived_clocks(rtlil_text: str) -> Dict[str, set]:
+    """从 RTLIL 提取「派生时钟」-> 其源时钟集合。
+
+    动机：门控时钟 `assign gclk = clk & enable` 在 RTLIL 里是一个 `$and` cell，
+    `gclk` 是它的输出、`clk` 是一个输入。这种 gclk 与 clk **同源**（只是被
+    门控），不是独立的时钟域。若不识别，detect_cdc 会把所有带时钟门控的设计
+    全报成 CDC 高危假阳性。
+
+    做法：收集所有 `cell $and/$or/$mux/$not` 等信号的 A/B/Y 连接，建立
+    「输出 -> {输入...}」的图，然后从每个可能的时钟名出发做深度受限的
+    上溯，找到它所派生自的真实时钟根。
+
+    返回 {派生信号名: {源时钟名,...}}；只收录能追到至少一个源时钟的项。
+    """
+    # cell 类型 -> (output port, [input ports])
+    comb: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+        "$and": ("Y", ("A", "B")), "$or": ("Y", ("A", "B")),
+        "$xor": ("Y", ("A", "B")), "$not": ("Y", ("A",)),
+        "$mux": ("Y", ("A", "B", "S")), "$logic_and": ("Y", ("A", "B")),
+        "$logic_or": ("Y", ("A", "B")), "$reduce_and": ("Y", ("A",)),
+        "$reduce_or": ("Y", ("A",)),
+    }
+    # wire -> set of driver wires (for comb cells)
+    drv: Dict[str, set] = {}
+    cur: Optional[Dict[str, Any]] = None
+    cur_kind = ""
+    for line in (rtlil_text or "").splitlines():
+        st = line.strip()
+        mcell = re.match(r"cell\s+(\$[A-Za-z_0-9]+)\s+\S+", st)
+        if mcell:
+            cur_kind = mcell.group(1)
+            cur = {} if cur_kind in comb else None
+            continue
+        if cur is None:
+            continue
+        mc = re.match(r"connect\s+\\(\S+)\s+\\(\S+)", st)
+        if mc:
+            cur[mc.group(1)] = mc.group(2)
+        if st == "end":
+            if cur_kind in comb:
+                out_port, in_ports = comb[cur_kind]
+                y = cur.get(out_port)
+                if y:
+                    ins = {cur[p] for p in in_ports if p in cur}
+                    if ins:
+                        drv.setdefault(y, set()).update(ins)
+            cur = None
+    return drv
+
+
 def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     """检测跨时钟域（CDC）采样隐患：一个时钟域的寄存器被另一个域的寄存器采样。
 
@@ -1592,6 +1642,77 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         })
 
     clocks = sorted(set(domain.values()))
+
+    # 门控/派生时钟识别：`assign gclk = clk & enable` 这类信号在 RTLIL 里是
+    # 组合门输出，与源时钟**同源**，不是独立时钟域。若不识别，所有带时钟门控
+    # 的设计都会被报成 CDC 高危假阳性（实测确认）。
+    # 做法：从派生信号上溯它的源，若两个「时钟」有共同的源时钟根，则视为同源。
+    derived = _parse_rtlil_derived_clocks(rtlil)
+
+    def _clock_roots(sig: str, depth: int = 6) -> set:
+        """上溯一个「时钟」信号实际派生自哪些根时钟。
+
+        门控信号（`gclk = clk & enable` 里的 enable）**不是**时钟源，必须排除，
+        否则 gclk 的「根源集合」会是 {clk, enable}，与 clk 的 {clk} 不相等，
+        同源判定失效（实测踩到）。判据：一个信号若同时驱动了派生时钟、且它
+        本身**不是**任何 FF 的 CLK，就当它是门控/数据输入而非时钟根。
+        """
+        clock_drivers = set(domain.values())
+        seen: set = set()
+        frontier = [sig]
+        roots: set = set()
+        for _ in range(depth):
+            nxt: List[str] = []
+            for x in frontier:
+                if x in seen:
+                    continue
+                seen.add(x)
+                deps = derived.get(x)
+                if deps:
+                    nxt.extend(deps)
+                else:
+                    roots.add(x)
+            if not nxt:
+                break
+            frontier = nxt
+        if not roots:
+            return {sig}
+        # 只保留真正的时钟根：优先取「本身驱动过 FF CLK」的那些；若一个都
+        # 没有（纯组合设计），退回原集合。
+        clock_roots = {r for r in roots if r in clock_drivers}
+        return clock_roots or roots
+
+    def _primary_clock(sig: str) -> Optional[str]:
+        """取派生时钟的**主时钟源**：根源里优先选驱动过 FF CLK 的那个。
+
+        门控时钟 gclk 的根源是 {clk, enable}，其中只有 clk 驱动过 CLK，
+        所以主时钟是 clk —— 与 clk 自身的主时钟相同 -> 判定同源。
+        """
+        rs = _clock_roots(sig)
+        drivers = rs & set(domain.values())
+        if len(drivers) == 1:
+            return next(iter(drivers))
+        if sig in domain.values():
+            return sig
+        return None
+
+    # 同源派生时钟（如 clk 与 clk&enable 的 gclk）之间的「跨域」不是真 CDC
+    filtered: List[Dict[str, Any]] = []
+    same_source: List[Dict[str, Any]] = []
+    for c in crossings:
+        p_src = _primary_clock(c["source_clk"])
+        p_dst = _primary_clock(c["dest_clk"])
+        if p_src is not None and p_src == p_dst:
+            # 完全同根：门控/分频派生，不是独立时钟域
+            c = dict(c)
+            c["derived_from_same_clock"] = True
+            c["risk"] = "INFO"
+            c["synchronized"] = True
+            same_source.append(c)
+        else:
+            filtered.append(c)
+    crossings = filtered
+
     # 只有未同步的跨域才是真正需要人工确认的风险点。
     unsynced = [c for c in crossings if not c["synchronized"]]
     data: Dict[str, Any] = {
@@ -1601,6 +1722,7 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         "crossing_count": len(crossings),
         "unsynchronized_count": len(unsynced),
         "unsynchronized": unsynced,
+        "same_source_clock_crossings": same_source,
         "note": ("CDC 检测为**启发式**：标记「D 来自另一时钟域寄存器」的采样。"
                  "本工具会沿同一时钟域的下游寄存器回溯**同步链深度**："
                  "depth>=2 视为两级同步器形态（synchronized=True, risk=LOW），"

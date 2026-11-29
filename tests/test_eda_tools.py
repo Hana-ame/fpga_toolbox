@@ -581,6 +581,49 @@ def test_detect_cdc_distinguishes_synchronized_crossings() -> None:
         assert r3["data"]["crossings"][0]["sync_chain_depth"] >= 2, r3["data"]
 
 
+def test_detect_cdc_ignores_gated_clock_derived_from_same_source() -> None:
+    """门控时钟 `gclk = clk & enable` 与 clk 同源，不得报 CDC 高危假阳性。
+
+    实测缺陷：不识别派生时钟时，所有带时钟门控的设计都被报成 HIGH risk ——
+    真实工程里时钟门控极其常见，这会制造大量假阳性把告警淹没。
+    RTLIL 里 gclk 是 `$and` cell 的输出、clk 是一个输入。判据：派生信号的
+    **主时钟源**（根源里唯一驱动过 FF CLK 的那个）与源时钟相同 -> 同源。
+    注意不能拿根源集合直接比较：gclk 的根源是 {clk, enable}，永远不等于 {clk}。
+    """
+    print("coverage: detect_cdc 门控时钟同源识别")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        gated = Path(td) / "gated.sv"
+        gated.write_text(
+            "module m(input logic clk, enable, rst_n, input logic d,\n"
+            "  output logic q1, q2);\n"
+            "  logic gclk;\n"
+            "  assign gclk = clk & enable;\n"
+            "  always_ff @(posedge clk or negedge rst_n) if(!rst_n) q1<=0; else q1<=d;\n"
+            "  always_ff @(posedge gclk or negedge rst_n) if(!rst_n) q2<=0; else q2<=q1;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(gated)})
+        d = r["data"]
+        assert d["crossing_count"] == 0, f"门控时钟不该报跨域: {d['crossings']}"
+        assert d["unsynchronized_count"] == 0, d
+        assert len(d.get("same_source_clock_crossings") or []) == 1, d
+        assert r.get("diagnostics") == [], "同源门控不该告警"
+
+        # 真实双时钟不能被误当作同源而不报
+        real = Path(td) / "real.sv"
+        real.write_text(
+            "module m(input logic clkA, clkB, rst_n, input logic d, output logic q1, q2);\n"
+            "  always_ff @(posedge clkA or negedge rst_n) if(!rst_n) q1<=0; else q1<=d;\n"
+            "  always_ff @(posedge clkB or negedge rst_n) if(!rst_n) q2<=0; else q2<=q1;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("detect_cdc", {"rtl_file": str(real)})
+        assert r2["data"]["unsynchronized_count"] == 1, r2["data"]
+        assert "E092" in {x["code"] for x in r2.get("diagnostics", [])}, r2
+
+
 def test_slang_mutation_targets_cst_walk() -> None:
     """P1: slang_mutation_targets 遍历 slang CST 找出可变异 token 候选。
 
@@ -645,6 +688,7 @@ def main() -> int:
     test_run_yosys_lint_live()
     test_detect_cdc_cross_domain_sampling()
     test_detect_cdc_distinguishes_synchronized_crossings()
+    test_detect_cdc_ignores_gated_clock_derived_from_same_source()
     test_slang_mutation_targets_cst_walk()
     test_emit_testbench_iverilog_full_pass()
     print("\nALL EDA TOOL TESTS PASSED")
