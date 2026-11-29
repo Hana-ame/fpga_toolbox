@@ -706,6 +706,7 @@ python3 -m fpga_toolbox audit_harness
 | `W061` | `parse_yosys_stat` | stat 报告非空但未解析出 Number of cells/wires/wire bits、Chip area 或任何 cell 行（格式可能不匹配；返回 ok=False，绝不把「什么都没读到」当成功） |
 | `W062` | `parse_yosys_stat` | nextpnr 报告非空但未解析出任何 Device utilisation 行（格式可能不匹配；返回 ok=False） |
 | `W063` | `parse_dc_pt_qor` | QoR 报告非空但未解析出任何时序/面积指标（格式可能不匹配；返回 ok=False，timing_clean 为 None 表示未知而非「时序脏」） |
+| `E092` | `detect_cdc`：检测到**未同步**的跨时钟域采样（`sync_chain_depth == 1`，即目标时钟域只打了一拍就使用）。已沿同域下游寄存器回溯同步链深度：`depth>=2` 视为两级同步器形态（`synchronized=True, risk=LOW`）不告警；本码仅对单级跨域采样告警，提示人工确认是否需要加同步器 |
 | `E082` | `aggregate_seed_medians`：`runs` 为空列表。对 0 个 run 求种子中位数不构成结论，返回 ok=False（避免把「没有运行数据」当成「聚合成功」） |
 | `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
 | `E061` | `parse_vivado_qor` | 时序门禁失败：`require_timing_clean=true` 但 WNS<0 或有 failing endpoints；fail-closed |

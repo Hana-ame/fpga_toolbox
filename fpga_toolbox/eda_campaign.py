@@ -1510,7 +1510,11 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     rtlil = (proc.stdout or "")
     domain = _parse_rtlil_dff_domains(rtlil)
 
-    crossings: List[Dict[str, str]] = []
+    # 收集**所有** FF 的 (Q -> D, CLK) 关系，用于后续的同步器链路深度分析。
+    # 只看单个 crossing 无法区分「危险的单级跨域采样」与「安全的两级同步器
+    # 第一级」—— 两者同样表现为「D 来自另一时钟域」。CDC 工具的核心价值恰恰
+    # 在于区分这两者，否则告警会被安全设计稀释到没有意义。
+    ffs: List[Dict[str, str]] = []
     cur: Optional[Dict[str, str]] = None
     for line in rtlil.splitlines():
         s = line.strip()
@@ -1531,25 +1535,91 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         if mc:
             cur["clk"] = mc.group(1)
         if s == "end":
-            if cur.get("d_domain") and cur.get("clk") and cur["d_domain"] != cur["clk"]:
-                crossings.append({
-                    "dff": cur.get("q", ""),
-                    "dest_clk": cur["clk"],
-                    "source_reg": cur["d"],
-                    "source_clk": cur["d_domain"],
-                })
+            if cur.get("q"):
+                ffs.append(cur)
             cur = None
 
+    # Q -> 该寄存器所在的时钟域（用于沿 D 链回溯）
+    q_domain = {f["q"]: f.get("clk", "") for f in ffs if f.get("q")}
+    # Q -> 以它为 D 的下游 FF 列表（同步器链的方向）
+    consumers: Dict[str, List[Dict[str, str]]] = {}
+    for f in ffs:
+        d = f.get("d")
+        if d:
+            consumers.setdefault(d, []).append(f)
+
+    def _sync_chain_depth(dff: str, dest_clk: str, max_depth: int = 4) -> int:
+        """从该第一级采样寄存器出发，沿**同一时钟域**的下游 FF 数链深度。
+
+        两级同步器的形态：q1(clkA) -> meta(clkB) -> q2(clkB)，其中 meta 是被
+        打拍的第一级，q2 是第二级。从 meta 往下数，同域（clkB）的下游寄存器
+        有多少级，就代表同步链有多深。
+
+        返回 1 表示「只有第一级」（无同步）；
+        返回 >=2 表示「第一级 + 至少一级同域打拍」= 经典两级同步器（安全）。
+        """
+        depth = 1
+        frontier = [dff]
+        for _ in range(max_depth):
+            nxt: List[str] = []
+            for reg in frontier:
+                for c in consumers.get(reg, []):
+                    if c.get("clk") == dest_clk and c.get("q") not in (
+                            dff, *frontier):
+                        nxt.append(c["q"])
+            if not nxt:
+                break
+            depth += 1
+            frontier = nxt
+        return depth
+
+    crossings: List[Dict[str, Any]] = []
+    for f in ffs:
+        d, d_domain, clk = f.get("d"), f.get("d_domain"), f.get("clk")
+        if not (d_domain and clk and d_domain != clk):
+            continue
+        depth = _sync_chain_depth(f.get("q", ""), clk)
+        # depth >= 2 => 存在同域打拍级，属经典 2 级同步器形态（安全）
+        synchronized = depth >= 2
+        crossings.append({
+            "dff": f.get("q", ""),
+            "dest_clk": clk,
+            "source_reg": d,
+            "source_clk": d_domain,
+            "sync_chain_depth": depth,
+            "synchronized": synchronized,
+            "risk": "LOW" if synchronized else "HIGH",
+        })
+
     clocks = sorted(set(domain.values()))
-    data = {
+    # 只有未同步的跨域才是真正需要人工确认的风险点。
+    unsynced = [c for c in crossings if not c["synchronized"]]
+    data: Dict[str, Any] = {
         "clock_domains": clocks,
         "multi_clock": len(clocks) > 1,
         "crossings": crossings,
         "crossing_count": len(crossings),
-        "note": ("CDC 检测为**启发式**：仅标记「D 来自另一时钟域寄存器」的采样，"
-                 "不代表存在真正的亚稳态风险（可能已有同步器或该路径无害）。"
-                 "需人工确认是否需要同步器。"),
+        "unsynchronized_count": len(unsynced),
+        "unsynchronized": unsynced,
+        "note": ("CDC 检测为**启发式**：标记「D 来自另一时钟域寄存器」的采样。"
+                 "本工具会沿同一时钟域的下游寄存器回溯**同步链深度**："
+                 "depth>=2 视为两级同步器形态（synchronized=True, risk=LOW），"
+                 "depth==1 表示单级跨域采样（risk=HIGH，需人工确认是否要加同步器）。"
+                 "仍不代表必然亚稳态 —— 可能该路径本身无害。"),
     }
+    # fail-closed：存在**未同步**跨域时给出 E092，让调用方无法只看到 ok=True
+    # 就当作「没有 CDC 风险」。已同步的跨域不告警（那是正确设计）。
+    if unsynced:
+        data["diagnostics_hint"] = (
+            f"{len(unsynced)} unsynchronized crossing(s) need manual review.")
+        return ok_result("detect_cdc", data, diagnostics=[{
+            "severity": "WARNING", "code": "E092", "path": "cdc.crossings",
+            "message": (f"{len(unsynced)} crossing(s) sample another clock domain "
+                        f"with a single register stage (sync_chain_depth=1): "
+                        + ", ".join(f"{c['source_reg']}({c['source_clk']})->"
+                                    f"{c['dff']}({c['dest_clk']})" for c in unsynced[:3])
+                        + ". No synchronizer chain detected; confirm this is safe."),
+        }])
     return ok_result("detect_cdc", data)
 
 

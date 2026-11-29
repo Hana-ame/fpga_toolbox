@@ -515,6 +515,72 @@ def test_emit_testbench_iverilog_full_pass() -> None:
         assert out.count("status=PASS") == 8, out[-600:]
 
 
+def test_detect_cdc_distinguishes_synchronized_crossings() -> None:
+    """CDC 必须区分「单级跨域采样（危险）」与「两级同步器（安全）」。
+
+    核心价值缺陷：旧实现只报「D 来自另一时钟域」，于是
+      * 单级采样（危险，需加同步器）
+      * 两级同步器的第一级（正确设计）
+    得到**完全相同**的告警。真实工程里同步器到处都有，告警被稀释到没有意义。
+
+    现在沿同一时钟域的下游寄存器回溯同步链深度：
+      depth==1 -> risk=HIGH + E092；depth>=2 -> synchronized=True, risk=LOW、不告警。
+    """
+    print("coverage: detect_cdc 区分同步器（链路深度）")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        # 1) 未同步：单级跨域采样
+        unsync = Path(td) / "unsync.sv"
+        unsync.write_text(
+            "module m(input logic clkA, clkB, rst_n, input logic d, output logic q2);\n"
+            "  logic q1;\n"
+            "  always_ff @(posedge clkA or negedge rst_n) if(!rst_n) q1<=0; else q1<=d;\n"
+            "  always_ff @(posedge clkB or negedge rst_n) if(!rst_n) q2<=0; else q2<=q1;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(unsync)})
+        d = r["data"]
+        assert d["crossing_count"] == 1, d
+        assert d["unsynchronized_count"] == 1, d
+        c = d["crossings"][0]
+        assert c["sync_chain_depth"] == 1, c
+        assert c["synchronized"] is False and c["risk"] == "HIGH", c
+        assert "E092" in {x["code"] for x in r.get("diagnostics", [])}, r
+
+        # 2) 两级同步器：必须判为安全且不告警
+        sync2 = Path(td) / "sync2.sv"
+        sync2.write_text(
+            "module m(input logic clkA, clkB, rst_n, input logic d, output logic q2);\n"
+            "  logic q1, meta;\n"
+            "  always_ff @(posedge clkA or negedge rst_n) if(!rst_n) q1<=0; else q1<=d;\n"
+            "  always_ff @(posedge clkB or negedge rst_n) if(!rst_n) begin meta<=0; q2<=0; end\n"
+            "  else begin meta<=q1; q2<=meta; end\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("detect_cdc", {"rtl_file": str(sync2)})
+        d2 = r2["data"]
+        assert d2["crossing_count"] == 1, d2
+        assert d2["unsynchronized_count"] == 0, d2
+        c2 = d2["crossings"][0]
+        assert c2["sync_chain_depth"] >= 2, c2
+        assert c2["synchronized"] is True and c2["risk"] == "LOW", c2
+        assert r2.get("diagnostics") == [], "已同步的跨域不应告警"
+
+        # 3) 三级同步器同样安全
+        sync3 = Path(td) / "sync3.sv"
+        sync3.write_text(
+            "module m(input logic clkA, clkB, rst_n, input logic d, output logic q3);\n"
+            "  logic q1, s1, s2;\n"
+            "  always_ff @(posedge clkA or negedge rst_n) if(!rst_n) q1<=0; else q1<=d;\n"
+            "  always_ff @(posedge clkB or negedge rst_n) if(!rst_n) begin s1<=0; s2<=0; q3<=0; end\n"
+            "  else begin s1<=q1; s2<=s1; q3<=s2; end\n"
+            "endmodule\n", encoding="utf-8")
+        r3 = call_tool("detect_cdc", {"rtl_file": str(sync3)})
+        assert r3["data"]["unsynchronized_count"] == 0, r3["data"]
+        assert r3["data"]["crossings"][0]["sync_chain_depth"] >= 2, r3["data"]
+
+
 def test_slang_mutation_targets_cst_walk() -> None:
     """P1: slang_mutation_targets 遍历 slang CST 找出可变异 token 候选。
 
@@ -578,6 +644,7 @@ def main() -> int:
     test_parse_yosys_lint_gate()
     test_run_yosys_lint_live()
     test_detect_cdc_cross_domain_sampling()
+    test_detect_cdc_distinguishes_synchronized_crossings()
     test_slang_mutation_targets_cst_walk()
     test_emit_testbench_iverilog_full_pass()
     print("\nALL EDA TOOL TESTS PASSED")
