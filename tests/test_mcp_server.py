@@ -491,15 +491,18 @@ def test_mcp_progress_notifications() -> None:
         {"id": "M001", "file": "dut.sv", "old": "a + b", "new": "a - b", "desc": "op"},
         {"id": "M002", "file": "dut.sv", "old": "a + b", "new": "a | b", "desc": "op"},
     ]), encoding="utf-8")
-    ok = Path(wd, "ok.sh")
-    ok.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-    _os.chmod(ok, 0o755)
+
+    # test_cmd 用 ``[sys.executable, "-c", "pass"]`` 而不是 ``chmod +x ok.sh``：
+    # 某些环境（noexec /tmp 挂载、Windows）不允许执行目录下的脚本，会
+    # Permission denied 并连带打断 verify_invariants --full 的 Layer 4。
+    # 用解释器 -c 直接跑，跨平台且不依赖执行位。
+    test_cmd = [sys.executable, "-c", "pass"]
 
     # run_mutation（声明 _progress）-> 发 2 帧进度（2 个变异各一帧）
     assert _count_progress_frames(
         "run_mutation",
         {"workdir": wd, "mutation_spec": str(Path(wd, "muts.json")),
-         "test_cmd": [str(ok)], "min_score": 0, "timeout_sec": 30},
+         "test_cmd": test_cmd, "min_score": 0, "timeout_sec": 30},
     ) == 2, "run_mutation 应发 2 帧 notifications/progress"
 
     # audit_harness（未声明 _progress）-> 不发进度帧，也不报错（回归护栏）
