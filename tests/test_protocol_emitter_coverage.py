@@ -1761,6 +1761,7 @@ def main() -> int:
         test_suggest_mutations_deterministic(_tdp)
         test_suggest_mutations_coverage_driven(_tdp)
         test_suggest_mutations_all_ops_bidirectional()
+        test_suggest_mutations_ops_filter_is_honoured()
         test_suggest_mutations_coverage_path_in_schema()
     print("ALL test_protocol_emitter_coverage.py TESTS PASSED")
     return 0
@@ -2137,6 +2138,44 @@ def test_suggest_mutations_all_ops_bidirectional():
         src = rtl.read_text(encoding="utf-8")
         for m in r["data"]["mutations"]:
             assert src.count(m["old"]) == 1, f"{m['id']} 的 old 上下文不唯一：{m['old']!r}"
+
+
+def test_suggest_mutations_ops_filter_is_honoured():
+    """`ops` 过滤必须真正生效（早先被完全忽略）。
+
+    实测缺陷：外层已有 `if allowed and op_spec["op"] not in allowed: continue`，
+    但 `_suggest_from_source` 内部**又遍历全部算子**且不接收过滤集，于是
+    传 ops=['eq_neq'] 仍返回 eq_neq/neq_eq/and_or/or_and 四种 —— 过滤完全失效；
+    同时外层把整个函数调 N 次（N=算子数）做 8 倍冗余工作。
+    """
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    with tempfile.TemporaryDirectory() as td:
+        rtl = _P(td) / "ops.sv"
+        rtl.write_text(
+            "module ops(input logic [7:0] a,b, input logic x,y,\n"
+            "  output logic [7:0] o1,o2,o3,o4);\n"
+            "  assign o1 = (a == b);\n"
+            "  assign o2 = (a != b);\n"
+            "  assign o3 = (x && y) ? 8'd1 : 8'd0;\n"
+            "  assign o4 = (x || y) ? 8'd1 : 8'd0;\n"
+            "endmodule\n", encoding="utf-8")
+
+        r = call_tool("suggest_mutations", {"rtl_file": str(rtl), "ops": ["eq_neq"]})
+        by_op = r["data"]["by_op"]
+        assert set(by_op) == {"eq_neq"}, f"ops 过滤未生效: {by_op}"
+
+        r2 = call_tool("suggest_mutations", {"rtl_file": str(rtl),
+                                             "ops": ["eq_neq", "and_or"]})
+        assert set(r2["data"]["by_op"]) == {"eq_neq", "and_or"}, r2["data"]["by_op"]
+
+        # 不传 ops 时全部算子都要产（不能因为改过滤而丢算子）
+        r3 = call_tool("suggest_mutations", {"rtl_file": str(rtl)})
+        assert {"eq_neq", "neq_eq", "and_or", "or_and"} <= set(r3["data"]["by_op"]), \
+            r3["data"]["by_op"]
 
 
 def test_suggest_mutations_coverage_path_in_schema():

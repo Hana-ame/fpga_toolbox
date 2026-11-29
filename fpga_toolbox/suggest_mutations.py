@@ -93,6 +93,7 @@ def _suggest_from_source(
     seed: int,
     max_per_op: int,
     covered_lines: Optional[set] = None,
+    only_ops: Optional[set] = None,
 ) -> List[Dict[str, str]]:
     """对一个 RTL 源文件生成变异候选。
 
@@ -109,6 +110,11 @@ def _suggest_from_source(
 
     for op_spec in _MUTATION_OPS:
         op = op_spec["op"]
+        # ops 过滤必须在这一层生效。早先只在**外层**调用点 if 判断，而
+        # _suggest_from_source 自身仍遍历全部算子 —— 实测传 ops=['eq_neq']
+        # 仍返回 eq_neq/neq_eq/and_or/or_and 四种，过滤完全失效。
+        if only_ops is not None and op not in only_ops:
+            continue
         pattern = op_spec["pattern"]
         repl = op_spec["repl"]
         desc = op_spec["desc"]
@@ -206,12 +212,11 @@ def tool_suggest_mutations(
                              f"'{file_name}'; generating mutations on all lines "
                              "(coverage-driven filtering inactive).")
 
-    all_muts: List[Dict[str, str]] = []
-    for op_spec in _MUTATION_OPS:
-        if allowed and op_spec["op"] not in allowed:
-            continue
-        all_muts.extend(_suggest_from_source(
-            src, file_name, seed, max_per_op, covered_lines))
+    # 只调用**一次**：_suggest_from_source 内部自己遍历算子表。
+    # 旧实现在外层再套一层 `for op_spec in _MUTATION_OPS` 并把整个函数调 N 次
+    # （N = 算子数），每次都全量遍历 —— 8 倍冗余工作 + 去重后才勉强正确。
+    all_muts = _suggest_from_source(
+        src, file_name, seed, max_per_op, covered_lines, allowed)
 
     # 去重（同一 old_ctx 可能被多个算子命中）
     seen: set = set()

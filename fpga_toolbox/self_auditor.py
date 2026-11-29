@@ -57,6 +57,11 @@ def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
         mut_dir = root / "mut_proj"
         mut_dir.mkdir()
         (mut_dir / "dut.sv").write_text("assign y = a + b;\n", encoding="utf-8")
+        # 必须放一个事务日志，模拟「上次运行崩溃、没走完 finally」。残留判定是
+        # 证据驱动的：没有日志 = 没有未完成的变异 = 不可能是残留（否则干净文件
+        # 天然同时含 old/new 会被误判，见 check_residual_mutations 注释）。
+        from .mutation_runner import _JOURNAL_NAME
+        (mut_dir / _JOURNAL_NAME).write_text("{}", encoding="utf-8")
         spec = root / "muts.json"
         spec.write_text('[{"id":"M01","file":"dut.sv","old":"a - b","new":"a + b","desc":"residual"}]', encoding="utf-8")
         r_mut = tool_run_mutation(str(mut_dir), str(spec), ["python3", "-c", "pass"])

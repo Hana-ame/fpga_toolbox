@@ -335,6 +335,12 @@ def test_residual_and_suite_rerun_gates() -> None:
             {"id": "D2", "file": "clean.sv", "old": " a & b", "new": "", "desc": "d"}])
         assert r2 == [], r2
 
+        # 残留判定必须基于**事务日志证据**，而非文本推断：干净文件天然同时
+        # 含 `a == b` 与 `a != b`，与「变异未还原」在文本上无法区分。
+        # 下面写一个 journal 模拟「上次运行崩溃、没走完 finally」。
+        from fpga_toolbox.mutation_runner import _JOURNAL_NAME
+        (root / _JOURNAL_NAME).write_text("{}", encoding="utf-8")
+
         # 2a) 完全未恢复（old 消失、new 在）必须报
         (root / "full.sv").write_text("assign y = (a | b);\n", encoding="utf-8")
         r3 = check_residual_mutations(root, [
@@ -349,6 +355,7 @@ def test_residual_and_suite_rerun_gates() -> None:
         assert len(r4) == 1 and r4[0]["code"] == "E030", r4
 
         # 2c) 完全干净（只有 old、没有 new）不能误报
+        (root / _JOURNAL_NAME).unlink(missing_ok=True)
         (root / "ok.sv").write_text("assign a = x & y;\n", encoding="utf-8")
         r5 = check_residual_mutations(root, [
             {"id": "M3", "file": "ok.sv", "old": "x & y", "new": "x | y", "desc": "d"}])

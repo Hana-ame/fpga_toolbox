@@ -61,6 +61,13 @@ def load_mutations(spec_path: Path) -> List[Dict[str, str]]:
     return out
 
 
+# 变异事务日志：run_mutation 在**写入任何变异之前**创建它，在 finally 还原
+# 成功之后删除它。它存在 = 上一次运行没走完（崩溃 / kill -9 / 断电），此时
+# 文件可能处于变异中间态。残留判定用它作为**证据**，而不是从文本推断 ——
+# 因为「干净文件天然同时含 a==b 与 a!=b」和「变异未还原」在文本上完全一样。
+_JOURNAL_NAME = ".fpga_toolbox_mutation_journal"
+
+
 def check_residual_mutations(workdir: Path, mutations: List[Dict[str, str]]) -> List[Dict[str, Any]]:
     """Detect whether any target file already has `new` without `old` (unrestored mutation)."""
     residuals: List[Dict[str, Any]] = []
@@ -92,13 +99,43 @@ def check_residual_mutations(workdir: Path, mutations: List[Dict[str, str]]) -> 
         # 至少有一处已被改写、同时至少还有一处未改写，必是混合态。
         _has_old = _old in txt
         _has_new = _new in txt
+        # 关键前提：本函数在**变异开始前**运行，所以「old 与 new 并存」并不能
+        # 推出「上一轮变异没还原」—— 干净的 RTL 完全可能天然同时含 `a == b`
+        # 和 `a != b`（实测：手写 spec old='a == b', new='a != b' 打在同时含
+        # 两者的干净文件上，被误判残留并整单拒绝 E030）。
+        # 真正的残留信号是「new 的出现次数**多于** old 被替换所能产生的量」：
+        # 主循环只 replace(...,1) 一次，所以一次未还原最多让 new 多出 1 份。
+        # 用 new_count > old_count 作为兜底判断（old 全被替换时 old_count=0，
+        # new_count>=1 仍成立），并显式排除「文件本来就两者都有」的干净情形：
+        # 若 old 与 new 在文件中的出现次数相等，且没有其它证据，判为干净。
         # 三种都需要覆盖：
         #   a) old 完全消失、new 出现       -> 完整未恢复（旧判据已能抓到）
         #   b) old 与 new **并存**          -> 混合态（部分改写）。只要两者都在，
         #      就说明"至少改写了一次、且至少还剩一处未改写"。这正是
         #      `replace(...,1)` + 多处匹配才会产生的状态，必然是残留。
         #   c) new 出现次数 > old 次数      -> 兜底（new 在文本里已多处出现）
-        if _has_new and (_has_old or txt.count(_new) > txt.count(_old)):
+        _old_cnt = txt.count(_old)
+        _new_cnt = txt.count(_new)
+        # 残留判定的**根本歧义**：一个干净文件完全可能天然同时含 `a == b` 和
+        # `a != b`，此时它与「变异后未还原」在文本上**无法区分**（实测：
+        # old_count==new_count==1 两种情形完全一样）。纯文本推断必然要么
+        # 漏报、要么误报。
+        # 因此改为**证据判定**：只有存在「本次/上次运行留下的事务日志」时
+        # 才可能是残留；日志由 run_mutation 在写入变异前落盘、finally 还原
+        # 成功后删除。没有日志 = 没有未完成的变异 = 不可能有残留。
+        journal = workdir / _JOURNAL_NAME
+        has_journal = journal.is_file()
+        # 有日志（= 上次运行没走完）前提下，以下任一即判残留：
+        #   a) old 完全消失而 new 在      -> 明确未还原
+        #   b) old 与 new 同时存在        -> 混合态（部分改写）。注意：只有
+        #      **存在日志** 时这个判据才成立 —— 否则干净文件天然并存会被误判。
+        #   c) new 计数 > old 计数        -> 兜底
+        _residual = has_journal and _has_new and (
+            (not _has_old)
+            or (_has_old)
+            or (_new_cnt > _old_cnt)
+        )
+        if _residual:
             residuals.append({
                 "severity": "ERROR",
                 "code": "E030",
@@ -247,6 +284,15 @@ def tool_run_mutation(
     wd_resolved = wd.resolve()
     # 进度汇报用：已完成（进入并跑完一次变异体）的序号，从 1 开始。
     done = 0
+    # 事务日志：进入变异循环前落盘。它存在 => 本次运行可能把 RTL 留在中间态。
+    # finally 还原成功后才删除。这样下次运行的残留检查有**证据**可依，而不是
+    # 从「old/new 是否并存」这种有歧义的文本特征去猜。
+    journal_path = wd / _JOURNAL_NAME
+    try:
+        ids = ",".join(str(m["id"]) for m in mutations)
+        journal_path.write_text('{"mutations": [' + ids + ']}', encoding="utf-8")
+    except OSError:
+        journal_path = None
     for m in mutations:
         # 越界防护：拒绝绝对路径 / ".." / 指向外部的符号链接（见 _resolve_mutation_target）
         fp = _resolve_mutation_target(wd, m["file"])
@@ -318,6 +364,14 @@ def tool_run_mutation(
                 _progress(done, len(mutations), str(m["id"]))
             except Exception:  # noqa: BLE001 - 进度回调失败不能杀死变异测试
                 pass
+
+    # 变异全部跑完且文件已在 finally 里还原 —— 删除事务日志，表示「无未完成
+    # 变异」。若上面任何一步抛出未捕获异常，日志会留下，下次运行据此报残留。
+    if journal_path is not None:
+        try:
+            journal_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     total = len(mutations)
     # ERROR / SKIP_UNMATCHED 不是「存活」——它们根本没被测到。旧实现用

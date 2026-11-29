@@ -143,7 +143,11 @@ def test_mutation_runner() -> None:
         check(r["ok"] and r["data"]["mutation_score"] == 100.0, "mutation killed and score=100%")
         check(dut.read_text(encoding="utf-8") == "value = 42\n", "original file restored by try/finally")
 
-        # Simulate residual unrestored mutation -> must be blocked with E030
+        # Simulate residual unrestored mutation -> must be blocked with E030。
+        # 残留判定是**证据驱动**的：需要事务日志存在（= 上次运行没走完 finally）。
+        # 没有日志时「old/new 并存」与干净文件天然并存无法区分，不能报残留。
+        from fpga_toolbox.mutation_runner import _JOURNAL_NAME
+        (wd / _JOURNAL_NAME).write_text("{}", encoding="utf-8")
         dut.write_text("value = 0\n", encoding="utf-8")
         r_res = call_tool("run_mutation", {"workdir": str(wd), "mutation_spec": str(spec), "test_cmd": cmd})
         check(not r_res["ok"] and any(d["code"] == "E030" for d in r_res["diagnostics"]), "residual mutation rejected (E030)")
