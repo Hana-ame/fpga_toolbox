@@ -1996,8 +1996,19 @@ def parse_formal_result(log_text: str) -> Dict[str, Any]:
     }
     diags: List[Dict[str, Any]] = []
 
-    for m in re.finditer(r"Import proof for assert: (.+)", text):
-        data["asserts_total"] += 1
+    # `-seq <depth>` 会把每个 assert 复制成 depth 份（每步一份），所以直接数
+    # "Import proof for assert" 行会得到 depth × 真实条数。实测 2 条 assert 在
+    # depth=4 下出现 8 行。用**去重后的 assert 名**还原源码里的真实条数
+    # （`$formal$file:line$N_CHECK` 在每一步都相同），否则用户会看到
+    # "asserts_total: 20" 而以为自己的 RTL 里有 20 条断言。
+    _imported = re.findall(r"Import proof for assert: (.+?)(?:\s+when\b|$)", text)
+    _unique = []
+    for _name in _imported:
+        _n = _name.strip()
+        if _n and _n not in _unique:
+            _unique.append(_n)
+    data["asserts_total"] = len(_unique)
+    data["assert_proof_instances"] = len(_imported)
 
     proved = re.findall(r"no model found: SUCCESS", text)
     falsified = re.findall(r"model found: FAIL", text)
@@ -2053,16 +2064,36 @@ def tool_run_formal(
     rtl_file: str,
     top: str = "",
     timeout: int = 180,
+    depth: int = 20,
 ) -> Dict[str, Any]:
-    """对含 SVA ``assert`` 的 RTL 跑 Yosys 形式验证（``sat -prove-asserts``）。
+    """对含 SVA ``assert`` 的 RTL 跑 Yosys **有界**形式验证（bounded model check）。
 
     P1「形式化验证」的落地：**不依赖 SymbiYosys/sby**（本机未安装），直接用
-    Yosys 内建的 ``sat`` pass 做有界/组合证明。流程：
+    Yosys 内建的 ``sat`` pass。流程：
 
         read_verilog -formal -sv <file>
         prep -top <top>     # 处理完 always/process
         async2sync          # 异步复位等转为同步
-        sat -prove-asserts  # 逐个证明 assert
+        sat -seq <depth> -set-init-zero -prove-asserts
+
+    这里有两个曾经踩过的坑，都会让时序断言**静默失效**：
+
+    1) 缺 ``-seq``：``sat -prove-asserts`` 默认只检查**单个时间步**。纯组合
+       断言能用，但任何依赖寄存器的性质（计数器不溢出、握手互斥等）都会因为
+       ``ERROR: Failed to import cell $dff/$sdff to SAT database`` 而无法判定 ——
+       工具对时序设计事实上完全无效，却只报「undetermined」，看不出是能力缺失。
+       实测：一个自增计数器，``cnt <= 3``（假）与 ``cnt <= 15``（真）都返回 E081。
+
+    2) 缺 ``-set-init-zero``：``sat -seq`` 默认把寄存器初值当作**任意值**，等价于
+       从不可达状态开始检查。实测一个真不变量「计数器 0→1→2→3→0 循环，永不超过 3」
+       在 ``-seq 10`` 下报 FAIL（假失败），因为模型可以把 cnt 初始化为 12 之类
+       的不可达值。加 ``-set-init-zero`` 后正确返回 SUCCESS。
+
+    **这是有界验证，不是完备证明**：结论只在最初 ``depth`` 个周期内成立。实测
+    8 位自增计数器上的 ``assert cnt != 200``（要到第 201 周期才翻转）在
+    ``depth=10`` 和 ``depth=50`` 下都报 SUCCESS —— 那是**漏报**，靠加深 ``depth``
+    到 210 才抓到。所以结果里显式带 ``bounded: True`` 与 ``depth``，并在通过时
+    给出 W064 提示用户这不是全时序证明。
 
     关键：Yosys 在断言被证伪时**退出码仍为 0**，所以这里用 parse_formal_result
     解析日志判定，绝不看 returncode（否则等于把 E080 静默放过）。
@@ -2110,7 +2141,8 @@ def tool_run_formal(
         )
     top_arg = f"prep -top {safe_top};" if safe_top else "prep;"
     script = (f"read_verilog -formal -sv {shlex_quote(str(p))}; "
-              f"{top_arg} async2sync; sat -prove-asserts")
+              f"{top_arg} async2sync; "
+              f"sat -seq {depth} -set-init-zero -prove-asserts")
 
     import subprocess
     try:
@@ -2133,6 +2165,11 @@ def tool_run_formal(
     data["rtl_file"] = str(p.resolve())
     if top:
         data["top"] = top
+    # 明确标注「有界」：结论只在最初 depth 个周期内成立，不是全时序证明。
+    # 不带这个字段就是在暗示用户「已完备证明」，而实测 assert cnt != 200 在
+    # depth=10/50 下都报 SUCCESS（漏报），depth=210 才抓到。
+    data["bounded"] = True
+    data["depth"] = depth
     out = dict(res)
     out["data"] = data
     # 前端错误（语法/找不到 assert 模块）即便解析出 SUCCESS 也要 fail-closed
@@ -2144,4 +2181,16 @@ def tool_run_formal(
                           "message": f"Yosys exited non-zero ({proc.returncode})."}],
             data=data,
         )
+    # 通过时补一条 W064：避免「跑通了形式验证」被读成「设计已被完整证明」。
+    if out.get("ok"):
+        diags = list(out.get("diagnostics") or [])
+        diags.append({
+            "severity": "WARNING", "code": "W064", "path": "formal.depth",
+            "message": (f"Bounded model check passed for the first {depth} cycle(s) only; "
+                        "this is NOT a complete temporal proof. Properties that first fail "
+                        f"after cycle {depth} are not detected -- increase depth (e.g. to "
+                        "cover a full counter rollover) if your design needs deeper "
+                        "unrolling."),
+        })
+        out["diagnostics"] = diags
     return out

@@ -297,13 +297,14 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "run_formal": {
         "fn": tool_run_formal,
-        "description": "Run built-in Yosys formal verification (sat -prove-asserts) on an RTL file containing SVA assert statements. Does NOT require SymbiYosys/sby. IMPORTANT: Yosys still exits 0 when an assertion is falsified, so this tool judges the proof from the log text, never the return code. Failure to prove (counterexample E080) and inability to determine (E081, e.g. no asserts in the RTL) both reject - fail-closed, verifying nothing is never a pass. Requires Yosys on PATH.",
+        "description": "Run built-in Yosys BOUNDED formal verification (sat -seq <depth> -set-init-zero -prove-asserts) on an RTL file containing SVA assert statements. Does NOT require SymbiYosys/sby. Sequential (register-dependent) assertions ARE supported: -seq unrolls the design and -set-init-zero starts from the reset state (without it, registers start at arbitrary unreachable values and true invariants are reported as FAIL). Results carry bounded=true and depth; a pass only covers the first `depth` cycles and emits W064, so it is NOT a complete temporal proof - raise depth to cover a full counter rollover. IMPORTANT: Yosys still exits 0 when an assertion is falsified, so this tool judges the proof from the log text, never the return code. Failure to prove (counterexample E080) and inability to determine (E081, e.g. no asserts in the RTL) both reject - fail-closed, verifying nothing is never a pass. Requires Yosys on PATH.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "rtl_file": {"type": "string", "description": "Path to the RTL (.v/.sv) file containing assert statements."},
                 "top": {"type": "string", "description": "Optional top module name; if omitted Yosys auto-infers it."},
                 "timeout": {"type": "integer", "description": "Seconds before the formal run is treated as timed out (default 180)."},
+                "depth": {"type": "integer", "description": "Number of cycles to unroll (bounded model check depth, default 20). Guards against false negatives: a property that first fails after this many cycles is NOT detected. Increase it to cover a full counter rollover or long handshake sequences."},
             },
             "required": ["rtl_file"],
             "additionalProperties": False

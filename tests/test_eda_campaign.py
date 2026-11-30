@@ -757,6 +757,90 @@ def test_run_formal_falsified_assert_is_caught(tmp_path: "Path") -> None:
         "本测试的前提：Yosys 证伪时退出码仍为 0；若 Yosys 行为改变需同步调整解析")
 
 
+def test_run_formal_handles_sequential_asserts_by_unrolling(tmp_path: "Path") -> None:
+    """形式验证：**时序**断言必须真正被验证，不能对一切寄存器性质都报 undetermined。
+
+    背景（实测缺陷）：旧实现用裸 `sat -prove-asserts`，默认只检查单个时间步。
+    只要电路里有寄存器，Yosys 就报
+        ERROR: Failed to import cell $dff/$sdff to SAT database
+    于是**任何**依赖寄存器的性质都无法判定。一个自增计数器上
+    `assert (cnt <= 3)`（其实第 4 拍就违反）和 `assert (cnt <= 15)`（真）都得到
+    E081 "undetermined" —— 工具对时序设计事实上完全无效，却只表现为「暂时没结论」，
+    用户看不出这是能力缺失。
+
+    修复带两个参数，缺一不可：
+      * `-seq <depth>`     把设计展开 depth 拍，寄存器才能进 SAT；
+      * `-set-init-zero`   让寄存器从复位态开始。缺它时 `sat -seq` 把寄存器初值
+        当成**任意值**，等于从不可达状态开始检查 —— 实测一个真不变量
+        「计数器 0→3 循环、永不超过 3」因此被误报 FAIL（假失败）。
+
+    同时锁定：`asserts_total` 必须是**源码里的断言条数**，不是展开后的副本数。
+    `-seq 20` 会把每条 assert 复制 20 份，直接数 Import 行会得到 20。
+    """
+    print("coverage: run_formal handles sequential asserts via -seq unrolling")
+    import pytest
+
+    pytest.importorskip("shutil").which("yosys") or pytest.skip("yosys not installed")
+
+    from fpga_toolbox.eda_campaign import tool_run_formal
+
+    # 1) TRUE sequential invariant: counter 0..15, assert never exceeds 15
+    true_rtl = tmp_path / "seq_true.sv"
+    true_rtl.write_text(
+        "module dut(input logic clk, input logic rst_n, output logic [3:0] cnt);\n"
+        "  always_ff @(posedge clk or negedge rst_n)\n"
+        "    if (!rst_n) cnt <= 4'd0; else cnt <= cnt + 4'd1;\n"
+        "  always_ff @(posedge clk) if (rst_n) assert (cnt <= 4'd15);\n"
+        "endmodule\n", encoding="utf-8")
+    r_true = tool_run_formal(str(true_rtl), top="dut")
+    assert r_true["ok"] is True, (
+        "a TRUE sequential invariant must be proven, not reported as undetermined; "
+        f"got error={r_true.get('error')!r} diagnostics={r_true.get('diagnostics')}"
+    )
+    assert r_true["data"]["proved"], r_true["data"]
+    assert r_true["data"]["undetermined"] is False, r_true["data"]
+    # bounded semantics must be explicit, and a warning must say it is not a full proof
+    assert r_true["data"]["bounded"] is True, r_true["data"]
+    assert r_true["data"]["depth"] >= 1, r_true["data"]
+    codes_true = [d.get("code") for d in (r_true.get("diagnostics") or [])]
+    assert "W064" in codes_true, (
+        "a passing bounded proof must warn that it only covers `depth` cycles; "
+        f"got {codes_true}"
+    )
+
+    # 2) FALSE sequential invariant: counter 0..15, assert never exceeds 3 (fails at cycle 4)
+    false_rtl = tmp_path / "seq_false.sv"
+    false_rtl.write_text(
+        "module dut(input logic clk, input logic rst_n, output logic [3:0] cnt);\n"
+        "  always_ff @(posedge clk or negedge rst_n)\n"
+        "    if (!rst_n) cnt <= 4'd0; else cnt <= cnt + 4'd1;\n"
+        "  always_ff @(posedge clk) if (rst_n) assert (cnt <= 4'd3);\n"
+        "endmodule\n", encoding="utf-8")
+    r_false = tool_run_formal(str(false_rtl), top="dut")
+    assert r_false["ok"] is False, (
+        "a FALSE sequential invariant must be falsified (E080), not undetermined; "
+        f"got data={r_false['data']}"
+    )
+    assert "E080" in [d.get("code") for d in (r_false.get("diagnostics") or [])], r_false
+    assert r_false["data"]["falsified"], r_false["data"]
+
+    # 3) asserts_total counts SOURCE asserts, not unrolled proof instances
+    two_rtl = tmp_path / "two_asserts.sv"
+    two_rtl.write_text(
+        "module dut(input logic clk, input logic rst_n, output logic [3:0] cnt);\n"
+        "  always_ff @(posedge clk or negedge rst_n)\n"
+        "    if (!rst_n) cnt <= 4'd0; else cnt <= cnt + 4'd1;\n"
+        "  always_ff @(posedge clk) if (rst_n) assert (cnt <= 4'd15);\n"
+        "  always_ff @(posedge clk) if (rst_n) assert (cnt != 4'd7);\n"
+        "endmodule\n", encoding="utf-8")
+    r_two = tool_run_formal(str(two_rtl), top="dut", depth=4)
+    assert r_two["data"]["asserts_total"] == 2, (
+        "asserts_total must be the number of asserts in the SOURCE (2), not the "
+        f"unrolled copy count (depth*2); got {r_two['data']['asserts_total']}"
+    )
+    assert r_two["data"]["assert_proof_instances"] >= 2, r_two["data"]
+
+
 def test_run_formal_no_asserts_is_vacuous_failure(tmp_path: "Path") -> None:
     """无断言时 Yosys 也打印 SUCCESS（空洞真）—— 必须 fail-closed 报 E081。
 
@@ -865,6 +949,7 @@ if __name__ == "__main__":
         test_run_yosys_lint_flags_inferred_latch(_tdp)
         test_run_yosys_lint_frontend_error_fail_closed(_tdp)
         test_run_formal_proves_true_assert(_tdp)
+        test_run_formal_handles_sequential_asserts_by_unrolling(_tdp)
         test_run_formal_falsified_assert_is_caught(_tdp)
         test_run_formal_no_asserts_is_vacuous_failure(_tdp)
     else:
