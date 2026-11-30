@@ -293,6 +293,31 @@ def _check_layer5_intent_and_docs() -> Tuple[bool, str]:
     if missing_docs:
         return False, f"Tools missing from docs/USER_MANUAL.md: {missing_docs}"
 
+    # 1b. 工具表格里的**参数名**必须与 schema 一致。
+    # 只检查「工具名出现在文档里」太弱：实测文档表格写着
+    #   resolve_deps      -> --top-module      （实际是 --target-module）
+    #   extract_interfaces-> --backend         （实际是 --parser-backend）
+    # 用户照文档调用直接被 argparse 拒绝，而门禁全绿。
+    # 修法：从 Markdown 表格行提取 `--xxx` 参数名，与 inputSchema.properties 对账。
+    _doc_param_mismatch = []
+    for _ln in manual_txt.splitlines():
+        if not _ln.startswith("|") or "`" not in _ln:
+            continue
+        _m = re.match(r"\|\s*(\d+)\s*\|\s*`([a-z_0-9]+)`\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|", _ln)
+        if not _m:
+            continue
+        _tool, _argstr = _m.group(2), _m.group(3)
+        if _tool not in TOOL_REGISTRY:
+            continue
+        _claimed = {c.replace("-", "_") for c in re.findall(r"--([a-z0-9-]+)", _argstr)}
+        _actual = set((TOOL_REGISTRY[_tool].get("inputSchema") or {}).get("properties") or {})
+        _extra = _claimed - _actual
+        if _extra:
+            _doc_param_mismatch.append(f"{_tool}: {sorted(_extra)}")
+    if _doc_param_mismatch:
+        return False, ("docs/USER_MANUAL.md table declares parameter(s) the tool does "
+                       f"not accept: {'; '.join(_doc_param_mismatch[:5])}")
+
     # 2. Docs HTML derivation sync
     # 显式 UTF-8：build_docs_html.py 的输出含中文（「已生成」「自检通过」），
     # Windows 上 text=True 用 cp1252 解码会抛

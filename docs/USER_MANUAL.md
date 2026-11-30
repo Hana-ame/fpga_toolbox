@@ -102,9 +102,9 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 | # | 工具名 | 核心参数 | 作用与典型输出 |
 |---|---|---|---|
 | 1 | `index_repo` | `--project-root` | 扫描全仓 SV/V 模块依赖图，标记未知实例化（`W102`） |
-| 2 | `resolve_deps` | `--project-root --top-module` | 计算顶层模块编译依赖闭包与排序文件清单 |
+| 2 | `resolve_deps` | `--target-module [--project-root] [--repo-index]` | 计算顶层模块编译依赖闭包与排序文件清单 |
 | 3 | `copy_sandbox` | `--project-root --relative-files --sandbox-dir` | 带符号链接逃逸拦截与安全标记校验的沙箱隔离拷贝 |
-| 4 | `extract_interfaces` | `--rtl-file [--backend auto\|slang\|builtin] [--emit-draft-yaml]` | 提取时钟/复位/12 类总线接口、真实方向与位宽（`port_details`） |
+| 4 | `extract_interfaces` | `--rtl-file [--parser-backend auto\|slang\|builtin] [--emit-draft-yaml]` | 提取时钟/复位/12 类总线接口、真实方向与位宽（`port_details`） |
 | 5 | `validate_contract` | `--spec-path [--rtl-file]` | 校验寄存器契约（含位域重叠 `E013`、越界 `E014`） |
 | 6 | `emit_testbench` | `--out-dir [--spec-path] [--rtl-file] [--protocol auto\|apb\|axi4\|...]` | 生成 cocotb/SVA/Makefile 或多协议自检 SV 测试台 |
 | 7 | `lint_tb` | `--target-path` | 静态扫描测试台时钟、握手与静默通过缺陷（`C/R/S` 规则） |
