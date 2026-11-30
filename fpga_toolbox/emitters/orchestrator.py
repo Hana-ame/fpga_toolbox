@@ -121,12 +121,28 @@ def emit_protocol_testbench(
         detected = sorted({p for protos in found.values() for p in protos if p})
         no_template = [p for p in detected if p not in SUPPORTED_MULTI_PROTOCOLS]
         if want is None and detected and no_template:
+            # AXI4-Lite 是个特例：它**有**完整的生成模板，但走的是另一条路径
+            # （contract-driven：需要 spec_path，且不能同时传 protocol）。
+            # 只说「no template for axi4_lite」会把用户引到错误方向 —— 他会以为
+            # 工具不支持 AXI4-Lite，而实际只需换个调用方式。实测：一个完整
+            # AXI4-Lite DUT 用 auto / protocol="axi4" / protocol="axi4_lite"
+            # 三种写法全被拒，而只传 spec_path（契约路径）能正常生成 6 个产物。
+            _axil_hint = ""
+            if any(p in ("axi4_lite", "axi4") for p in no_template):
+                _axil_hint = (
+                    " NOTE: AXI4-Lite IS supported, but through the CONTRACT-driven path, "
+                    "not this protocol-driven one: call emit_testbench with spec_path=<a "
+                    "contract YAML containing boundary.axi4_lite> and do NOT pass "
+                    "`protocol` (generate that contract with "
+                    "`extract_interfaces(emit_draft_yaml=...)`). Also note the spelling: "
+                    "the classifier reports 'axi4_lite' while this protocol-driven path "
+                    "spells it 'axi4' -- they are different parameters, not aliases.")
             return err_result(
                 "emit_testbench",
                 f"Cannot emit a testbench for {rp.name}: the RTL's bus protocol(s) "
                 f"{no_template} were detected but this emitter has no testbench template "
                 f"for them. Supported protocols: {list(SUPPORTED_MULTI_PROTOCOLS)}. "
-                f"Detected per module: {found}.",
+                f"Detected per module: {found}.{_axil_hint}",
                 data={"detected_protocols": detected,
                       "unsupported_protocols": no_template,
                       "supported_protocols": list(SUPPORTED_MULTI_PROTOCOLS)},
@@ -147,12 +163,23 @@ def emit_protocol_testbench(
         # 反应会是「分类器没认出我的总线」，而实际是自己传错了协议名 / DUT
         # 版本与预期不同。把检测到的协议集合写进错误信息。
         if want is not None and detected:
+            # 典型触发：AXI4-Lite DUT 上写 protocol="axi4"。分类器报的是
+            # 'axi4_lite'，而 protocol 路径的拼写是 'axi4'，两者不是别名 ——
+            # 而且 AXI4-Lite 本体只能走契约路径。不点明的话用户只会反复试拼写。
+            _hint = ""
+            if "axi4_lite" in detected and want in ("axi4", "axi4_lite"):
+                _hint = (
+                    " NOTE: the classifier names this bus 'axi4_lite' while this "
+                    "protocol-driven parameter spells AXI4-Lite as 'axi4'; they are "
+                    "NOT interchangeable, and AXI4-Lite emission goes through the "
+                    "CONTRACT path -- pass spec_path (from "
+                    "extract_interfaces(emit_draft_yaml=...)) and omit `protocol`.")
             return err_result(
                 "emit_testbench",
                 f"Protocol {want!r} was requested but {rp.name} does not contain it. "
                 f"Detected bus protocol(s): {detected}. "
                 f"(Supported protocols: {list(SUPPORTED_MULTI_PROTOCOLS)}.) "
-                f"Detected per module: {found}.",
+                f"Detected per module: {found}.{_hint}",
                 data={"requested_protocol": want,
                       "detected_protocols": detected,
                       "supported_protocols": list(SUPPORTED_MULTI_PROTOCOLS)},

@@ -85,11 +85,25 @@ FAILURES: list[str] = []
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
+    """断言一条检查项。
+
+    注意：本文件同时支持「脚本模式」（``python tests/test_regression.py``，由
+    ``main()`` 汇总 FAILURES）和 pytest 收集。两者对失败的处理必须一致 ——
+    旧实现只把失败 append 到 ``FAILURES``，而 ``FAILURES`` 只在 ``main()``
+    末尾检查。于是用 ``pytest -k <单个测试>`` 跑时 ``main()`` 不执行，
+    **失败的检查会被静默吞掉、测试报 passed**（实测：注入一个真实回归后
+    ``pytest -k axi4_lite_draft_to_testbench`` 仍然 passed，而完整跑
+    ``python tests/test_regression.py`` 才报 4 条 FAILED）。这会让任何
+    针对单点的回归验证失去意义。
+    """
     if cond:
         print(f"  ok   {name}")
-    else:
-        print(f"  FAIL {name}  {detail}")
-        FAILURES.append(name)
+        return
+    print(f"  FAIL {name}  {detail}")
+    FAILURES.append(name)
+    # 在 pytest 下立即失败，避免「单跑绿、整体红」的假绿。
+    if "PYTEST_CURRENT_TEST" in __import__("os").environ:
+        raise AssertionError(f"{name}: {detail}")
 
 
 def make_project(root: Path, rst: str = "aresetn", clk: str = "aclk") -> Path:
@@ -225,6 +239,93 @@ def test_pure_apb_draft(tmp: Path) -> None:
     errs = [d for d in (val.get("diagnostics") or []) if d.get("severity") == "ERROR"]
     check("pure-apb draft validates", val["ok"] and not errs,
           f"ok={val['ok']} errors={[d.get('code') for d in errs]}")
+
+
+def test_axi4_lite_draft_to_testbench_end_to_end(tmp: Path) -> None:
+    """extract_interfaces 的 draft 必须能生成 AXI4-Lite testbench，且错误路径要指路。
+
+    这里锁的是上一轮发现的「跨工具契约」缺口：AXI4-Lite 的**协议名在两个工具里
+    不是同一个词**，而且它只能走契约路径。
+
+      * 分类器（CANONICAL_INTERFACES）报的是 `axi4_lite`；
+      * emit_testbench 的 protocol 枚举里只有 `axi4`，没有 `axi4_lite`；
+      * 而 AXI4-Lite 的真正生成入口是 **contract 路径**（传 spec_path、不传 protocol）。
+
+    实测一个完整 AXI4-Lite DUT 的三种调用方式全被拒：
+        protocol="auto"      -> detected ['axi4_lite'] 但「no template for them」
+        protocol="axi4"      -> 「does not contain it. Detected: ['axi4_lite']」
+        protocol="axi4_lite" -> 非法枚举，直接拒绝
+    用户被三个错误来回弹，而正确用法（只传 spec_path）从未出现在任何提示里。
+    工具本身是好的 —— 只传 spec_path 能生成 5 个产物 —— 缺的是**可发现性**。
+
+    本测试同时锁定两件事：
+      1. 正确路径必须产出完整的 AXI4-Lite 工件（wrapper/sva/bind/cocotb/Makefile）；
+      2. 两条错误路径的报错必须**明确指路**（提示改走 spec_path 契约路径），
+         否则用户只能靠猜拼写。
+    """
+    proj = tmp / "axil_e2e"
+    rtl = proj / "axil_dut.sv"
+    rtl.parent.mkdir(parents=True, exist_ok=True)
+    rtl.write_text(
+        "module axil_dut (\n"
+        "  input  logic        aclk,\n"
+        "  input  logic        aresetn,\n"
+        "  input  logic [3:0]  s_axi_awaddr,\n"
+        "  input  logic        s_axi_awvalid,\n"
+        "  output logic        s_axi_awready,\n"
+        "  input  logic [31:0] s_axi_wdata,\n"
+        "  input  logic [3:0]  s_axi_wstrb,\n"
+        "  input  logic        s_axi_wvalid,\n"
+        "  output logic        s_axi_wready,\n"
+        "  output logic [1:0]  s_axi_bresp,\n"
+        "  output logic        s_axi_bvalid,\n"
+        "  input  logic        s_axi_bready,\n"
+        "  input  logic [3:0]  s_axi_araddr,\n"
+        "  input  logic        s_axi_arvalid,\n"
+        "  output logic        s_axi_arready,\n"
+        "  output logic [31:0] s_axi_rdata,\n"
+        "  output logic [1:0]  s_axi_rresp,\n"
+        "  output logic        s_axi_rvalid,\n"
+        "  input  logic        s_axi_rready\n"
+        ");\n"
+        "endmodule\n", encoding="utf-8")
+
+    draft = proj / "contract.yaml"
+    ex = call_tool("extract_interfaces",
+                   {"rtl_file": str(rtl), "emit_draft_yaml": str(draft)})
+    check("axil extract ok", ex["ok"], ex.get("error") or "")
+    check("axil draft written", draft.is_file(), str(draft))
+    check("axil draft has axi4_lite boundary", "axi4_lite:" in draft.read_text(encoding="utf-8"),
+          draft.read_text(encoding="utf-8")[:200])
+
+    # --- correct path: contract-driven (spec_path, NO protocol) --------------
+    out = proj / "out_correct"
+    ok_res = call_tool("emit_testbench",
+                       {"rtl_file": str(rtl), "spec_path": str(draft), "out_dir": str(out)})
+    check("axil emit via spec_path ok", ok_res["ok"],
+          f"{ok_res.get('error')} / {ok_res.get('diagnostics')}")
+    artifacts = ((ok_res.get("data") or {}).get("artifacts") or {})
+    for key in ("unit_isolation_wrapper", "sva_protocol_checker",
+                "in_situ_bind_file", "cocotb_testbench"):
+        check(f"axil artifact {key} present", key in artifacts and artifacts[key],
+              sorted(artifacts))
+    for key, path in artifacts.items():
+        check(f"axil artifact {key} exists on disk", Path(path).is_file(), path)
+
+    # --- wrong paths must point at the contract path ------------------------
+    for proto in ("auto", "axi4"):
+        bad = call_tool("emit_testbench", {
+            "rtl_file": str(rtl), "spec_path": str(draft),
+            "out_dir": str(proj / f"out_bad_{proto}"), "protocol": proto,
+        })
+        msg = str(bad.get("error") or "")
+        check(f"axil protocol={proto} is refused", bad["ok"] is False, msg[:120])
+        # the guidance must mention the contract path AND the omission of `protocol`
+        check(f"axil protocol={proto} error guides to contract path",
+              "CONTRACT" in msg or "contract-driven" in msg,
+              f"error must explain the spec_path route, got: {msg[:300]}")
+        check(f"axil protocol={proto} error mentions spec_path",
+              "spec_path" in msg, msg[:300])
 
 
 def test_sandbox_symlink_escape(tmp: Path) -> None:
@@ -439,8 +540,33 @@ def test_full_chain(tmp: Path) -> None:
         py_compile.compile(tb["data"]["artifacts"]["cocotb_testbench"], doraise=True)
         check("cocotb testbench compiles", True)
 
-    norm = call_tool("normalize_sim_result", {"module_name": "reg_slave", "cocotb_results_json": str(tmp / "results.xml")})
+    # 这条链路在这一步之前**从未真正跑过仿真**，所以 /tmp/.../results.xml
+    # 根本不存在。原写法直接 normalize 一个不存在的文件并 check("normalize ok")，
+    # 由于旧 check() 只在 main() 末尾汇总 FAILURES，pytest 单跑/test_full_chain
+    # 里这条失败一直被静默吞掉（修好 check() 后才暴露出来）。
+    # 正确断言应该是「缺失结果文件必须 fail-closed」，而不是假装它有结果。
+    # 必须放在 test_full_chain 自己的子目录里：main() 让所有测试共享同一个
+    # tempdir，而 test_normalizer 已经写过 tmp/results.xml —— 复用同一路径会让
+    # 「文件不存在」的断言在 pytest 单跑时成立、整脚本跑时却不成立（实测差异）。
+    missing_results = tmp / "chain" / "results.xml"
+    norm_missing = call_tool("normalize_sim_result", {
+        "module_name": "reg_slave", "cocotb_results_json": str(missing_results)})
+    check("normalize missing results fails closed", norm_missing["ok"] is False,
+          f"a nonexistent results file must not be reported as ok: {norm_missing}")
+    # 再给一份**真实**的最小 JUnit 结果，验证正常路径确实可用
+    missing_results.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<testsuites>\n'
+        '  <testsuite name="reg_slave" tests="1" failures="0" errors="0" skipped="0">\n'
+        '    <testcase name="basic_write_read" classname="reg_slave" time="0.01"/>\n'
+        '  </testsuite>\n'
+        '</testsuites>\n', encoding="utf-8")
+    norm = call_tool("normalize_sim_result", {
+        "module_name": "reg_slave", "cocotb_results_json": str(missing_results)})
     check("normalize ok", norm["ok"], norm.get("error") or "")
+    check("normalize sees the passing testcase",
+          (norm.get("data") or {}).get("overall_status") == "PASS",
+          str(norm.get("data")))
 
     vis = call_tool("render_visual_report", {
         "report": norm["data"] if norm["ok"] else {"module": "reg_slave", "overall_status": "NO_RESULTS"},
@@ -1625,6 +1751,7 @@ def main() -> int:
         test_sandbox_layout(tmp)
         test_reset_detection(tmp)
         test_pure_apb_draft(tmp)
+        test_axi4_lite_draft_to_testbench_end_to_end(tmp)
         test_sandbox_symlink_escape(tmp)
         test_unknown_instantiations_reported(tmp)
         test_subprocess_encoding_robust(tmp)
