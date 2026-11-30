@@ -2128,6 +2128,32 @@ def tool_run_formal(
                           "message": "The RTL path does not exist or is not a file."}],
         )
 
+    # depth 必须先做边界校验，否则会走进两条**错误的**静默路径：
+    #   depth == 0  -> `sat -seq 0` 退化成组合模式，时序设计导入 $sdff 失败；
+    #   depth < 0   -> Yosys 直接跳过 SAT pass，却仍打印
+    #                  "no model found: SUCCESS!" —— 于是 E081 把它当「RTL 里没有
+    #                  assert」报出来，把一个非法的**参数**说成是用户 RTL 的问题。
+    try:
+        depth = int(depth)
+    except (TypeError, ValueError):
+        return err_result(
+            "run_formal",
+            f"depth must be a positive integer, got {depth!r}.",
+            diagnostics=[{"severity": "ERROR", "code": "E010",
+                          "path": "formal.depth",
+                          "message": f"depth is not an integer ({depth!r})."}],
+        )
+    if depth < 1:
+        return err_result(
+            "run_formal",
+            f"depth must be >= 1 (got {depth}): the bounded model check unrolls "
+            "the design that many cycles. depth=0 degenerates to a single-step "
+            "combinational check (sequential assertions then fail to import DFFs), "
+            "and a negative depth makes Yosys skip the SAT pass entirely while "
+            "still printing a vacuous SUCCESS marker.",
+            diagnostics=[{"severity": "ERROR", "code": "E010", "path": "formal.depth",
+                          "message": f"depth must be >= 1, got {depth}."}],
+        )
     safe_top = _safe_yosys_top(top)
     if safe_top is None:
         return err_result(
@@ -2139,7 +2165,21 @@ def tool_run_formal(
                           "path": "formal.top",
                           "message": "top is not a strict SV identifier"}],
         )
-    top_arg = f"prep -top {safe_top};" if safe_top else "prep;"
+    # 层次化设计必须 flatten，否则 SAT 直接报错退出。实测一个 child+top 的两模块
+    # 文件（断言在 child 里）：裸 `prep` 会选中**两个**模块，
+    #   ERROR: Only one module must be selected for the SAT pass! (selected: child and top)
+    # 日志里既无 SUCCESS 也无 FAIL，于是被归成 E081「无法判定」——而默认 top=""
+    # （让 Yosys 自动推断）恰恰是最常见的调用方式，等于多模块文件默认无法验证。
+    #
+    # `prep` 不能省：它才是把 always/assert 展开成 $assert 单元的 pass。实测
+    # 只用 `hierarchy -top fv; flatten; async2sync; sat ...`（漏掉 prep）会把一个
+    # **恒真**的组合断言 `y == (a & b)` 判成 FAIL（假反例），因为断言进程还是
+    # always 块形态，sat 看不到 $assert。加上 prep 后正确返回 SUCCESS。
+    # （prep 与 flatten 的先后顺序本身在单模块下无影响，两者都验证过。）
+    if safe_top:
+        top_arg = f"hierarchy -top {safe_top}; prep; flatten;"
+    else:
+        top_arg = "hierarchy -auto-top; prep; flatten;"
     script = (f"read_verilog -formal -sv {shlex_quote(str(p))}; "
               f"{top_arg} async2sync; "
               f"sat -seq {depth} -set-init-zero -prove-asserts")
@@ -2187,10 +2227,14 @@ def tool_run_formal(
         diags.append({
             "severity": "WARNING", "code": "W064", "path": "formal.depth",
             "message": (f"Bounded model check passed for the first {depth} cycle(s) only; "
-                        "this is NOT a complete temporal proof. Properties that first fail "
-                        f"after cycle {depth} are not detected -- increase depth (e.g. to "
-                        "cover a full counter rollover) if your design needs deeper "
-                        "unrolling."),
+                        "this is NOT a complete temporal proof. A property whose FIRST "
+                        f"violation happens after cycle {depth} is silently reported as "
+                        "passing. Measured: with depth=20 an 8-bit free-running counter's "
+                        "`assert cnt != 19` (first violated at cycle 20) already passes "
+                        "undetected, while depth=160 costs well under a second on the "
+                        "same design. Raise depth to at least one full rollover of every "
+                        "counter in the design (e.g. 2**W cycles for a W-bit counter) if "
+                        "such properties are in scope."),
         })
         out["diagnostics"] = diags
     return out

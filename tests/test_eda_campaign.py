@@ -757,6 +757,114 @@ def test_run_formal_falsified_assert_is_caught(tmp_path: "Path") -> None:
         "本测试的前提：Yosys 证伪时退出码仍为 0；若 Yosys 行为改变需同步调整解析")
 
 
+def test_run_formal_depth_guard_and_hierarchical_flatten(tmp_path: "Path") -> None:
+    """形式验证：`depth` 必须做边界校验，层次化设计必须被展平。
+
+    三个实测缺陷：
+
+    1) `depth <= 0` 会被当成合法值传进 `sat -seq`。`depth=0` 退化成单步组合检查
+       （时序设计导入 $dff 失败），`depth<0` 让 Yosys **跳过 SAT pass 却仍打印
+       `no model found: SUCCESS!`** —— 于是 E081 把「RTL 里没有 assert」报出来，
+       把一个非法**参数**说成用户 RTL 的问题。修复后报 E010 并说明 depth 的语义。
+
+    2) 层次化设计：断言写在子模块、顶层只做例化（真实项目的常态）时，裸 `prep`
+       会同时选中多个模块
+           ERROR: Only one module must be selected for the SAT pass!
+       日志里没有 SUCCESS/FAIL，被归成 E081「无法判定」。默认 top="" 恰恰是最
+       常见调用方式，等于多模块文件默认无法验证。修复用
+       `hierarchy -auto-top|-top <t>; prep; flatten`。
+
+    3) `prep` 不能省：它才是把 always/assert 展开成 `$assert` 单元的 pass。实测
+       `hierarchy -top fv; flatten; async2sync; sat ...`（漏掉 prep）会把一个
+       **恒真**的组合断言 `y == (a & b)` 判成 FAIL（假反例），因为断言还是 always
+       块形态、sat 看不到 $assert；补上 prep 后正确 SUCCESS。这条锁住 prep 的存在。
+
+    另外锁住有界语义的可操作提示：通过时必须带 W064，且消息里给出实测数字
+    （depth=20 时 8 位计数器的 `assert cnt != 19` 会漏报）。
+    """
+    print("coverage: run_formal depth guard + hierarchical flatten order")
+    import pytest
+
+    pytest.importorskip("shutil").which("yosys") or pytest.skip("yosys not installed")
+
+    from fpga_toolbox.eda_campaign import tool_run_formal
+
+    always_false_counter = (
+        "module dut(input logic clk, input logic rst_n, output logic [3:0] cnt);\n"
+        "  always_ff @(posedge clk or negedge rst_n)\n"
+        "    if (!rst_n) cnt <= 4'd0; else cnt <= cnt + 4'd1;\n"
+        "  always_ff @(posedge clk) if (rst_n) assert (cnt <= 4'd3);\n"
+        "endmodule\n"
+    )
+    bad = tmp_path / "bad.sv"
+    bad.write_text(always_false_counter, encoding="utf-8")
+
+    # --- 1) depth must be validated -----------------------------------------
+    for bad_depth in (0, -1):
+        r = tool_run_formal(str(bad), top="dut", depth=bad_depth)
+        codes = [d.get("code") for d in (r.get("diagnostics") or [])]
+        assert r["ok"] is False, r
+        assert "E010" in codes, (
+            f"depth={bad_depth} must be rejected as an invalid PARAMETER (E010), not "
+            f"misreported as a property of the RTL; got {codes} / {r.get('error')!r}"
+        )
+        # must not claim anything about asserts in the user's RTL
+        assert "no assert statement" not in str(r.get("error") or "").lower(), r.get("error")
+        assert "depth" in str(r.get("error") or "").lower(), r.get("error")
+
+    # a valid depth still works and reports the real counterexample
+    ok_depth = tool_run_formal(str(bad), top="dut", depth=20)
+    assert ok_depth["ok"] is False and ok_depth["data"]["falsified"], ok_depth["data"]
+
+    # --- 2) hierarchical design: assert lives in a CHILD module -------------
+    hier = tmp_path / "hier.sv"
+    hier.write_text(
+        "module child(input logic clk, input logic rst_n, output logic [3:0] c);\n"
+        "  always_ff @(posedge clk or negedge rst_n)\n"
+        "    if (!rst_n) c <= 4'd0; else c <= c + 4'd1;\n"
+        "  always_ff @(posedge clk) if (rst_n) assert (c <= 4'd3);\n"
+        "endmodule\n"
+        "module top(input logic clk, input logic rst_n, output logic [3:0] c);\n"
+        "  child u_child (.clk(clk), .rst_n(rst_n), .c(c));\n"
+        "endmodule\n", encoding="utf-8")
+    for top in ("", "top", "child"):
+        r = tool_run_formal(str(hier), top=top)
+        codes = [d.get("code") for d in (r.get("diagnostics") or [])]
+        assert r["data"]["asserts_total"] == 1, (
+            f"top={top!r}: the child's assert must be reached (asserts_total==1), "
+            f"got {r['data']['asserts_total']}; codes={codes}"
+        )
+        assert r["ok"] is False and r["data"]["falsified"], (
+            f"top={top!r}: counter c<=3 is violated at cycle 4 and must be falsified; "
+            f"got ok={r['ok']} data={r['data']}"
+        )
+
+    # --- 3) flatten AFTER prep, never before it -----------------------------
+    # A true combinational assert must be PROVEN. Putting flatten before prep
+    # corrupts the $assert and turns this into a false counterexample.
+    true_rtl = tmp_path / "comb_true.sv"
+    true_rtl.write_text(
+        "module dut(input logic a, input logic b, output logic y);\n"
+        "  assign y = a & b;\n"
+        "  always @* assert (y == (a & b));\n"
+        "endmodule\n", encoding="utf-8")
+    r_true = tool_run_formal(str(true_rtl), top="dut")
+    assert r_true["ok"] is True, (
+        "a trivially TRUE combinational assert must be proven; a FAIL here means the "
+        "Yosys script lost `prep`, which is what unrolls always/assert into $assert "
+        f"cells (sat then sees no $assert and reports a false counterexample). "
+        f"got {r_true.get('error')!r}"
+    )
+    assert r_true["data"]["proved"] and not r_true["data"]["falsified"], r_true["data"]
+
+    # --- 4) W064 carries measured, actionable numbers -----------------------
+    codes_true = [d.get("code") for d in (r_true.get("diagnostics") or [])]
+    assert "W064" in codes_true, codes_true
+    w64 = [d for d in r_true["diagnostics"] if d.get("code") == "W064"][0]
+    assert "not a complete temporal proof" in w64["message"].lower(), w64["message"]
+    assert "depth" in w64["message"].lower(), w64["message"]
+
+
 def test_run_formal_handles_sequential_asserts_by_unrolling(tmp_path: "Path") -> None:
     """形式验证：**时序**断言必须真正被验证，不能对一切寄存器性质都报 undetermined。
 
@@ -950,6 +1058,7 @@ if __name__ == "__main__":
         test_run_yosys_lint_frontend_error_fail_closed(_tdp)
         test_run_formal_proves_true_assert(_tdp)
         test_run_formal_handles_sequential_asserts_by_unrolling(_tdp)
+        test_run_formal_depth_guard_and_hierarchical_flatten(_tdp)
         test_run_formal_falsified_assert_is_caught(_tdp)
         test_run_formal_no_asserts_is_vacuous_failure(_tdp)
     else:
