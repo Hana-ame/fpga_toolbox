@@ -233,7 +233,14 @@ class McpServer:
             if not isinstance(name, str) or not name:
                 raise _RpcError(INVALID_PARAMS,
                                 "'prompts/get' requires a string 'name'")
-            args = params.get("arguments") or {}
+            # 不能写 `params.get("arguments") or {}`：那会把 []/0/false/"" 等
+            # **非法类型**全部吞成 {}，下面的 isinstance 检查就永远不触发，
+            # 客户端永远收不到 "arguments must be an object"。用 key 存在性判断，
+            # 只对「确实缺失」的 arguments 补默认空 dict。
+            if "arguments" not in params:
+                args: Dict[str, Any] = {}
+            else:
+                args = params["arguments"]
             if not isinstance(args, dict):
                 raise _RpcError(INVALID_PARAMS, "'arguments' must be an object")
             try:
@@ -558,10 +565,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     if "--http" in args:
         host = "127.0.0.1"
         port = 8815
-        if "--host" in args:
-            host = args[args.index("--host") + 1]
-        if "--port" in args:
-            port = int(args[args.index("--port") + 1])
+
+        def _flag_value(flag: str) -> str:
+            """取 --flag 的值；缺失/越界/缺值都给可读错误，而不是 IndexError。"""
+            if flag not in args:
+                return ""
+            i = args.index(flag)
+            if i + 1 >= len(args):
+                raise SystemExit(f"error: {flag} requires a value (e.g. {flag} 127.0.0.1)")
+            return args[i + 1]
+
+        host = _flag_value("--host") or host
+        port_s = _flag_value("--port")
+        if port_s:
+            try:
+                port = int(port_s)
+            except ValueError:
+                raise SystemExit(
+                    f"error: --port must be an integer, got {port_s!r}")
+            if not (1 <= port <= 65535):
+                raise SystemExit(
+                    f"error: --port must be in 1..65535, got {port}")
         return serve_http(host=host, port=port)
     return serve()
 

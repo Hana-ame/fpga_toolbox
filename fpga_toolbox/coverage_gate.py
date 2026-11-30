@@ -68,17 +68,23 @@ def extract_covered_lines(path: str) -> Dict[str, set]:
         if not verilator_coverage:
             return {}
         import subprocess
-        txt = p.with_suffix(".cov.txt")
-        try:
-            subprocess.run(
-                [verilator_coverage, "--write", str(txt), str(p)],
-                capture_output=True, text=True, timeout=60, check=False,
-            )
-        except Exception:
-            return {}
-        if not txt.is_file():
-            return {}
-        text = txt.read_text(encoding="utf-8", errors="replace")
+        import tempfile
+        # 用系统临时目录而非 coverage.dat 同目录：旧实现在源文件旁写
+        # `.cov.txt` 且从不清理（留下垃圾），而 coverage.dat 常位于只读
+        # 的检出目录里，写入会静默失败 -> 返回 {} -> 变异泄漏到所有行。
+        # TemporaryDirectory 保证自动清理且总是可写。
+        with tempfile.TemporaryDirectory() as _tmpdir:
+            txt = Path(_tmpdir) / "coverage.cov.txt"
+            try:
+                subprocess.run(
+                    [verilator_coverage, "--write", str(txt), str(p)],
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+            except Exception:
+                return {}
+            if not txt.is_file():
+                return {}
+            text = txt.read_text(encoding="utf-8", errors="replace")
 
     covered: Dict[str, set] = {}
     seen: Dict[str, Dict[int, int]] = {}  # file -> line -> max count seen
