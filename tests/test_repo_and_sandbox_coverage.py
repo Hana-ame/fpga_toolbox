@@ -22,6 +22,63 @@ from fpga_toolbox.sandbox_copier import tool_copy_sandbox  # noqa: E402
 from fpga_toolbox.tb_linter import tool_lint_tb  # noqa: E402
 
 
+def test_include_case_mismatch_is_reported() -> None:
+    """`include 的大小写不匹配必须报 W017，不能静默表现为「闭包不完整」。
+
+    实测缺陷：`include "defs.svh"` 而仓库里是 `Defs.svh` 时，
+    - 在 Windows/macOS（大小写不敏感文件系统）能正常编译
+    - 在 Linux 上必然失败
+    而 index_repo / resolve_deps 只是静默 skip 并报
+    `closure_is_complete=False` + `header_files=[]`，**零诊断**说明原因。
+
+    这是最常见的一类跨平台陷阱：代码在开发机（mac/Win）没问题，一上 Linux CI
+    就挂，且工具的反馈里没有任何线索。
+
+    修法：无法解析的 include 收集到 `unresolved_includes`，区分
+    「大小写不同」（W017，给出仓库里的真实文件名）与「真不存在」（W101）。
+    """
+    import tempfile
+
+    from fpga_toolbox.registry import call_tool
+
+    with tempfile.TemporaryDirectory() as td:
+        from pathlib import Path as _P
+        root = _P(td)
+        # include 写小写，实际文件名首字母大写
+        (root / "top.sv").write_text(
+            "module top;\n  `include \"defs.svh\"\n  sub u();\nendmodule\n",
+            encoding="utf-8")
+        (root / "Defs.svh").write_text("module sub; endmodule\n", encoding="utf-8")
+
+        r = call_tool("index_repo", {"project_root": str(root)})
+        assert r["ok"], r.get("error")
+        codes = {d["code"] for d in r.get("diagnostics", [])}
+        assert "W017" in codes, f"大小写不匹配必须报 W017，实际: {codes}"
+        # 必须给出仓库里的真实文件名，否则用户仍不知道该怎么改
+        msg = next(d["message"] for d in r["diagnostics"] if d["code"] == "W017")
+        assert "Defs.svh" in msg, msg
+        # 结构化字段也要有
+        unresolved = r["data"].get("unresolved_includes") or []
+        assert any(u.get("case_mismatch_of") == "Defs.svh" for u in unresolved), unresolved
+
+        # resolve_deps 也要报 W017（它有自己的 missing_inc 路径）
+        rd = call_tool("resolve_deps", {"target_module": "top",
+                                        "project_root": str(root)})
+        rd_codes = {d["code"] for d in rd.get("diagnostics", [])}
+        assert "W017" in rd_codes, f"resolve_deps 也要报 W017，实际: {rd_codes}"
+
+    # 反例：真正不存在的 header 应报 W101 而不是 W017
+    with tempfile.TemporaryDirectory() as td:
+        from pathlib import Path as _P
+        root = _P(td)
+        (root / "t.sv").write_text(
+            "module t;\n  `include \"missing.svh\"\nendmodule\n", encoding="utf-8")
+        r2 = call_tool("index_repo", {"project_root": str(root)})
+        codes2 = {d["code"] for d in r2.get("diagnostics", [])}
+        assert "W101" in codes2, f"真缺失应报 W101，实际: {codes2}"
+        assert "W017" not in codes2, f"真缺失不该误报 W017: {codes2}"
+
+
 def test_cached_glob_invalidates_on_directory_change() -> None:
     """_cached_glob 的目录 glob 缓存必须随目录内容变化失效。
 
@@ -648,6 +705,7 @@ def main() -> int:
     test_duplicate_module_definitions_are_reported()
     test_review_fixes_index_repo_and_linter_routing()
     test_cached_glob_invalidates_on_directory_change()
+    test_include_case_mismatch_is_reported()
     print("ALL test_repo_and_sandbox_coverage.py TESTS PASSED")
     return 0
 

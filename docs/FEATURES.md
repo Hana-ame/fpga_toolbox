@@ -697,6 +697,7 @@ python3 -m fpga_toolbox audit_harness
 | `W011` | `extract_interfaces` | 未检测到复位，用默认值 |
 | `W012` | `extract_interfaces` | builtin 解析到 SV interface 端口，建议装 slang |
 | `W013` | `extract_interfaces` | slang 回退对调用方可见 |
+| `W017` | `index_repo` / `resolve_deps` | `` `include `` 的文件只在**大小写不敏感**文件系统上能解析 —— 仓库里实际文件名的大小写不同。这类代码在 Windows/macOS 能编译、在 Linux 失败，是最常见的跨平台陷阱；旧实现在此静默跳过，只表现为「依赖闭包不完整、零诊断」 |
 | `W016` | `run_sim` | 日志里**没有任何** `== sim: <name> ==` 套件头 —— 脚本跑完了但没有任何断言/套件结果被验证。不判失败（可能只是编译/清屏脚本，且未指定 `expected_suites` 时零套件是合法情形），但必须告警，避免调用方把「脚本退出 0」当成「仿真验证通过」 |
 | `W015` | `extract_interfaces` | 端口位宽表达式无法求值（典型 `logic [W-1:0]` 而参数 W 未定义）。该端口 width 报为 **0（未知）** 而非静默退化成 1 bit，并在 message 里给出原始表达式；下游据此走保守路径，避免用错误宽度生成 TB |
 | `W014` | `run_sim` | `waveform=true` 却没产出波形文件（脚本可能不响应 `WAVE=1` / 缺 `--trace`）；`require_waveform=true` 会把它升级成 `E024` 硬错误 |

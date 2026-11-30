@@ -153,10 +153,25 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
     for _p in rtl_files:
         _by_name.setdefault(_p.name, []).append(_p.relative_to(root).as_posix())
     _rel_to_path = {q.relative_to(root).as_posix(): q for q in rtl_files}
+    # 无法解析的 include：大小写不匹配是最典型的成因，且是**跨平台陷阱** ——
+    # `include "defs.svh"` 在 Windows/macOS（大小写不敏感文件系统）能解析，
+    # 在 Linux（大小写敏感）解析不了。旧实现静默 skip，于是 resolve_deps 报
+    # closure_is_complete=False 却**零诊断**，用户完全不知道原因（实测）。
+    unresolved_includes: List[Dict[str, Any]] = []
+    # 小写名 -> 真实文件名的映射，用于区分「完全找不到」与「只有大小写不同」
+    _lower_names: Dict[str, str] = {}
+    for _p in rtl_files:
+        _lower_names.setdefault(_p.name.lower(), _p.name)
     for _inc in _all_inc_targets:
         _bn = _inc.replace("\\", "/").rsplit("/", 1)[-1]
         _hit = _rel_to_path.get(_inc) or (_rel_to_path.get(_by_name[_bn][0]) if _bn in _by_name else None)
         if _hit is None:
+            _real = _lower_names.get(_bn.lower())
+            unresolved_includes.append({
+                "requested": _inc,
+                "basename": _bn,
+                "case_mismatch_of": _real if (_real and _real != _bn) else None,
+            })
             continue
         # 只有「非 header 扩展名的源文件被 include」才算异常用法；
         # .vh/.svh 天生就是 header，已经由 header_files 表达。
@@ -276,6 +291,28 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
         }
         for mname, files in sorted(dup_defs.items())
     ]
+    # 无法解析的 include 必须给诊断。大小写不匹配尤其重要：在 Windows/macOS
+    # （大小写不敏感文件系统）同一份代码能编译，到 Linux 就失败 —— 这是最常见的
+    # 跨平台陷阱，而旧实现让它静默表现为「依赖闭包不完整、零诊断」。
+    for _u in unresolved_includes:
+        _cm = _u.get("case_mismatch_of")
+        if _cm:
+            diags.append({
+                "severity": "WARNING", "code": "W017",
+                "path": _u["requested"],
+                "message": (f"`include {_u['requested']!r} resolves only on "
+                            f"case-INSENSITIVE filesystems: the repo actually has "
+                            f"'{_cm}'. This builds on Windows/macOS but FAILS on "
+                            "Linux, and the dependency closure will be incomplete."),
+            })
+        else:
+            diags.append({
+                "severity": "WARNING", "code": "W101",
+                "path": _u["requested"],
+                "message": (f"`include {_u['requested']!r} was not found in this "
+                            "repo; the dependency closure may be incomplete."),
+            })
+
     diags += [
         {
             "severity": "WARNING",
@@ -298,6 +335,7 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
         "packages": package_files,
         "modules": modules,
         "unresolved_instantiations": unresolved,
+        "unresolved_includes": unresolved_includes,
     }, diagnostics=diags)
 
 
@@ -397,7 +435,26 @@ def tool_resolve_deps(
             if child not in seen and child in mods:
                 q.append(child)
 
-    diags = [{"severity": "WARNING", "code": "W101", "path": inc, "message": f"Header '{inc}' not found."} for inc in sorted(set(missing_inc))]
+    # 无法解析的 header：区分「大小写不匹配」与「真不存在」。
+    # 大小写不匹配是跨平台陷阱 —— Windows/macOS 能编译、Linux 失败，而旧实现
+    # 只报一句 "Header 'x' not found"，用户完全看不出问题在哪。
+    _hdr_lower = {h.lower(): h for h in hdrs}
+    diags = []
+    for _inc in sorted(set(missing_inc)):
+        _bn = _inc.replace("\\", "/").rsplit("/", 1)[-1]
+        _real = _hdr_lower.get(_bn.lower())
+        if _real and _real != _bn:
+            diags.append({
+                "severity": "WARNING", "code": "W017", "path": _inc,
+                "message": (f"Header {_inc!r} resolves only on case-INSENSITIVE "
+                            f"filesystems: the repo actually has {_real!r}. This "
+                            "builds on Windows/macOS but FAILS on Linux."),
+            })
+        else:
+            diags.append({
+                "severity": "WARNING", "code": "W101", "path": _inc,
+                "message": f"Header {_inc!r} not found.",
+            })
     # 透传未知例化：闭包里某个模块例化了仓库外模块时，依赖闭包并不完整
     # （少那些模块的 rtl_files）。只在 index_repo 报 W102 不够——调用方常把
     # repo_index 直接喂给 resolve_deps 拿文件清单去 copy_sandbox，若这里不透传，
