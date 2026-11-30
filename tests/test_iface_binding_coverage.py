@@ -22,6 +22,129 @@ from fpga_toolbox.protocol_tb_emitter import emit_protocol_testbench  # noqa: E4
 from fpga_toolbox.registry import call_tool  # noqa: E402
 
 
+def test_bind_suffix_prefilter_preserves_semantics_and_cuts_match_calls() -> None:
+    """perf: `bind_protocol` must prefilter on `port_concat.endswith(canon_concat)`.
+
+    On a 16000-port module, `bind_protocol` used to account for 3.7s of a 4.2s
+    `extract_interfaces` call: 1.34M `_match_suffix` invocations, most of them
+    doomed because the port name has nothing to do with the protocol.  The
+    single-`assign`-chain stress case scaled linearly but at ~2.4s.
+
+    `_match_suffix` only ever matches a *token suffix*, so
+    `"".join(tokens).endswith(canon_concat)` is a necessary condition and an
+    O(1) `str.endswith` may skip the O(n^2) join loop.  This test locks in both
+    halves of that claim:
+
+    1. semantics are unchanged across several spelling styles (bare, `i_`/`o_`
+       prefix, `_i`/`_o` direction suffix, channel-prefixed AXI-Stream), and
+    2. an unrelated name never reaches `_match_suffix`.
+    """
+    print("coverage: bind suffix prefilter keeps semantics, cuts _match_suffix calls")
+    import tempfile
+    from pathlib import Path as _Path
+
+    from fpga_toolbox.canonical_iface import (
+        CANONICAL_INTERFACES,
+        _match_suffix,
+        bind_protocol,
+    )
+    from fpga_toolbox.core.sv_parser import parse_sv_file
+
+    cases = {
+        # 1) bare APB, no channel prefix, no direction words
+        "apb_bare": (
+            "module dp2 (\n"
+            "  input  logic        pclk, input logic presetn,\n"
+            "  input  logic        psel, input logic penable, input logic pwrite,\n"
+            "  input  logic [7:0]  paddr, input logic [31:0] pwdata, input logic [3:0] pstrb,\n"
+            "  output logic        pready, output logic [31:0] prdata, output logic pslverr\n"
+            ");\n"
+            "  assign pready = 1'b1; assign prdata = pwdata; assign pslverr = 1'b0;\n"
+            "endmodule\n"
+        ),
+        # 2) i_/o_ prefix style
+        "apb_prefix": (
+            "module dp (\n"
+            "  input  logic        clk, input logic rst_n,\n"
+            "  input  logic        i_psel, input logic i_penable, input logic i_pwrite,\n"
+            "  input  logic [7:0]  i_paddr, input logic [31:0] i_pwdata, input logic [3:0] i_pstrb,\n"
+            "  output logic        o_pready, output logic [31:0] o_prdata, output logic o_pslverr\n"
+            ");\n"
+            "  assign o_pready = 1'b1; assign o_prdata = i_pwdata; assign o_pslverr = 1'b0;\n"
+            "endmodule\n"
+        ),
+        # 3) _i/_o direction-suffix style (matched by the second bind pass)
+        "apb_dirsuffix": (
+            "module dp3 (\n"
+            "  input  logic        psel_i, input logic penable_i, input logic pwrite_i,\n"
+            "  input  logic [7:0]  paddr_i, input logic [31:0] pwdata_i, input logic [3:0] pstrb_i,\n"
+            "  output logic        pready_o, output logic [31:0] prdata_o, output logic pslverr_o\n"
+            ");\n"
+            "  assign pready_o = 1'b1; assign prdata_o = pwdata_i; assign pslverr_o = 1'b0;\n"
+            "endmodule\n"
+        ),
+        # 4) two channel-prefixed AXI-Streams in one module
+        "axis_chan": (
+            "module axisd (\n"
+            "  input logic clk, input logic rst_n,\n"
+            "  input  logic [31:0] s_axis_tdata, input logic s_axis_tvalid,\n"
+            "  output logic        s_axis_tready, input logic s_axis_tlast,\n"
+            "  output logic [31:0] m_axis_tdata, output logic m_axis_tvalid,\n"
+            "  input  logic        m_axis_tready, output logic m_axis_tlast\n"
+            "); endmodule\n"
+        ),
+    }
+
+    ci_apb = CANONICAL_INTERFACES["apb"]
+    ci_axis = CANONICAL_INTERFACES["axi4_stream"]
+    expected = {
+        "apb_bare": {("apb", "default"): 9},
+        "apb_prefix": {("apb", "default"): 9},
+        "apb_dirsuffix": {("apb", "default"): 9},
+        "axis_chan": {("axi4_stream", "s_axis"): 4, ("axi4_stream", "m_axis"): 4},
+    }
+
+    for name, src in cases.items():
+        with tempfile.TemporaryDirectory() as td:
+            f = _Path(td) / "m.sv"
+            f.write_text(src, encoding="utf-8")
+            mod = parse_sv_file(f)[0]
+        ci = ci_axis if name == "axis_chan" else ci_apb
+        bound = bind_protocol(ci, mod.ports, set())
+        got = {(b.protocol, b.group): len(b.signals) for b in bound}
+        assert got == expected[name], (name, got, expected[name])
+
+    # an unrelated port name must never reach the O(n^2) matcher
+    calls = []
+    real = _match_suffix
+
+    def _spy(tokens, canonical):
+        calls.append((tuple(tokens), canonical))
+        return real(tokens, canonical)
+
+    import fpga_toolbox.canonical_iface as _ci_mod
+    saved = _ci_mod._match_suffix
+    _ci_mod._match_suffix = _spy  # type: ignore[assignment]
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            f = _Path(td) / "u.sv"
+            f.write_text(
+                "module u (\n"
+                "  input logic zzz0, input logic zzz1, input logic zzz2,\n"
+                "  input logic zzz3, input logic zzz4, input logic zzz5\n"
+                "); endmodule\n",
+                encoding="utf-8",
+            )
+            mod = parse_sv_file(f)[0]
+        bind_protocol(ci_apb, mod.ports, set())
+    finally:
+        _ci_mod._match_suffix = saved  # type: ignore[assignment]
+    assert calls == [], (
+        "unrelated ports must be rejected by the endswith prefilter, "
+        f"but _match_suffix was called {len(calls)} times: {calls[:5]}"
+    )
+
+
 def test_unresolvable_width_is_reported_not_silently_1bit() -> None:
     """位宽表达式无法求值时必须是 width=0（未知）+ W015，不能静默当 1 bit。
 
@@ -693,6 +816,7 @@ def main() -> int:
     test_canonical_interface_binding_engine()
     test_nonstandard_prefix_dut_ports_are_bound_and_wired()
     test_bind_order_is_derived_from_canonical_declarations()
+    test_bind_suffix_prefilter_preserves_semantics_and_cuts_match_calls()
     test_unresolvable_width_is_reported_not_silently_1bit()
     test_draft_yaml_exports_all_protocols_and_validates()
     print("ALL test_iface_binding_coverage.py TESTS PASSED")
