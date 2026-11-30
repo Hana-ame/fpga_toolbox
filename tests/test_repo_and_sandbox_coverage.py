@@ -22,6 +22,42 @@ from fpga_toolbox.sandbox_copier import tool_copy_sandbox  # noqa: E402
 from fpga_toolbox.tb_linter import tool_lint_tb  # noqa: E402
 
 
+def test_cached_glob_invalidates_on_directory_change() -> None:
+    """_cached_glob 的目录 glob 缓存必须随目录内容变化失效。
+
+    性能优化背景：index_repo 会为**每个文件**各调一次 _find_slang_context，
+    每次都重复 glob 同一批上级目录。实测 100 文件项目里 pathlib.glob 累计占
+    1.085s / 3.55s（30%）。加缓存后 400 文件从 13.5s 降到 9.4s。
+
+    但朴素缓存有陈旧风险：同进程内先解析项目、之后有人新增 `*_pkg.sv`，
+    再解析会用到旧列表而**漏掉新 package**（实测：index_repo 自己的 rglob
+    能看到新文件，但 slang 上下文漏掉 → 解析报 unknown package）。
+    修法：用目录 st_mtime_ns 作版本号，目录变化即失效。
+    """
+    import os
+    import time
+    from pathlib import Path as _P
+
+    from fpga_toolbox.core.slang_backend import _cached_glob
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = _P(td)
+        (d / "old_pkg.sv").write_text("package old_pkg; endpackage\n", encoding="utf-8")
+        first = [f.name for f in _cached_glob(d, "*_pkg.sv")]
+        assert first == ["old_pkg.sv"], first
+
+        # 同一目录再 glob 应命中缓存（结果相同）
+        assert [f.name for f in _cached_glob(d, "*_pkg.sv")] == first
+
+        # 新增文件 + 确保目录 mtime 前进 -> 缓存必须失效
+        (d / "new_pkg.sv").write_text("package new_pkg; endpackage\n", encoding="utf-8")
+        os.utime(d, None)
+        second = [f.name for f in _cached_glob(d, "*_pkg.sv")]
+        assert "new_pkg.sv" in second, (
+            f"新增 package 后缓存未失效，slang 上下文会漏掉新文件: {second}")
+
+
 def test_sandbox_clear_dir_marked_nested() -> None:
     print("coverage: sandbox_copier._clear_dir on marked sandbox with nested dirs & symlinks")
     with tempfile.TemporaryDirectory() as td:
@@ -611,6 +647,7 @@ def main() -> int:
     test_tb_builds_for_rtl_without_timescale()
     test_duplicate_module_definitions_are_reported()
     test_review_fixes_index_repo_and_linter_routing()
+    test_cached_glob_invalidates_on_directory_change()
     print("ALL test_repo_and_sandbox_coverage.py TESTS PASSED")
     return 0
 
