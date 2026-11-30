@@ -587,9 +587,11 @@ def test_mcp_http_transport() -> None:
     try:
         conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=10)
 
-        # tools/list
+        # tools/list（必须显式声明 application/json：本 server 只接受这个
+        # Content-Type，见下文跨站防护断言）
         conn.request("POST", "/mcp", body=json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            headers={"Content-Type": "application/json"})
         resp = json.loads(conn.getresponse().read().decode("utf-8"))
         assert resp["id"] == 1 and len(resp["result"]["tools"]) == len(TOOL_REGISTRY), resp
 
@@ -597,13 +599,16 @@ def test_mcp_http_transport() -> None:
         conn.request("POST", "/mcp", body=json.dumps(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
              "params": {"name": "coverage_gate",
-                        "arguments": {"coverage_path": "/nonexistent.dat"}}}))
+                        "arguments": {"coverage_path": "/nonexistent.dat"}}}),
+            headers={"Content-Type": "application/json"})
         resp = json.loads(conn.getresponse().read().decode("utf-8"))
         assert resp["id"] == 2 and resp["result"]["isError"] is True, resp
         assert resp["result"]["structuredContent"]["ok"] is False
 
         # 坏 JSON -> 400 + parse error 码
-        conn.request("POST", "/mcp", body="{bad")
+        # （仍要声明 application/json：先过 Content-Type 闸，才轮到 parse error）
+        conn.request("POST", "/mcp", body="{bad",
+            headers={"Content-Type": "application/json"})
         resp = json.loads(conn.getresponse().read().decode("utf-8"))
         assert resp["error"]["code"] == -32700, resp
 
@@ -620,9 +625,38 @@ def test_mcp_http_transport() -> None:
         gbody = json.loads(g.read().decode("utf-8"))
         assert "error" in gbody, gbody
 
-        # 不发 CORS 头（安全默认：降低跨源打本地工具的风险）
+        # 跨站防护：只接受 application/json。浏览器对 text/plain 等的 POST
+        # **不发 CORS preflight**（simple request），「不发 CORS 头」本身挡不住；
+        # 强制 application/json 会逼出 preflight，preflight 没有本 server 的 CORS
+        # 头就会被浏览器拦下。此处断言 text/plain 被明确拒绝。
         conn.request("POST", "/mcp", body=json.dumps(
-            {"jsonrpc": "2.0", "id": 4, "method": "ping"}))
+            {"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+            headers={"Content-Type": "text/plain"})
+        _resp = conn.getresponse()
+        _body = json.loads(_resp.read().decode("utf-8"))
+        assert _resp.status == 415, (_resp.status, _body)
+        assert "Content-Type must be application/json" in _body["error"], _body
+
+        # 恶意 Origin（跨站）即使带了合法 Content-Type 也必须被拒
+        conn.request("POST", "/mcp", body=json.dumps(
+            {"jsonrpc": "2.0", "id": 5, "method": "ping"}),
+            headers={"Content-Type": "application/json",
+                     "Origin": "https://evil.example"})
+        _resp = conn.getresponse()
+        _body = json.loads(_resp.read().decode("utf-8"))
+        assert _resp.status == 403, (_resp.status, _body)
+        assert "Cross-origin Origin" in _body["error"], _body
+
+        # 合法本地请求仍应通过（不误伤正常本机 Agent）
+        conn.request("POST", "/mcp", body=json.dumps(
+            {"jsonrpc": "2.0", "id": 6, "method": "ping"}),
+            headers={"Content-Type": "application/json"})
+        _resp = conn.getresponse()
+        _body = json.loads(_resp.read().decode("utf-8"))
+        assert _resp.status == 200, (_resp.status, _body)
+        conn.request("POST", "/mcp", body=json.dumps(
+            {"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+            headers={"Content-Type": "application/json"})
         r4 = conn.getresponse()
         cors = [h for h in r4.getheaders()
                 if h[0].lower().startswith("access-control-allow-origin")]

@@ -52,12 +52,19 @@ def _missing_included_files(dst_root: Path, copied: List[Dict[str, Any]], root: 
             # 只关心带 .v/.sv/.vh/.svh 后缀的本地 include（跳过 <> 形式）
             if not inc.endswith((".v", ".sv", ".vh", ".svh")):
                 continue
-            # 已在沙箱内（按相对布局或同目录）
-            if inc in staged:
+            # 已在沙箱内？`staged` 存的是**相对布局**路径（如 `rtl/sub/defs.svh`），
+            # 而 `inc` 是 include 指令里的裸名/相对名（如 `defs.svh` 或
+            # `../common/x.svh`）。直接 `inc in staged` 只对根目录裸 include 成立，
+            # 对「include 与被 include 文件同处一个子目录」的常见布局会误报缺失
+            # （实测 `rtl/sub/top.sv` include `defs.svh`、两者都已 staged，仍报警）。
+            # 正确判据：按 staged 文件的**同目录相对布局**拼出候选路径再看是否 staged。
+            staged_rel_dir = str(Path(c["staged_rel"]).parent)
+            cand_staged = (Path(staged_rel_dir) / inc).as_posix() if staged_rel_dir not in (".", "") else inc
+            if inc in staged or cand_staged in staged:
                 continue
             # 项目里是否存在这个被 include 的文件（按 staged 文件的相对布局找）
             proj_candidate = (root / c["source_rel"]).parent / inc
-            if proj_candidate.exists() and inc not in staged:
+            if proj_candidate.exists():
                 missing.append(
                     f"{c['staged_rel']} includes {inc} — exists in project but not staged "
                     "(sandbox RTL may not compile)")

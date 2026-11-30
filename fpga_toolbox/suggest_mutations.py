@@ -87,6 +87,61 @@ _MUTATION_OPS: List[Dict[str, Any]] = [
 ]
 
 
+def _mask_comments_and_strings(src: str) -> str:
+    """把注释与字符串字面量替换为等长空格，保留字符偏移。
+
+    为什么必须**等长**：算子正则是在屏蔽后的文本上匹配的，但变异体要写回**原始
+    src**（old_ctx/new_ctx 都取自 src）。若屏蔽会改变长度（如 strip_comments 直接
+    删掉注释字符），屏蔽空间里的匹配偏移就无法映射回 src，会读错字节、甚至因
+    `src.count(old_ctx) != 1` 把真实代码段的变异漏掉（实测：一个注释里的 `==` 和
+    一个字符串里的 `==` 各占一个偏移，真实代码行的 `==` 反而被漏掉）。
+
+    等长替换让两套索引完全一致：注释/字符串里的算子被空格挡住（不再匹配），而
+    代码段里的算子偏移不变。
+    """
+    out: List[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        # 行注释：吃到行尾（换行符保留，行号不变）
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] != "\n":
+                out.append(" " if src[i] != "\n" else "\n")
+                i += 1
+            continue
+        # 块注释：吃到配对的 */
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append(" " if src[i] != "\n" else "\n")
+                i += 1
+            continue
+        # 字符串字面量：吃到未转义的Closing 引号
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append(" " if src[i] != "\n" else "\n")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _suggest_from_source(
     src: str,
     file_name: str,
@@ -108,6 +163,8 @@ def _suggest_from_source(
     rng = random.Random(seed)
     mid = 0
 
+    masked = _mask_comments_and_strings(src)
+
     for op_spec in _MUTATION_OPS:
         op = op_spec["op"]
         # ops 过滤必须在这一层生效。早先只在**外层**调用点 if 判断，而
@@ -119,7 +176,13 @@ def _suggest_from_source(
         repl = op_spec["repl"]
         desc = op_spec["desc"]
 
-        matches = list(pattern.finditer(src))
+        # 变异目标必须是**真实代码**，不能命中注释/字符串字面量：命中它们的变异体
+        # 编译运行均通过（等价变异体），却占满 max_per_op 预算并**人为拉低
+        # mutation_score**（实测 3 个变异里 2 个落在 `// ... == ...` 注释和
+        # `"a == b"` 字符串上）。用 lexer 的 strip_comments 一次性屏蔽注释与
+        # 字符串（它已处理 `//`、`/* */` 和 `"..."`，且识别转义引号），只让
+        # 正则扫描代码段；行号用 src 计算，不受 masked 影响。
+        matches = list(pattern.finditer(masked))
         rng.shuffle(matches)  # 确定性打乱（同 seed 同顺序），避免总挑文件头
         count = 0
         for m in matches:
@@ -137,15 +200,18 @@ def _suggest_from_source(
             if src.count(old_ctx) != 1:
                 continue
 
-            mid += 1
-            count += 1
             line = src[:start].count("\n") + 1
 
-            # 覆盖率驱动：死代码（未覆盖行）上的变异永远不会被任何用例逃逸（杀死），
-            # 纯属浪费回归预算。只保留覆盖到的行上的变异，把有限回归时间花在真正
-            # 被执行过的逻辑上。
+            # 覆盖率驱动过滤必须放在**计数之前**：死代码（未覆盖行）上的变异永远
+            # 不会被任何用例逃逸（杀死），纯属浪费回归预算。旧实现先 mid+=1/count+=1
+            # 再过滤，于是若前 max_per_op 个随机匹配恰好都落在未覆盖行，count 就达到
+            # 上限直接 break，该算子产出 **0 个变异**（实测：覆盖行 line 32，产出却落在
+            # line 30/19 未覆盖行）。同时 ID 编号也会跳号。
             if covered_lines is not None and line not in covered_lines:
                 continue
+
+            mid += 1
+            count += 1
 
             out.append({
                 "id": f"M{mid:03d}",

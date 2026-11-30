@@ -126,6 +126,7 @@ def _scan(
     x_seen: set = set()
     toggles: Dict[str, int] = {}
     prev_value: Dict[str, str] = {}
+    seen: set = set()
     transitions: Dict[str, List[Tuple[int, bool]]] = {}
     htrans: Dict[str, List[Tuple[int, str]]] = {}   # AHB-Lite HTRANS 原始值串
     max_time_seen = 0
@@ -217,10 +218,18 @@ def _scan(
                     # 复位首次释放（此后再置位不影响 release_time）
                     reset_info["release_time"] = cur_time
 
-            prev = prev_value.get(idc)
-            if prev != val:
-                toggles[idc] = toggles.get(idc, 0) + 1
+            # toggles 只统计「初始值之后」的真实跳变次数。旧实现把**首次出现**
+            # （含 t=0 的 $dumpvars 初始赋值）也计为一次跳变，于是
+            #   * 一个在 t=0 被赋值后**从未变化**的信号 cnt==1，
+            #   * 而 waveform_diag 的 stuck 判据是 `cnt == 0`，
+            # 两者永不相交 -> stuck_signals **永久返回 0**（假阴性，实测确认）。
+            if idc not in seen:
+                seen.add(idc)
                 prev_value[idc] = val
+            else:
+                if prev_value.get(idc) != val:
+                    toggles[idc] = toggles.get(idc, 0) + 1
+                    prev_value[idc] = val
 
             if _is_unknown(val) and idc not in x_seen:
                 x_seen.add(idc)
@@ -244,11 +253,22 @@ def _scan(
             if base.endswith("HTRANS"):
                 htrans.setdefault(idc, []).append((cur_time, val))
 
+    # declared-but-never-sampled 信号：它们从未出现在 $dumpvars / 值变化行里，
+    # 既没有 prev_value 也没有 toggles 记录。必须补 0，否则 waveform_diag 的
+    # stuck 判据遍历 toggles 时根本看不到它们（又一个假阴性来源）。
+    for _idc in id_to_name:
+        if _idc not in toggles:
+            toggles.setdefault(_idc, 0)
+        prev_value.setdefault(_idc, prev_value.get(_idc, "x"))
+
     return {
         "signals": {k: v for k, v in signals.items()},
         "id_to_name": id_to_name,
         "first_x": first_x,
         "toggles": toggles,
+        # 旧实现从不返回这个键，但 waveform_diag.py:122 用 scan["prev_value"]
+        # 取恒定信号的值 —— 一旦 stuck 分支触发就是 KeyError（死代码 + 潜伏崩溃）。
+        "prev_value": prev_value,
         "max_time_seen": max_time_seen,
         "transitions": transitions,
         "htrans": htrans,
@@ -256,6 +276,26 @@ def _scan(
         "value_history": value_history,
     }
 
+
+
+def _value_at(changes: List[Tuple[int, bool]], t: int) -> bool:
+    """返回 `changes` 在时刻 `t` 时信号的**当前态**（True=高）。
+
+    VCD 只在**值变化**时写一行。一个在 t=0 拉高后**一直保持**的 READY，到了
+    t=20（VALID 拉高时）不会产生任何新记录 —— 于是旧判据
+    `any(is_r and ct_r >= high_start for ...)` 找不到 >= high_start 的跳变，
+    就把「常高 READY（always-ready slave）」误报成握手死锁（假阳性，实测确认）。
+
+    正确做法：看 high_start 时刻 READY **当时是不是高**。初始态若为高，则
+    `changes[0]` 就是 `(0, True)`。
+    """
+    cur = False
+    for ct, is_high in changes:
+        if ct <= t:
+            cur = is_high
+        else:
+            break
+    return cur
 
 
 def _find_handshake_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -289,12 +329,12 @@ def _find_handshake_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
         prefix = name[: name.rfind(".")] if "." in name else ""
         rchanges = None
         ready_full = None
-        chan = base[: -len(ready_name)]  # VALID 名去掉 ready_name 的通道前缀
-        # 同 scope + READY 名以 ready_name 结尾 + **通道前缀一致**。
-        # 只用后缀匹配会跨通道误配（wvalid 的后缀是 valid，会匹配到
-        # awready —— 不同通道）。通道前缀一致才配对：awvalid/awready 的
-        # 通道前缀都是 "aw"，wvalid/wready 都是 "w"。
-        chan = base[: -len(ready_name)]
+        # VALID 名去掉 ready_name 后缀，得到「通道前缀」。旧实现这里写了两遍
+        # `chan = base[: -len(ready_name)]`（其中第二遍是死代码），而且 `base`
+        # 是大写（`name.split(".")[-1].upper()`），但候选信号的 base 又做了
+        # `.lower()` —— 于是大写前缀（`S_AXI_AWVALID`/`S_AXI_AWREADY`）永远配不上，
+        # 真实死锁被漏报（假阴性，实测确认）。统一转小写。
+        chan = base[: -len(ready_name)].lower()
         for cand, ch in by_name.items():
             cand_prefix = cand[: cand.rfind(".")] if "." in cand else ""
             cand_base = cand.split(".")[-1].lower()
@@ -316,14 +356,18 @@ def _find_handshake_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
                 high_start = None
         if high_start is None:
             continue
-        r_ever = any(is_r and ct_r >= high_start for ct_r, is_r in rchanges)
+        # 判据改为「high_start 时刻 READY 是低，且此后再没拉高过」。
+        # 只看「有没有 >= high_start 的 READY 跳变」会把常高 READY 误判死锁。
+        ready_now = _value_at(rchanges, high_start)
+        r_ever = ready_now or any(is_r and ct_r >= high_start for ct_r, is_r in rchanges)
         if not r_ever:
             deadlocks.append({
                 "valid_signal": name,
                 "valid_high_since": high_start,
                 "ready_signal": ready_full,
                 "window_end": max_t,
-                "note": "VALID 拉高后 READY 从未拉高 —— 握手死锁，通常指向 DUT 流控实现",
+                "note": ("VALID 拉高后 READY 从未拉高 —— 握手死锁，通常指向 DUT 流控实现"
+                         "（判定已考虑 high_start 时刻 READY 的当前态，常高 READY 不会误报）"),
             })
     return deadlocks
 
@@ -380,14 +424,16 @@ def _find_apb_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
                 high_start = None
         if high_start is None:
             continue
-        r_ever = any(is_r and ct_r >= high_start for ct_r, is_r in rchanges)
+        ready_now = _value_at(rchanges, high_start)
+        r_ever = ready_now or any(is_r and ct_r >= high_start for ct_r, is_r in rchanges)
         if not r_ever:
             deadlocks.append({
                 "valid_signal": name,
                 "valid_high_since": high_start,
                 "ready_signal": ready_full,
                 "window_end": max_t,
-                "note": "APB: PSEL 拉高后 PREADY 从未拉高 —— 握手死锁，从机永不应答",
+                "note": ("APB: PSEL 拉高后 PREADY 从未拉高 —— 握手死锁，从机永不应答"
+                         "（已考虑 high_start 时刻 PREADY 当前态，常高 PREADY 不误报）"),
             })
     return deadlocks
 
@@ -433,21 +479,29 @@ def _find_ahb_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
             for cand, ch in transitions.items():
                 if id_to_name.get(cand, "").split(".")[-1].lower() == "hready":
                     rchanges = ch
-                    ready_full = cand
+                    # cand 是 VCD id 符号（如 `!`），报告里应写**信号名**。
+                    # 旧实现 ready_full = cand 会把 id 符号当 ready 信号名输出。
+                    ready_full = id_to_name.get(cand, cand)
                     break
         if not rchanges:
             continue
 
-        # 找 HTRANS 变非 IDLE 且此后再无传输完成（HREADY 从未拉高）的窗口
+        # 找「最后一次进入非 IDLE 且此后 HREADY 从未拉高」的窗口。
+        # 旧实现只在 non_idle_start is None 时才赋值，且 **HTRANS 回到 IDLE(00)
+        # 时从不把它重置为 None** —— 与 docstring「要过滤掉 HTRANS 自身回到 IDLE
+        # 的情况」相反。实测一个「NONSEQ → 回 IDLE、传输正常完成」的设计被
+        # 误报成死锁（假阳性）。
         non_idle_start = None
         for ct, val in changes:
             v = val.strip().lstrip("b").lower()
             if v and v not in ("0", "00"):
-                if non_idle_start is None:
-                    non_idle_start = ct
+                non_idle_start = ct
+            else:
+                non_idle_start = None
         if non_idle_start is None:
             continue
-        r_ever = any(is_r and ct_r >= non_idle_start for ct_r, is_r in rchanges)
+        ready_now = _value_at(rchanges, non_idle_start)
+        r_ever = ready_now or any(is_r and ct_r >= non_idle_start for ct_r, is_r in rchanges)
         if not r_ever:
             deadlocks.append({
                 "valid_signal": name,

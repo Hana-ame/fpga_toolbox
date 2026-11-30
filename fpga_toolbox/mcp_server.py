@@ -37,6 +37,7 @@ import io
 import itertools
 import json
 import sys
+import threading
 from typing import Any, Callable, Dict, List, Optional, TextIO
 
 from . import __version__ as _pkg_version
@@ -91,6 +92,12 @@ class McpServer:
         # 长任务工具（run_sim/run_mutation/eda_campaign）跑几分钟时会经此给客户端
         # 发 notifications/progress，避免误判超时。
         self.emit: Optional[Callable[[Dict[str, Any]], None]] = None
+        # 串行化 sys.stdout 的「换出/换回」窗口。serve_http() 用
+        # ThreadingHTTPServer 共享**同一个** McpServer 实例，而 _call_tool 会改
+        # 进程全局 sys.stdout。旧实现无锁：后进入线程会把前一线程的 StringIO 当
+        # 成 real_stdout 存下，finally 再写回 —— 跨请求串流甚至永久破坏
+        # sys.stdout（实测两线程并发时后线程看到的是前者的 StringIO）。
+        self._stdout_lock = threading.Lock()
         # 每个 tools/call 分配一个唯一 progressToken（MCP 规范：客户端据此关联进度帧）。
         self._call_seq = itertools.count(1)
 
@@ -270,6 +277,7 @@ class McpServer:
         # 缓冲区：工具 print 的内容既不会污染协议流（客户端看不到），又能被
         # 捕获下来放进 out["_stdout_leak"] 供诊断（旧实现把它换到 stderr，
         # 导致 trap 永远空、leak 检测是死代码 —— 见下文 finally）。
+        self._stdout_lock.acquire()          # 必须覆盖「保存 real -> 换 trap -> 换回」
         real_stdout = sys.stdout
         trap = io.StringIO()
         result: Dict[str, Any]
@@ -288,6 +296,7 @@ class McpServer:
         finally:
             sys.stdout = real_stdout
             leaked = trap.getvalue()
+            self._stdout_lock.release()
 
         ok = bool(result.get("ok"))
         # 把完整 ToolResult 信封序列化进 text content：agent 需要看到
@@ -423,6 +432,40 @@ def serve_http(host: str = "127.0.0.1", port: int = 8815) -> int:
             if urlsplit(self.path).path != "/mcp":
                 self._send_json(404, {"error": "not found; POST to /mcp"})
                 return
+            # --- Cross-origin / DNS-rebinding guards (MCP Streamable HTTP) ---
+            # 「不发 CORS 头」**不足以**阻止跨站请求：浏览器对 `Content-Type:
+            # text/plain`、`application/x-www-form-urlencoded`、
+            # `multipart/form-data` 的 POST **不发 preflight**（所谓 simple
+            # request），网页可以用 `fetch(url, {mode:"no-cors"})` 直接打本机
+            # server 并让它执行 run_mutation / run_sim。强制要求
+            # application/json 会**逼出 CORS preflight**（application/json 是
+            # non-simple content type），preflight 没有 CORS 头就会被浏览器拦下。
+            # 同时校验 Origin / Host 防 DNS rebinding。
+            _ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if _ct != "application/json":
+                self._send_json(415, {
+                    "error": f"Content-Type must be application/json, got {_ct or '(none)'!r}. "
+                             "A browser 'simple request' (text/plain etc.) bypasses CORS "
+                             "preflight, so this server only accepts application/json.",
+                    "required_content_type": "application/json"})
+                return
+            _origin = self.headers.get("Origin")
+            if _origin:
+                _oh = urlsplit(_origin).hostname
+                # 本机 Agent 直连：Origin 缺省（非浏览器客户端）或同机 host 才放行
+                if _oh not in ("127.0.0.1", "localhost", "::1", host):
+                    self._send_json(403, {
+                        "error": f"Cross-origin Origin {_origin!r} rejected: this server "
+                                 f"serves the local machine only (allowed: 127.0.0.1, "
+                                 f"localhost, ::1)."})
+                    return
+            _host_hdr = urlsplit(f"//{self.headers.get('Host', '')}").hostname
+            if _host_hdr not in ("127.0.0.1", "localhost", "::1", host):
+                self._send_json(403, {
+                    "error": f"Host header {self.headers.get('Host', '')!r} rejected: "
+                             "possible DNS rebinding; this server serves "
+                             f"{host!r} only."})
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -431,15 +474,11 @@ def serve_http(host: str = "127.0.0.1", port: int = 8815) -> int:
                 self._send_json(400, {"error": "empty request body"})
                 return
             if length > _MAX_BODY_BYTES:
-                # 必须先把 oversized body 读掉（或至少关闭连接）再响应，否则客户端
-                # 还在写 body 而我们已回 413 + 关连接 -> 客户端 BrokenPipeError，
-                # 看不到 413。读并丢弃（有上限，不会无限吃内存）。
-                remaining = length
-                while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, 65536))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
+                # 旧实现「读并丢弃 oversized body」有个 DoS 窗口：客户端声明极大的
+                # Content-Length、却慢速发送时，`while remaining > 0` 会让这个工作
+                # 线程**无限阻塞**在读 socket 上（ThreadingHTTPServer 的线程数随之
+                # 被占满）。改成：标记连接关闭后**立即回 413，不再读 body**。
+                # HTTP/1.1 里客户端会按 Connection: close 终止发送，413 能及时送达。
                 self.close_connection = True
                 self._send_json(413, {"error": "request body too large",
                                       "limit_bytes": _MAX_BODY_BYTES})

@@ -92,7 +92,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "emit_testbench": {
         "fn": tool_emit_testbench,
-        "description": "Compile a validated contract into SV wrapper, SVA+bind checker, and cocotb testbench (with write/readback & stress profile). With `protocol` set, instead emit a self-checking SystemVerilog testbench + Verilator runner natively for apb/axi4/axi4_stream/ahb_lite/ddr3/ddr4/hbm/pcie (no spec_path needed).",
+        "description": "Compile a validated contract into SV wrapper, SVA+bind checker, and cocotb testbench (with write/readback & stress profile). With `protocol` set, instead emit a self-checking SystemVerilog testbench + Verilator runner natively for apb/axi4/axi4_stream/ahb_lite/ddr3/ddr4/ddr5/hbm/pcie/spi/ethernet/uart/i2c/wishbone (no spec_path needed).",
         "inputSchema": {
             "type": "object",
             "properties": {

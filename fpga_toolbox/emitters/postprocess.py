@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 from typing import List, Optional
 
@@ -133,11 +134,15 @@ def _emit_run_script(
                 mm = re.match(r"pcie_g(\d+)x(\d+)$", sname)
                 if mm:
                     flags = f" -GGEN={mm.group(1)} -GLANES={mm.group(2)}"
-            cases.append(f'  {sname}) run_one {sname} {top}{flags} "{rtl_abs}" "{tb_abs}" ;;')
+            cases.append(
+                f'  {sname}) run_one {sname} {top}{flags} '
+                f'{shlex.quote(str(rtl_abs))} {shlex.quote(str(tb_abs))} ;;')
         all_s = " ".join(names)
     else:
         all_s = proto
-        cases = [f'  {proto}) run_one {proto} {top} "{rtl_abs}" "{tb_abs}" ;;']
+        cases = [
+            f'  {proto}) run_one {proto} {top} '
+            f'{shlex.quote(str(rtl_abs))} {shlex.quote(str(tb_abs))} ;;']
     cases_s = "\n".join(cases)
 
     return f"""#!/usr/bin/env bash
@@ -253,15 +258,32 @@ def _emit_icarus_script(
         无需感知后端差异。
     """
     top = tb_abs.stem
-    names = list(pcie_suites or []) if proto == "pcie" else [proto]
+    if proto == "pcie":
+        # pcie 且 pcie_suites 为空时必须回退到 9 组合矩阵，否则 names 为空 ->
+        # `all)` 分支空循环、脚本 exit 0 却**一个仿真都没跑**（静默假通过）。
+        # 与 _emit_run_script 的回退口径保持一致。
+        names = list(pcie_suites or [])
+        if not names:
+            names = [f"pcie_g{g}x{n}" for g in _PCIE_GENS for n in _PCIE_LANES]
+    else:
+        names = [proto]
     cases: List[str] = []
     for sname in names:
         flags = ""
         if proto == "pcie" and pcie_matrix:
             mm = re.match(r"pcie_g(\d+)x(\d+)$", sname)
             if mm:
-                flags = f" -GGEN={mm.group(1)} -GLANES={mm.group(2)}"
-        cases.append(f'  {sname}) run_one {sname} {top} "{rtl_abs}" "{tb_abs}"{flags} ;;')
+                # iverilog 用 `-P<top>.<param>=<val>` 覆盖 parameter；`-G<param>=`
+                # 是 **Verilator** 语法，iverilog 会直接报
+                # `invalid option -- 'G'` 并 exit 1（实测确认），整条脚本必然失败。
+                flags = (f" -P{top}.GEN={mm.group(1)}"
+                         f" -P{top}.LANES={mm.group(2)}")
+        # 路径用 shlex.quote 而不是双引号：双引号内 `$`、反引号、`\` 仍会被 bash
+        # 展开。实测路径 `/tmp/a$b"x` 生成 `"/tmp/a$b"x/dut.sv"`，`$b` 会被展开
+        # （bash 注入面）。shlex.quote 产出单引号安全形式。
+        cases.append(
+            f'  {sname}) run_one {sname} {top} '
+            f'{shlex.quote(str(rtl_abs))} {shlex.quote(str(tb_abs))}{flags} ;;')
     cases_s = "\n".join(cases)
     all_s = " ".join(names)
 

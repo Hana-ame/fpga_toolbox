@@ -1889,8 +1889,14 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         elif d_domain == clk:
             continue
         depth = _sync_chain_depth(f.get("q", ""), clk)
-        # depth >= 2 => 存在同域打拍级，属经典 2 级同步器形态（安全）
-        synchronized = depth >= 2
+        # depth >= 2 => 存在同域打拍级，形态上像 2 级同步器。**但**若跨域信号是经
+        # 组合逻辑中转后才进同步器第一级（本 FF 的 D 不是源寄存器 Q，而是 mux/and/
+        # or 的输出），组合毛刺会被直接采进第一级 —— 这类「组合逻辑在同步器之前」
+        # 依然是高危 CDC 缺陷，不能因 depth>=2 就降级为 LOW。
+        # 用「D 是否本 FF 原生的 d（== d_domain 非空分支）」区分：走组合回溯得到的
+        # crossing 记 comb_passthrough=True。
+        comb_passthrough = (f.get("d_domain") or "") == ""
+        synchronized = depth >= 2 and not comb_passthrough
         crossings.append({
             "dff": f.get("q", ""),
             "dest_clk": clk,
@@ -1900,6 +1906,12 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
             "synchronized": synchronized,
             "risk": "LOW" if synchronized else "HIGH",
         })
+        if comb_passthrough and depth >= 2:
+            # 明确告知「为什么 depth>=2 仍判 HIGH」，否则调用方会以为这是误报。
+            crossings[-1]["note"] = (
+                "combinational logic precedes the first synchronizer stage "
+                "(glitch hazard): the crossing reaches the first flop through a "
+                "mux/and/or output, so the 2-stage chain depth does NOT make it safe.")
 
     clocks = sorted(set(domain.values()))
 

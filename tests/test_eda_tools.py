@@ -748,6 +748,10 @@ def main() -> int:
     test_detect_cdc_mixed_real_design()
     test_slang_mutation_targets_cst_walk()
     test_emit_testbench_iverilog_full_pass()
+    test_emit_icarus_script_pcie_params_and_path_quoting()
+    test_copy_sandbox_same_dir_include_not_false_positive()
+    test_suggest_mutations_skips_comments_and_strings()
+    test_detect_cdc_comb_before_sync_not_downgraded()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
@@ -789,6 +793,198 @@ def test_run_yosys_lint_live() -> None:
         # RTL 文件不存在 -> 结构化报错
         r3 = call_tool("run_yosys_lint", {"rtl_file": str(Path(td) / "nope.sv")})
         assert r3["ok"] is False, r3
+
+
+def test_emit_icarus_script_pcie_params_and_path_quoting() -> None:
+    """零 EDA 可验证：_emit_icarus_script 的三处缺陷。
+
+    1. pcie 用 `-P<top>.GEN=` 而不是 `-GGEN=`：`-G<param>=` 是 **Verilator**
+       语法，iverilog 直接报 `invalid option -- 'G'` 并 exit 1（实测确认），
+       整条脚本必然失败。
+    2. pcie 且 pcie_suites 为空时必须回退到 9 组合矩阵：旧实现 names 变空列表，
+       `all)` 分支空循环、exit 0 却一个仿真都没跑（静默假通过）。
+    3. rtl_abs/tb_abs 必须用 shlex.quote：双引号内 `$`、反引号仍会被 bash 展开，
+       路径 `/tmp/a$b"x` 会生成 `"/tmp/a$b"x/dut.sv"` 造成注入面。
+    """
+    import sys as _sys
+    from pathlib import Path as _P
+    from fpga_toolbox.emitters import postprocess as pp
+
+    # --- 1) -P (iverilog) not -G (verilator) ---
+    script = pp._emit_icarus_script(
+        proto="pcie", mod="tb",
+        rtl_abs=_P("/tmp/p/dut.sv"), tb_abs=_P("/tmp/p/tb.sv"),
+        pcie_suites=["pcie_g4x16"], pcie_matrix=True)
+    case_lines = [ln.strip() for ln in script.splitlines() if "run_one pcie_g4x16" in ln]
+    assert case_lines, "pcie suite case not emitted"
+    assert "-Pt b.GEN" not in script and "-Pt b.LANES" not in script
+    assert "-Ptb.GEN=4" in script and "-Ptb.LANES=16" in script, \
+        "iverilog script must use -P<top>.GEN/LANES (not Verilator's -G)"
+    assert "-GGEN=" not in script and "-GLANES=" not in script, \
+        "-G is Verilator syntax and makes iverilog exit 1"
+
+    # --- 2) empty pcie suites -> fall back to the 9-combo matrix ---
+    script2 = pp._emit_icarus_script(
+        proto="pcie", mod="tb",
+        rtl_abs=_P("/tmp/p/dut.sv"), tb_abs=_P("/tmp/p/tb.sv"),
+        pcie_suites=None, pcie_matrix=True)
+    suites = [ln for ln in script2.splitlines() if "run_one pcie_g" in ln]
+    assert len(suites) == 9, (
+        f"empty pcie_suites must fall back to the 9-combo matrix (was an empty "
+        f"loop that exited 0 having run nothing); got {len(suites)}")
+
+    # --- 3) paths must be shlex-quoted (bash injection surface) ---
+    script3 = pp._emit_icarus_script(
+        proto="uart", mod="tb",
+        rtl_abs=_P('/tmp/a$b"x/dut.sv'), tb_abs=_P('/tmp/y tb/tb.sv'))
+    case3 = [ln for ln in script3.splitlines() if "run_one uart" in ln][0]
+    # shlex.quote 单引号包裹：'/tmp/a$b"x/dut.sv'
+    assert case3.count("'") >= 2 and "/tmp/a$b" in case3, (
+        f"rtl path must be shlex-quoted so $ and quotes are inert; got {case3!r}")
+    assert "'/tmp/y tb/tb.sv'" in case3, (
+        f"a path with a space must be quoted; got {case3!r}")
+    # and crucially: the raw unescaped form (double-quoted $) must NOT appear
+    assert '"/tmp/a$b' not in case3, case3
+
+
+def test_copy_sandbox_same_dir_include_not_false_positive() -> None:
+    """copy_sandbox 的 include 完整性检查不得对同目录相对 include 误报。
+
+    `staged` 存的是**相对布局**路径（`rtl/sub/defs.svh`），而 include 指令里是
+    裸名 `defs.svh`。旧判据 `inc in staged` 只对根目录裸 include 成立，于是
+    「top.sv 与 defs.svh 同处 rtl/sub 且两者都已 staged」的常见布局被误报
+    「exists in project but not staged」。同时真正的缺失仍必须报（不引入假阴性）。
+    """
+    import tempfile
+    from fpga_toolbox.registry import call_tool
+    with tempfile.TemporaryDirectory() as td:
+        proj = Path(td)
+        (proj / "rtl" / "sub").mkdir(parents=True)
+        (proj / "rtl" / "sub" / "top.sv").write_text(
+            '`include "defs.svh"\nmodule top; endmodule\n', encoding="utf-8")
+        (proj / "rtl" / "sub" / "defs.svh").write_text("// header\n", encoding="utf-8")
+        r = call_tool("copy_sandbox", {
+            "project_root": str(proj),
+            "relative_files": ["rtl/sub/top.sv", "rtl/sub/defs.svh"],
+            "sandbox_dir": str(proj / "sb")})
+        assert r["ok"], r.get("error")
+        assert r["data"].get("include_warnings") in (None, []), (
+            "a same-dir include whose header IS staged must not be reported as "
+            f"missing: {r['data'].get('include_warnings')}")
+
+    # true-missing still reported (no false negative introduced)
+    with tempfile.TemporaryDirectory() as td:
+        proj = Path(td)
+        (proj / "rtl").mkdir(parents=True)
+        (proj / "rtl" / "top.sv").write_text(
+            '`include "ghost.svh"\nmodule top; endmodule\n', encoding="utf-8")
+        (proj / "rtl" / "ghost.svh").write_text("// exists in project, NOT staged\n",
+                                                 encoding="utf-8")
+        r = call_tool("copy_sandbox", {
+            "project_root": str(proj),
+            "relative_files": ["rtl/top.sv"],
+            "sandbox_dir": str(proj / "sb")})
+        assert r["data"].get("include_warnings"), (
+            "a header that exists in the project but is NOT staged must still warn: "
+            f"{r['data'].get('include_warnings')}")
+
+
+def test_suggest_mutations_skips_comments_and_strings() -> None:
+    """suggest_mutations 不得变异注释/字符串，且覆盖率过滤不得提前截断。
+
+    两个缺陷：
+      * 算子正则扫原始 src，命中 `// ... == ...` 注释和 `"a == b"` 字符串 -> 等价
+        变异体（编译运行均通过）占满 max_per_op 预算并**人为拉低 mutation_score**；
+      * `count += 1`/`mid += 1` 在 covered_lines 过滤**之前**执行，若前 max_per_op
+        个随机匹配都落在未覆盖行，count 达上限直接 break，该算子产出 0 个变异。
+    """
+    import tempfile
+    from fpga_toolbox.suggest_mutations import _suggest_from_source
+    src = (
+        "module m(input logic a,b, output logic y);\n"
+        "  // this comment has a == b inside it\n"
+        '  localparam string MSG = "a == b";\n'
+        "  assign y = a == b;\n"
+        "endmodule\n")
+    muts = _suggest_from_source(src, "m.sv", seed=1, max_per_op=20)
+    assert muts, "expected at least the real-code mutation on line 4"
+    for m in muts:
+        assert "comment" not in m["old"] and "MSG" not in m["old"], (
+            f"must not mutate comments/strings (equivalent mutant that only lowers "
+            f"mutation score): {m['desc']} old={m['old']!r}")
+    # the real code line must be captured
+    assert any("(line 4)" in m["desc"] for m in muts), (
+        f"the real-code `==` on line 4 must be mutated; got "
+        f"{[m['desc'] for m in muts]}")
+
+    # coverage filter must run BEFORE the budget counter
+    with tempfile.TemporaryDirectory() as td:
+        from fpga_toolbox.coverage_gate import extract_covered_lines
+        rtl = Path(td) / "m.sv"
+        body = "\n".join(f"  assign eq{i} = (a == b);" for i in range(1, 31))
+        rtl.write_text(
+            "module m(input logic a,b, output logic y);\n" + body +
+            "\n  assign target = (a == b);\nendmodule\n", encoding="utf-8")
+        # only line 32 (the target line) is covered
+        cov = Path(td) / "coverage.dat"
+        cov.write_text(f"# SystemC::Coverage\nC '\x01f\x02{rtl}\x01l\x0232"
+                       "\x01p\x02v_line\x02' 1\n", encoding="utf-8")
+        covered = extract_covered_lines(str(cov)).get(str(rtl), set())
+        assert covered == {32}, covered
+        muts2 = _suggest_from_source(rtl.read_text(encoding="utf-8"), str(rtl),
+                                     seed=1, max_per_op=2,
+                                     covered_lines=covered, only_ops={"eq_neq"})
+        assert muts2, (
+            "with only line 32 covered, the eq_neq budget must NOT be burned on "
+            f"uncovered lines (old code yielded 0 mutations); got {muts2}")
+        assert any("(line 32)" in m["desc"] for m in muts2), (
+            f"the surviving mutation must be on the COVERED line; got "
+            f"{[m['desc'] for m in muts2]}")
+
+
+def test_detect_cdc_comb_before_sync_not_downgraded() -> None:
+    """CDC：组合逻辑在同步器第一级之前时不得因 depth>=2 降级为 LOW。
+
+    经 mux/and/or 中转的跨域信号，组合毛刺会被直接采进同步器第一级 —— 这类
+    「组合逻辑先于跨时钟域采样」仍是高危缺陷。旧实现只看 `_sync_chain_depth >= 2`
+    就标 synchronized=True, risk=LOW。
+    """
+    import shutil
+    import tempfile
+    if not shutil.which("yosys"):
+        # detect_cdc 走 Yosys write_rtlil，无 Yosys 无法产生 RTLIL；零 EDA 环境
+        # 下直接跳过（否则会在 Layer 4 覆盖率跑测试时崩溃，而不是安全跳过）。
+        print("  (skipped: yosys not installed)")
+        return
+    with tempfile.TemporaryDirectory() as _td:
+        tmp = Path(_td)
+        _run_comb_before_sync(tmp)
+
+
+def _run_comb_before_sync(tmp: Path) -> None:
+    rtl = tmp / "cdc_mux.sv"
+    rtl.write_text(
+        "module dut(input logic clk_a, clk_b, rst_n, sel, en, d_in, output logic d_out);\n"
+        "  logic src_q;\n"
+        "  always_ff @(posedge clk_a or negedge rst_n)\n"
+        "    if (!rst_n) src_q <= 1'b0; else src_q <= d_in;\n"
+        "  wire muxed = sel ? src_q : 1'b0;\n"
+        "  logic s1, s2;\n"
+        "  always_ff @(posedge clk_b or negedge rst_n) begin\n"
+        "    if (!rst_n) begin s1 <= 1'b0; s2 <= 1'b0; end\n"
+        "    else begin s1 <= muxed; s2 <= s1; end\n"
+        "  end\n"
+        "  assign d_out = s2;\n"
+        "endmodule\n", encoding="utf-8")
+    r = call_tool("detect_cdc", {"rtl_file": str(rtl), "top": "dut"})
+    xs = [c for c in (r.get("data") or {}).get("crossings", [])
+          if c.get("source_reg") == "src_q"]
+    assert xs, f"expected a src_q(clk_a)->s1(clk_b) crossing; got {r.get('data')}"
+    c = xs[0]
+    assert c["risk"] == "HIGH", (
+        "a crossing whose signal reaches the first sync stage THROUGH combinational "
+        "logic must stay HIGH (glitch hazard), not be downgraded to LOW just because "
+        f"the chain depth is 2: {c}")
 
 
 def test_detect_cdc_cross_domain_sampling() -> None:

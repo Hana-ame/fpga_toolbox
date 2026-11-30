@@ -322,10 +322,30 @@ def test_detect_format_vcd_gz_not_dead_branch():
 
 
 def test_ahb_lite_deadlock_detected(tmp_path):
-    """v0.7.8: AHB-Lite 死锁检测 —— HTRANS 非 IDLE 而 HREADY 从未拉高。"""
+    """AHB-Lite 死锁检测：真死锁要报，非死锁不能误报。
+
+    旧实现两个 bug 互相叠加，而这个测试**固化了它们**（报出来的正是错的）：
+
+      1. `non_idle_start` 在 HTRANS 回到 IDLE 时从不重置为 None（与 docstring
+         所述行为相反），导致「短暂传输后回 IDLE、传输正常完成」仍被判死锁；
+      2. 兜底分支 `ready_full = cand` 把 **VCD id 符号**（如 `'#'`）而非信号名
+         `id_to_name[cand]` 写进报告 —— 旧测试的失败输出里 `ready_signal='#'`
+         正是这个 bug 的现场证据。
+
+    本测试用例的 VCD 里 HREADY 只在 t=0 有一条 `1#`（dumpvars 初始值），此后
+    再无跳变 —— 即 HREADY **全程保持高**。t=20 的 NONSEQ 传输在 HREADY=1 下
+    立即完成，**不是死锁**。旧代码只因「HREADY 在 non_idle_start 之后没有新
+    跳变」就误报（它的当前态明明是高）。
+
+    故拆成两个真用例：
+      * held-high HREADY -> 不得报死锁（假阳性回归）；
+      * HREADY 起始为低且从未拉高 -> 必须报死锁（真死锁回归）。
+    """
     from fpga_toolbox.waveform_diag import diagnose_waveform
-    vcd = tmp_path / "ahb.vcd"
-    vcd.write_text(
+
+    # --- 场景 A：HREADY 全程保持高 -> 不是死锁 ---
+    vcd_a = tmp_path / "ahb_ok.vcd"
+    vcd_a.write_text(
         "$scope module tb $end\n"
         "$var wire 1 ! HCLK $end\n"
         "$var wire 2 \" HTRANS $end\n"
@@ -333,10 +353,37 @@ def test_ahb_lite_deadlock_detected(tmp_path):
         "$upscope $end\n$enddefinitions $end\n$dumpvars\n"
         "1!\nb00 \"\n1#\n$end\n"
         "#10 0!\n#20 1!\nb10 \"\n#30 0!\n#40 1!\n", encoding="utf-8")
-    r = diagnose_waveform(str(vcd))
-    dl = r["data"]["handshake_deadlocks"]["windows"]
-    ahb = [d for d in dl if "AHB" in d.get("note", "")]
-    assert ahb, f"expected AHB deadlock, got {[d['note'] for d in dl]}"
+    r_a = diagnose_waveform(str(vcd_a))
+    dl_a = r_a["data"]["handshake_deadlocks"]["windows"]
+    ahb_a = [d for d in dl_a if "AHB" in d.get("note", "")]
+    assert not ahb_a, (
+        "HREADY is held HIGH throughout, so the t=20 NONSEQ transfer completes "
+        f"immediately -- NOT a deadlock. Old code mis-reported it because "
+        f"non_idle_start was never reset to None on return-to-IDLE and it keyed "
+        f"READY by the VCD id symbol. Got: {[d.get('ready_signal') for d in ahb_a]}")
+
+    # --- 场景 B：HREADY 起始为低且从未拉高 -> 必须报死锁 ---
+    vcd_b = tmp_path / "ahb_dead.vcd"
+    vcd_b.write_text(
+        "$scope module tb $end\n"
+        "$var wire 1 ! HCLK $end\n"
+        "$var wire 2 \" HTRANS $end\n"
+        "$var wire 1 # HREADY $end\n"
+        "$upscope $end\n$enddefinitions $end\n$dumpvars\n"
+        "1!\nb00 \"\n0#\n$end\n"
+        "#20 1!\nb10 \"\n", encoding="utf-8")
+    r_b = diagnose_waveform(str(vcd_b))
+    dl_b = r_b["data"]["handshake_deadlocks"]["windows"]
+    ahb_b = [d for d in dl_b if "AHB" in d.get("note", "")]
+    assert ahb_b, f"expected a real AHB deadlock, got {[d.get('note') for d in dl_b]}"
+    # 报告里的 READY 必须是**信号名**，不能是 VCD id 符号（如 '#')
+    for d in ahb_b:
+        assert not (len(d["ready_signal"]) == 1 and not d["ready_signal"].isalnum()), \
+            f"ready_signal must be a signal name, got the VCD id symbol {d['ready_signal']!r}"
+        # RTL 里的信号名本身就是大写 HREADY，报原名是对的；只要求它确实指向
+        # HREADY（而不是 VCD id 符号或别的信号）。
+        assert d["ready_signal"].split(".")[-1].lower() == "hready", \
+            f"ready_signal should name the HREADY signal, got {d['ready_signal']!r}"
 
 
 def test_reset_window_detected(tmp_path):
@@ -398,6 +445,144 @@ def test_signal_slice_markdown_ascii(tmp_path):
     assert sl["signals_missing"] == []
     assert "### 波形切片" in sl["markdown"]
     assert "`clk`" in sl["markdown"]
+
+
+
+
+def _gen_vcd(tmp_path, body: str, sigs: str) -> Path:
+    """写一个最小合法 VCD（含 $dumpvars 初始值），供死锁/stuck 用例复用。"""
+    vcd = tmp_path / "w.vcd"
+    vcd.write_text(
+        "$date\n t\n$end\n$timescale 1ns $end\n"
+        f"$scope module tb $end\n{sigs}$upscope $end\n"
+        "$enddefinitions $end\n" + body, encoding="utf-8")
+    return vcd
+
+
+def test_stuck_signals_detects_never_toggling_signal(tmp_path):
+    """stuck_signals 必须能检出「初始化后从未翻转」的信号。
+
+    三个叠加 bug 曾让 stuck_signals **永久返回 0**：
+      1. toggles 把 t=0 的 $dumpvars 初始赋值也计为一次跳变 -> 从未变化的信号
+         cnt==1，而判据是 cnt==0，两者永不相交（假阴性）；
+      2. waveform_diag 用 scan["prev_value"] 取值，但 _scan() 从不返回该键 ->
+         一旦 cnt==0 命中就是 KeyError（死代码 + 潜伏崩溃）；
+      3. stuck 的 signals 过滤用层次全名比 basename，永远 False。
+    """
+    from fpga_toolbox.registry import call_tool
+    sigs = ("$var wire 1 ! clk $end\n"
+            "$var wire 1 \" never_toggles $end\n"
+            "$var wire 1 # toggler $end\n")
+    body = ("#0\n$dumpvars\n0!\n1\"\n0#\n$end\n"
+            "#5\n1!\n#10\n0!\n#15\n1#\n#20\n0!\n#25\n0#\n#30\n1!\n#35\n1#\n")
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    d = (call_tool("diagnose_waveform", {"waveform_path": str(vcd),
+                                        "signals": ["never_toggles"]}).get("data") or {})
+    stuck = d.get("stuck_signals") or {}
+    names = [x["signal"] for x in stuck.get("signals", [])]
+    assert any("never_toggles" in n for n in names), (
+        f"a signal declared 1 and never toggled must be reported as stuck; "
+        f"got count={stuck.get('count')} signals={names}")
+    # the reported value must come from scan["prev_value"] (would KeyError before fix 2)
+    ent = [x for x in stuck["signals"] if "never_toggles" in x["signal"]][0]
+    assert ent.get("value") is not None, ent
+
+
+def test_handshake_deadlock_always_ready_not_false_positive(tmp_path):
+    """常高 READY（always-ready slave）不得被误报成握手死锁。
+
+    VCD 只在值变化时写一行。一个 t=0 拉高后**一直保持**的 TREADY/PREADY/HREADY，
+    在 VALID 拉高（t=20）时不会产生新记录；旧判据
+    `any(is_r and ct_r >= high_start)` 找不到 >= high_start 的跳变就误判死锁。
+    """
+    from fpga_toolbox.waveform_scan import _scan, _find_handshake_deadlocks
+    sigs = ("$var wire 1 ! awvalid $end\n"
+            "$var wire 1 \" awready $end\n")
+    # awready 拉高一次后永久保持高；awvalid 在 t=20 才拉高
+    body = ("#0\n$dumpvars\n0!\n0\"\n$end\n#5\n1\"\n#20\n1!\n")
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    scan = _scan(vcd, None, None)
+    dl = _find_handshake_deadlocks(scan)
+    assert dl == [], (
+        "an always-high READY must NOT be reported as a deadlock; got "
+        f"{[(d['valid_signal'], d['ready_signal']) for d in dl]}")
+
+
+def test_handshake_deadlock_real_case_still_detected(tmp_path):
+    """真死锁（VALID 拉高、READY 一直为低）必须仍被检出（不因上面的修复漏掉）。"""
+    from fpga_toolbox.waveform_scan import _scan, _find_handshake_deadlocks
+    sigs = ("$var wire 1 ! awvalid $end\n"
+            "$var wire 1 \" awready $end\n")
+    # awready 起始为低且从未拉高 -> 真死锁
+    body = ("#0\n$dumpvars\n0!\n0\"\n$end\n#20\n1!\n")
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    scan = _scan(vcd, None, None)
+    dl = _find_handshake_deadlocks(scan)
+    assert len(dl) == 1, (
+        f"a VALID high with a never-high READY IS a deadlock and must be reported; "
+        f"got {[(d['valid_signal'], d['ready_signal']) for d in dl]}")
+
+
+def test_handshake_deadlock_uppercase_prefix_not_missed(tmp_path):
+    """大写前缀信号（S_AXI_AWVALID/S_AXI_AWREADY）的死锁不得漏报。
+
+    旧实现的通道前缀 `chan` 没转小写（且重复赋值两次），而候选信号做了
+    `.lower()`，导致大写前缀对永远配不上、真实死锁漏报。
+    """
+    from fpga_toolbox.waveform_scan import _scan, _find_handshake_deadlocks
+    sigs = ("$var wire 1 ! S_AXI_AWVALID $end\n"
+            "$var wire 1 \" S_AXI_AWREADY $end\n")
+    body = ("#0\n$dumpvars\n0!\n0\"\n$end\n#20\n1!\n")
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    scan = _scan(vcd, None, None)
+    dl = _find_handshake_deadlocks(scan)
+    assert len(dl) == 1, (
+        "an uppercase-prefix VALID/READY deadlock must be detected; got "
+        f"{[(d['valid_signal'], d['ready_signal']) for d in dl]}")
+    assert dl[0]["ready_signal"].endswith("S_AXI_AWREADY"), dl[0]
+
+
+def test_ahb_non_idle_then_idle_not_deadlock(tmp_path):
+    """HTRANS 回到 IDLE 时 non_idle_start 必须重置，否则短暂传输被误报死锁。
+
+    旧实现在 non_idle_start is None 时才赋值，HTRANS 回 IDLE(00) 从不重置，
+    与 docstring「过滤掉 HTRANS 自身回到 IDLE 的情况」相反。实测
+    「NONSEQ -> 回 IDLE、传输正常完成」被误报死锁。
+    """
+    from fpga_toolbox.waveform_scan import _scan, _find_ahb_deadlocks
+    sigs = ("$var wire 1 ! HCLK $end\n"
+            "$var wire 2 \" HTRANS $end\n"
+            "$var wire 1 # HREADY $end\n")
+    # HREADY 在 t=0 拉高后保持；HTRANS t=10 NONSEQ、t=20 回 IDLE（传输完成）
+    body = ("#0\n$dumpvars\n0!\n1#\n$end\n"
+            "#10\nb10 \"\n#20\nb00 \"\n")
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    scan = _scan(vcd, None, None)
+    dl = _find_ahb_deadlocks(scan)
+    assert dl == [], (
+        "HTRANS that returned to IDLE with HREADY already high is NOT a deadlock; "
+        f"got {[(d['valid_signal'], d['ready_signal']) for d in dl]}")
+
+
+def test_ahb_real_deadlock_reports_signal_name_not_vcd_id(tmp_path):
+    """AHB 死锁报告里的 ready_signal 必须是信号名，不能是 VCD id 符号。
+
+    旧兜底分支 `ready_full = cand` 写入的是 transitions 的键（VCD id，如 `'#'`），
+    不是 id_to_name[cand]。
+    """
+    from fpga_toolbox.waveform_scan import _scan, _find_ahb_deadlocks
+    sigs = ("$var wire 1 ! HCLK $end\n"
+            "$var wire 2 \" HTRANS $end\n"
+            "$var wire 1 # HREADY $end\n")
+    # HREADY 起始为低且从未拉高 -> 真死锁；且 HREADY 不在同 scope（触发兜底分支）
+    body = ("#0\n$dumpvars\n0!\n0#\n$end\n#20\nb10 \"\n")
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    scan = _scan(vcd, None, None)
+    dl = _find_ahb_deadlocks(scan)
+    assert len(dl) == 1, f"expected a real AHB deadlock; got {dl}"
+    rs = dl[0]["ready_signal"]
+    assert rs.split(".")[-1].lower() == "hready", (
+        f"ready_signal must name the HREADY signal, not the VCD id symbol; got {rs!r}")
 
 
 def test_coverage_gate_pass_and_fail(tmp_path):

@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .core.types import err_result, ok_result
 from .waveform_scan import (
@@ -118,8 +118,16 @@ def diagnose_waveform(
     stuck = []
     for idc, cnt in scan["toggles"].items():
         name = scan["id_to_name"].get(idc)
-        if cnt == 0 and (signals is None or name in (signals or [])):
-            stuck.append({"signal": name, "value": scan["prev_value"].get(idc)})
+        if cnt != 0:
+            continue
+        if signals:
+            # `signals` 参数是 basename（如 `never_toggles`），而 `name` 是层次
+            # 全名（`tb.never_toggles`）。旧实现 `name in signals` 用全名比
+            # basename，永远为 False —— 即使信号 cnt==0 也会被这条过滤吞掉，
+            # stuck 依旧全空（假阴性）。改为 case-insensitive basename 匹配。
+            if name.split(".")[-1].lower() not in {x.lower() for x in signals}:
+                continue
+        stuck.append({"signal": name, "value": scan["prev_value"].get(idc)})
 
     # ---- 结论 3：握手死锁（VALID 拉高后 READY 从未拉高 / AHB-Lite HTRANS 非_idle 而 HREADY 低）----
     deadlocks = (_find_handshake_deadlocks(scan) + _find_apb_deadlocks(scan)
