@@ -883,6 +883,81 @@ def test_review_fixes_registry_parser_and_types() -> None:
     for n, exp_v in ((0, 0), (1, 0), (2, 1), (3, 2), (4, 2), (8, 3), (9, 4), (16, 4), (17, 5)):
         assert eval_int_expr(f"$clog2({n})", {}) == exp_v, (n, eval_int_expr(f"$clog2({n})", {}))
 
+def test_line_numbers_are_identical_across_lf_crlf_and_cr() -> None:
+    """Line numbers must not depend on the newline convention of the source file.
+
+    The tokenizer used to treat `\r` as ordinary whitespace (`WS` class was
+    `[ \t\r]+`) and only `\n` as `NL`.  That made **CR-only** files (classic
+    Mac line endings) report every token on line 1, while consumers such as
+    `repo_indexer._module_body` slice the source with `str.splitlines()` -- and
+    `splitlines()` *does* split on a lone `\r`.  The two disagreeing definitions
+    of "newline" meant a CR-only repository got the WRONG module source body:
+    measured before the fix, `_module_body("mid", src)` and
+    `_module_body("leaf", src)` both returned `module top;` for a CR-only file.
+
+    `_module_body` exists precisely to stop `include`-expanded modules from
+    inheriting the including file's instantiations, so returning the wrong body
+    silently mis-attributes instantiations.
+
+    The fix matches `\r\n | \n | \r` as one `NL` (and drops `\r` from `WS`
+    so CRLF is not consumed as blank space before `NL` can see it).
+    """
+    print("coverage: line numbers identical across LF / CRLF / CR")
+    from fpga_toolbox.core.lexer import sv_tokenize
+    from fpga_toolbox.repo_indexer import _module_body
+
+    base = (
+        "module m;\n"
+        "  assign a = b;\n"
+        "  assign c = d;\n"
+        "endmodule\n"
+    )
+    expected = [(t.value, t.line) for t in sv_tokenize(base)]
+    assert [ln for _, ln in expected] == [1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4], expected
+
+    for tag, src in (
+        ("crlf", base.replace("\n", "\r\n")),
+        # lone CR = classic Mac; this is the case that used to collapse to line 1
+        ("cr", base.replace("\n", "\r")),
+        ("mixed", "module m;\r\n assign a=b;\r assign c=d;\nendmodule\n"),
+    ):
+        got = [(t.value, t.line) for t in sv_tokenize(src)]
+        assert [v for v, _ in got] == [v for v, _ in expected], (tag, got)
+        assert [ln for _, ln in got] == [ln for _, ln in expected], (
+            f"{tag}: line numbers differ from LF baseline: "
+            f"{[ln for _, ln in got]} != {[ln for _, ln in expected]}"
+        )
+
+    # end-to-end payoff: module body extraction must be newline-agnostic
+    multi = (
+        "module top;\n"
+        "  mid u_mid ();\n"
+        "endmodule\n"
+        "\n"
+        "module mid;\n"
+        "  leaf u_leaf ();\n"
+        "endmodule\n"
+        "\n"
+        "module leaf;\n"
+        "endmodule\n"
+    )
+    want = {
+        "top": "module top;\n  mid u_mid ();\nendmodule",
+        "mid": "module mid;\n  leaf u_leaf ();\nendmodule",
+        "leaf": "module leaf;\nendmodule",
+    }
+    for tag, src in (
+        ("lf", multi),
+        ("crlf", multi.replace("\n", "\r\n")),
+        ("cr", multi.replace("\n", "\r")),
+    ):
+        for name, expected_body in want.items():
+            got_body = _module_body(name, src)
+            # normalise the newline convention back for comparison only
+            norm = got_body.replace("\r\n", "\n").replace("\r", "\n").strip()
+            assert norm == expected_body, (tag, name, norm, expected_body)
+
+
 def test_power_on_reset_names_detected() -> None:
     """Defect 112: `por_n` 这类 power-on-reset 端口名不被识别为复位。
 
@@ -966,6 +1041,7 @@ def main() -> int:
     test_cross_backend_enrichment_runs_without_slang()
     test_parser_backend_enum_is_enforced()
     test_review_fixes_registry_parser_and_types()
+    test_line_numbers_are_identical_across_lf_crlf_and_cr()
     test_power_on_reset_names_detected()
     print("ALL test_sv_parser_coverage.py TESTS PASSED")
     return 0

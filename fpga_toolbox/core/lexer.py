@@ -43,8 +43,8 @@ class SVModuleAST:
 
 _TOKEN_RE = re.compile(
     r"""
-    (?P<WS>[ \t\r]+)
-  | (?P<NL>\n)
+    (?P<WS>[ \t]+)
+  | (?P<NL>\r\n|\n|\r)
   | (?P<IDENT>\$?[A-Za-z_][A-Za-z0-9_$]*)
   | (?P<NUMBER>[0-9]+'[sS]?[bBdDhHoO][0-9a-fA-FxXzZ_]+|[0-9][0-9_]*)
   | (?P<SYM><<|>>|<=|>=|==|!=|&&|\|\||\*\*|\+\+|--|[#()\[\],;=:\+\-\*/<>\{\}\.\?@!~&|\^])
