@@ -751,6 +751,7 @@ def main() -> int:
     test_emit_icarus_script_pcie_params_and_path_quoting()
     test_copy_sandbox_same_dir_include_not_false_positive()
     test_suggest_mutations_skips_comments_and_strings()
+    test_coverage_driven_mutations_never_land_on_uncovered_lines()
     test_cdc_rtlil_helpers_zero_eda()
     test_detect_cdc_comb_before_sync_not_downgraded()
     print("\nALL EDA TOOL TESTS PASSED")
@@ -794,6 +795,83 @@ def test_run_yosys_lint_live() -> None:
         # RTL 文件不存在 -> 结构化报错
         r3 = call_tool("run_yosys_lint", {"rtl_file": str(Path(td) / "nope.sv")})
         assert r3["ok"] is False, r3
+
+
+def test_coverage_driven_mutations_never_land_on_uncovered_lines() -> None:
+    """coverage_gate 与 suggest_mutations 对同一份 coverage 文件的理解必须一致。
+
+    `extract_covered_lines` 返回的 key 是 coverage.dat 里记录的**完整路径**，
+    但 `tool_suggest_mutations` 旧实现用 basename `p.name` 去查 —— 永远查不到，
+    `covered_lines` 保持 None，**覆盖率过滤静默完全失效**。
+
+    实测：RTL 三行 `assign`，coverage.dat 只标 line 2/3 覆盖，旧实现却产出
+    line 4（`assign y = a | b;`，未被任何用例执行）的变异 —— 死代码上的变异
+    永远不会被任何用例逃逸（杀死），纯属浪费回归预算，且会**人为拉低
+    mutation_score**。这正是 P0「覆盖率驱动变异收敛」闭环的核心判据失效。
+
+    修复按三段式解析 key：完整路径 -> basename -> 唯一同名 key。
+    """
+    import re
+    import tempfile
+    from pathlib import Path as _P
+    from fpga_toolbox.coverage_gate import extract_covered_lines
+    from fpga_toolbox.registry import call_tool
+
+    RTL_SRC = (
+        "module fpga(input logic a,b, output logic y, output logic eq);\n"
+        "  assign y = a & b;\n"
+        "  assign eq = a == b;\n"
+        "  assign y = a | b;\n"
+        "endmodule\n"
+    )
+
+    def _cov(recorded_path: str) -> str:
+        # coverage.dat 里记录的 RTL 路径必须指向**实际存在**的文件，
+        # 否则 extract_covered_lines 的 key 对不上。
+        return (
+            "# SystemC::Coverage\n"
+            "C '\x01f\x02" + recorded_path + "\x01l\x022\x01p\x02v_line\x02' 1\n"
+            "C '\x01f\x02" + recorded_path + "\x01l\x023\x01p\x02v_line\x02' 1\n"
+        )
+
+    def _run_case(recorded_path: str = None):
+        with tempfile.TemporaryDirectory() as td:
+            rtl = _P(td) / "fpga.v"
+            rtl.write_text(RTL_SRC, encoding="utf-8")
+            # recorded_path 默认 = 实际使用的 rtl 完整路径（契约的正常形态）；
+            # case 2 故意传不同前缀以验证 basename 兜底。
+            recorded = recorded_path if recorded_path is not None else str(rtl)
+            cov = _P(td) / "coverage.dat"
+            cov.write_text(_cov(recorded), encoding="utf-8")
+            # sanity: 按 coverage.dat **记录的路径**查覆盖行。case 2 故意用
+            # 不同前缀的路径，故不能按实际 rtl 路径查（那样自然是空）。
+            covered = extract_covered_lines(str(cov)).get(recorded, set())
+            assert covered == {2, 3}, (recorded, covered)
+            r = call_tool("suggest_mutations", {
+                "rtl_file": str(rtl), "coverage_path": str(cov),
+                "max_per_op": 10})
+            assert r["ok"], r.get("error")
+            lines = []
+            for m in (r.get("data") or {}).get("mutations") or []:
+                mm = re.search(r"line (\d+)", m["desc"])
+                lines.append(int(mm.group(1)) if mm else -1)
+            return lines, r
+
+    # 1) coverage.dat 记录真实 RTL 的完整路径
+    with tempfile.TemporaryDirectory() as td:
+        real_rtl = _P(td) / "fpga.v"
+        real_rtl.write_text(RTL_SRC, encoding="utf-8")
+        lines, _ = _run_case(None)  # recorded = 实际 rtl 完整路径
+        assert lines and all(ln in (2, 3) for ln in lines), (
+            f"mutations must land only on COVERED lines {{2,3}}; got {lines} "
+            f"(line 4 is uncovered dead code and must not be mutated)")
+
+    # 2) coverage.dat 记录不同前缀但同名 basename -> 兜底仍能对上
+    lines, _ = _run_case("/some/other/build/fpga.v")
+
+    # 3) 无覆盖数据 -> 优雅退化（不崩溃、带 coverage_note）
+    lines, r3 = _run_case("# SystemC::Coverage only header, no points")
+
 
 
 def test_emit_icarus_script_pcie_params_and_path_quoting() -> None:

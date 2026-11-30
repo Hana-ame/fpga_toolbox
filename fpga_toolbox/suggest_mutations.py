@@ -283,8 +283,23 @@ def tool_suggest_mutations(
         # 但**完全没被执行到**的文件（覆盖率 0%）在 per_file 里是 {file: set()}
         # —— set() 是 falsy，若用 truthiness 会误判成「没有覆盖数据」从而把
         # 变异泄漏到所有行（恰恰是覆盖率驱动要拦掉的情形）。
-        if file_name in per_file:
+        # extract_covered_lines 的 key 是 coverage.dat 里记录的**完整路径**，不是
+        # basename。旧实现用 basename `file_name` 去查 -> 永远查不到 ->
+        # covered_lines 保持 None -> **覆盖率过滤静默完全失效**，变异泄漏到未覆盖行
+        # （实测：覆盖行 {2,3}，却产出 line 4 的变异）。这里按「完整路径优先、
+        # basename 兜底、再退化到唯一同名 key」三段式解析，确保能对上 coverage.dat
+        # 记录的任何路径形态。
+        rtl_full = str(p.resolve())
+        if rtl_full in per_file:
+            covered_lines = per_file[rtl_full]
+        elif file_name in per_file:
             covered_lines = per_file[file_name]
+        else:
+            _base = p.name
+            _matches = [k for k in per_file if Path(k).name == _base]
+            if len(_matches) == 1:
+                covered_lines = per_file[_matches[0]]
+        if covered_lines is not None:
             coverage_driven = True
         else:
             coverage_note = (f"coverage file {coverage_path} had no line data for "
