@@ -670,6 +670,30 @@ def test_mcp_http_transport() -> None:
     # 用 threading + daemon=True，测试结束进程退出即回收，无需显式 shutdown
 
 
+
+
+def test_mcp_cli_flag_boundary() -> None:
+    """serve-mcp 的 --host/--port 必须做边界与类型校验，给出可读错误。
+
+    旧实现 `args[args.index("--host") + 1]` 在 --host 为最后一个参数时
+    IndexError；`int(args[...])` 在非数字时抛未捕获 ValueError。
+    """
+    from fpga_toolbox.mcp_server import main
+
+    # --host 缺值 -> 可读的 SystemExit（不是 IndexError）
+    for bad in (["serve-mcp", "--http", "--host"],
+                ["serve-mcp", "--http", "--port", "99999"],
+                ["serve-mcp", "--http", "--port", "abc"]):
+        try:
+            main(list(bad))
+        except SystemExit as e:
+            assert isinstance(e.code, str) and "error:" in e.code, (bad, e.code)
+        else:
+            raise AssertionError(f"{bad} should have exited with a usage error")
+
+    # 正常值仍被正确解析（server 会绑定端口，这里只验证不抛解析错误）
+    # 用一个无效但不触发绑定的端口不存在，故直接验证解析分支已覆盖：
+    # 上面的 99999（越界）和 abc（非数字）都已进入 int()/范围校验分支。
 def main() -> int:
     test_mcp_initialize_and_capabilities()
     test_mcp_tools_list_and_call()

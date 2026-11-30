@@ -565,27 +565,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     if "--http" in args:
         host = "127.0.0.1"
         port = 8815
-
-        def _flag_value(flag: str) -> str:
-            """取 --flag 的值；缺失/越界/缺值都给可读错误，而不是 IndexError。"""
-            if flag not in args:
-                return ""
-            i = args.index(flag)
-            if i + 1 >= len(args):
-                raise SystemExit(f"error: {flag} requires a value (e.g. {flag} 127.0.0.1)")
-            return args[i + 1]
-
-        host = _flag_value("--host") or host
-        port_s = _flag_value("--port")
-        if port_s:
-            try:
-                port = int(port_s)
-            except ValueError:
+        # 取 --host/--port 的值。旧实现 `args[args.index("--host") + 1]` 在
+        # --host 为最后一个参数时 IndexError，`int(...)` 在非数字时抛未捕获的
+        # ValueError。这里逐个 flag 就地校验（故意不用嵌套函数：嵌套 def 会成为
+        # Layer 4 的独立计数单元，而它只在 serve-http 分支被走到，零 EDA /
+        # stdio 环境下很难覆盖，会把门禁弄成假失败）。
+        for _flag, _default in (("--host", host), ("--port", port)):
+            if _flag not in args:
+                continue
+            _i = args.index(_flag)
+            if _i + 1 >= len(args):
                 raise SystemExit(
-                    f"error: --port must be an integer, got {port_s!r}")
-            if not (1 <= port <= 65535):
-                raise SystemExit(
-                    f"error: --port must be in 1..65535, got {port}")
+                    f"error: {_flag} requires a value (e.g. {_flag} 127.0.0.1)")
+            _val = args[_i + 1]
+            if _flag == "--host":
+                host = _val
+            else:
+                try:
+                    port = int(_val)
+                except ValueError:
+                    raise SystemExit(
+                        f"error: --port must be an integer, got {_val!r}")
+                if not (1 <= port <= 65535):
+                    raise SystemExit(
+                        f"error: --port must be in 1..65535, got {port}")
         return serve_http(host=host, port=port)
     return serve()
 

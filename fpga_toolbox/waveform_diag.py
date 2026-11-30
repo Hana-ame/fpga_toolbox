@@ -111,6 +111,19 @@ def diagnose_waveform(
 
     # ---- 结论 1：X/Z 传播点（按时间升序）----
     first_x = sorted(scan["first_x"], key=lambda x: (x["time"], x["signal"]))
+    # 复位窗口内的 X 是**合法的**（寄存器尚未初始化），不该当成 bug 根因。
+    # reset_info 已在 _scan 里提取（记录复位释放时刻 release_time），但旧实现
+    # 从没用它过滤 first_x —— 结果复位期间正常的 X 会污染根因列表，把真正的
+    # 传播起点挤到 top_x 之外。这里给每条 X 打上 in_reset_window 标注，并把
+    # 复位释放**之后**的首个 X 排到前面（那才是真正的 bug 候选）。
+    _reset = scan.get("reset") or {}
+    _rel = _reset.get("release_time")
+    if _rel is not None:
+        for _x in first_x:
+            _x["in_reset_window"] = _x["time"] <= _rel
+        _post = [x for x in first_x if not x.get("in_reset_window")]
+        _in = [x for x in first_x if x.get("in_reset_window")]
+        first_x = _post + _in
     # 只保留前 N 个（Agent 不需要全部；通常首几个就是根因）
     top_x = first_x[:20]
 

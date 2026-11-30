@@ -118,6 +118,7 @@ def _scan(
     """
     signals: Dict[str, Dict[str, Any]] = {}   # id_code -> var info
     id_to_name: Dict[str, str] = {}
+    id_to_names: Dict[str, List[str]] = {}   # VCD 别名：id -> 所有别名
     scope_stack: List[str] = []
     in_defs = True
     cur_time = 0
@@ -158,7 +159,14 @@ def _scan(
                         "name": name, "full": full, "width": width,
                         "type": var_type,
                     }
-                    id_to_name[idc] = full
+                    # VCD 别名：多个 $var 可共用同一 id（`assign a_alias = a`）。
+                    # 旧实现直接覆盖 -> 只有最后一个名字被报告，前面的信号凭空消失。
+                    # 值变化按 id 记录（只出现一次），所以 toggles/X 计数本就正确，
+                    # 受影响的只是「报告哪个名字」。保留首个为主名（兼容既有消费点），
+                    # 另存完整别名列表供诊断。
+                    if idc not in id_to_name:
+                        id_to_name[idc] = full
+                    id_to_names.setdefault(idc, []).append(full)
                     continue
                 ms = _SCOPE_RE.match(line)
                 if ms:
@@ -268,6 +276,7 @@ def _scan(
     return {
         "signals": {k: v for k, v in signals.items()},
         "id_to_name": id_to_name,
+        "id_to_names": id_to_names,
         "first_x": first_x,
         "toggles": toggles,
         # 旧实现从不返回这个键，但 waveform_diag.py:122 用 scan["prev_value"]
