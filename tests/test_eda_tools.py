@@ -362,6 +362,62 @@ def test_run_sim_backend_dispatch() -> None:
             assert "E020" in codes or "cocotb" in (r.get("error") or "").lower(), r
 
 
+def test_run_sim_cocotb_backend_checks_cocotbext_axi() -> None:
+    """run_sim 的 cocotb 后端必须检查 cocotbext-axi，并给出对应的 pip 命令。
+
+    生成的契约测试台 `from cocotbext.axi import ...` 依赖 cocotbext-axi。
+    旧实现只查 `make` 和 `cocotb` 本体，漏了 cocotbext-axi -> 缺它时
+    make 能起 cocotb、跑到 Python import 阶段才抛
+    `ModuleNotFoundError: No module named 'cocotbext'`，而 run_sim 只给
+    笼统的 E022「Makefile is not buildable」—— 归因错误，用户不知道该装
+    哪个包。本测试锁两件事：
+      1. 缺 cocotbext-axi 时提前报 E020 并给出 `pip install cocotbext-axi`；
+      2. 安装提示与实际缺失的包对应（缺 cocotb 时不能误导成装 cocotbext）。
+    """
+    print("coverage: run_sim cocotb backend checks cocotbext-axi")
+    import tempfile
+    from unittest import mock
+    from pathlib import Path as _P
+    from fpga_toolbox.registry import call_tool
+
+    with tempfile.TemporaryDirectory() as td:
+        mk = _P(td) / "Makefile"
+        mk.write_text("SIM=verilator\n", encoding="utf-8")
+        real_import = __import__
+
+        def _fake_import_missing_cocotbext(name, *a, **kw):
+            if name.startswith("cocotbext"):
+                raise ImportError("No module named 'cocotbext'")
+            return real_import(name, *a, **kw)
+
+        with mock.patch("builtins.__import__",
+                        side_effect=_fake_import_missing_cocotbext):
+            r = call_tool("run_sim", {"sim_script": str(mk),
+                                     "backend": "cocotb", "timeout_sec": 30})
+        assert r["ok"] is False, r
+        msg = str(r.get("error") or "")
+        codes = [d.get("code") for d in (r.get("diagnostics") or [])]
+        assert "E020" in codes, codes
+        assert "cocotbext-axi" in msg, (
+            f"the error must name the actually-missing package; got: {msg[:250]}")
+        assert "pip install cocotbext-axi" in msg, (
+            f"the install hint must match the missing package; got: {msg[:250]}")
+
+        # both missing: hint must name cocotb (not mislead toward cocotbext)
+        def _fake_import_missing_both(name, *a, **kw):
+            if name.startswith(("cocotb", "cocotbext")):
+                raise ImportError(f"No module named '{name.split(chr(46))[0]}'")
+            return real_import(name, *a, **kw)
+
+        with mock.patch("builtins.__import__",
+                        side_effect=_fake_import_missing_both):
+            r2 = call_tool("run_sim", {"sim_script": str(mk),
+                                      "backend": "cocotb", "timeout_sec": 30})
+        msg2 = str(r2.get("error") or "")
+        assert "cocotb (python package)" in msg2, msg2[:250]
+        assert "pip install cocotb" in msg2, msg2[:250]
+
+
 def test_run_sim_iverilog_backend_real_run() -> None:
     """iverilog 后端真实闭环（装了 iverilog 才跑）。"""
     print("coverage: run_sim iverilog backend real run")
@@ -736,6 +792,7 @@ def main() -> int:
     test_aggregate_seed_medians_tool()
     test_generate_remote_run_script_tool()
     test_run_sim_backend_dispatch()
+    test_run_sim_cocotb_backend_checks_cocotbext_axi()
     test_run_sim_iverilog_backend_real_run()
     test_emit_testbench_iverilog_backend()
     test_parse_vivado_qor_resources_and_timing()

@@ -393,11 +393,32 @@ def tool_run_sim(
             import cocotb  # noqa: F401
         except ImportError:
             missing.append("cocotb (python package)")
+        # 生成的契约测试台 `from cocotbext.axi import ...` 还依赖 cocotbext-axi。
+        # 只查 cocotb 本体不够：缺 cocotbext 时 make 能起 cocotb、跑到 Python
+        # import 阶段才抛 ModuleNotFoundError: No module named 'cocotbext'，
+        # 而 run_sim 只把它归类成笼统的 E022「Makefile is not buildable」——
+        # 归因错误，用户不知道该装哪个包。这里提前显式检查（与 tb_emitter 生成
+        # 的 Makefile 内的同款检查保持一致，两处都要能给出可操作的 pip 命令）。
+        if "cocotb (python package)" not in missing:
+            try:
+                import cocotbext.axi  # noqa: F401
+            except ImportError:
+                missing.append("cocotbext-axi (python package)")
         if missing:
+            # 安装命令必须与实际缺失的包对应：旧文案固定写 `pip install cocotb`，
+            # 而缺的若是 cocotbext-axi，用户照着装了 cocotb 仍然失败。
+            _pkgs = []
+            if "cocotb (python package)" in missing:
+                _pkgs.append("cocotb")
+            if "cocotbext-axi (python package)" in missing:
+                _pkgs.append("cocotbext-axi")
+            _pip_hint = (
+                f"Install with `pip install {' '.join(_pkgs)}`"
+                if _pkgs else "Install the missing tools above")
             return err_result(
                 "run_sim",
                 "cocotb backend requires: " + ", ".join(missing) + ". "
-                "Install with `pip install cocotb` and make sure `make` is on PATH. "
+                f"{_pip_hint} and make sure `make` is on PATH. "
                 "This is a cocotb Makefile - run it with make, e.g. "
                 "`make -C <dir> SIM=verilator`; "
                 "run_sim does exactly that for you once the toolchain is present. "
