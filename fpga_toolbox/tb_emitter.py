@@ -595,6 +595,15 @@ ifeq ($(COCOTB_CONFIG),)
 $(error cocotb not found: install it with 'pip install cocotb cocotbext-axi' (needs cocotb >= 2.0). \
   cocotb-config must be on PATH — it ships with the cocotb package.)
 endif
+# 生成的测试台 `from cocotbext.axi import ...` 依赖 cocotbext-axi。只检查
+# cocotb 本体不够：缺 cocotbext 时 make 能起 cocotb、却在 Python import 阶段
+# 报 `ModuleNotFoundError: No module named 'cocotbext'`，用户完全不知道该装
+# 哪个包（实测确认）。提前显式检查，把可操作的 pip 命令直接给出来。
+COCOTBEXT_AXI := $(shell $(COCOTB_CONFIG) --python 2>/dev/null | head -1 >/dev/null && python3 -c "import cocotbext.axi" 2>/dev/null && echo ok)
+ifeq ($(COCOTBEXT_AXI),)
+$(error cocotbext-axi not found: the generated testbench imports cocotbext.axi. \
+  install it with 'pip install cocotbext-axi'.)
+endif
 include $(shell $(COCOTB_CONFIG) --makefiles)/Makefile.sim
 """
 
