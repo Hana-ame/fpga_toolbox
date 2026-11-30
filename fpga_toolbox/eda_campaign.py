@@ -1657,6 +1657,95 @@ def _parse_rtlil_derived_clocks(rtlil_text: str) -> Dict[str, set]:
     return drv
 
 
+def _rtlil_bare(sig: str) -> str:
+    """RTLIL 信号名去前导反斜杠：`\\src_q` -> `src_q`。
+
+    各解析器（dff 域、组合驱动、FF 的 D/Q/CLK）必须用同一套命名，否则
+    q_domain / comb 之间互相查不到，跨域会被静默漏掉。自动生成的线名
+    （`$0\\s1[0:0]`）不以反斜杠开头，保持原样。
+    """
+    return sig[1:] if sig.startswith("\\") else sig
+
+
+def _parse_rtlil_comb_drivers(rtlil_text: str) -> Dict[str, Tuple[str, List[str]]]:
+    r"""解析组合逻辑单元的「输出信号 -> (单元类型, 输入信号列表)」。
+
+    为什么 CDC 分析需要它：`detect_cdc` 原实现只在 ``\D`` 信号**恰好等于**某个
+    寄存器的 ``\Q`` 时才认为存在跨域（``domain.get(d_signal)``）。可真实 RTL 里
+    跨域信号极少裸接 —— 中间常有一层组合逻辑：
+
+        wire muxed = sel ? src_q : 1'b0;      // $mux
+        s1 <= src_q & en;                      // $and
+        s1 <= src_q | x;                       // $or
+
+    此时 ``\D`` 接的是 ``\muxed``/自动生成的有线名，``domain.get()`` 返回空，
+    整条跨域**凭空消失**。实测这三种写法全部得到 ``crossing_count=0``：
+    工具宣称「没有 CDC 风险」，而实际上这是 CDC 最危险的形态之一
+    （组合毛刺直接被另一时钟域采样）。假阴性比假阳性危险得多，必须回溯。
+    """
+    drivers: Dict[str, Tuple[str, List[str]]] = {}
+    cur_type: Optional[str] = None
+    cur_outputs: List[str] = []
+    cur_inputs: List[str] = []
+    for line in rtlil_text.splitlines():
+        s = line.strip()
+        mcell = re.match(r"cell\s+(\$[A-Za-z0-9_$]+)\s", s)
+        if mcell:
+            cur_type = mcell.group(1)
+            cur_outputs, cur_inputs = [], []
+            continue
+        if cur_type is None:
+            continue
+        if s == "end":
+            for out in cur_outputs:
+                drivers[_rtlil_bare(out)] = (cur_type, [_rtlil_bare(i) for i in cur_inputs])
+            cur_type = None
+            cur_outputs, cur_inputs = [], []
+            continue
+        mc = re.match(r"connect\s+\\([A-Za-z_][A-Za-z0-9_$]*)\s+(\S+)", s)
+        if not mc:
+            continue
+        port, sig = mc.group(1), mc.group(2)
+        if port == "Y":
+            cur_outputs.append(sig)
+        elif port in ("A", "B", "S"):
+            cur_inputs.append(sig)
+    return drivers
+
+
+def _resolve_cross_domain_source(
+    d_signal: str,
+    comb: Dict[str, Tuple[str, List[str]]],
+    q_domain: Dict[str, str],
+    dest_clk: str,
+    _seen: Optional[set] = None,
+    _depth: int = 0,
+) -> Optional[str]:
+    """回溯 ``d_signal`` 的驱动源，返回**另一时钟域**的寄存器 Q；否则 None。
+
+    只穿透纯组合单元（mux/and/or/...）。遇到寄存器 Q 即停止 —— 那是真正的域
+    边界。深度上限 8，避免畸形网表导致无限循环。
+    """
+    if _depth > 8 or not d_signal:
+        return None
+    if _seen is None:
+        _seen = set()
+    if d_signal in _seen:
+        return None
+    _seen.add(d_signal)
+    if d_signal in q_domain:
+        return d_signal if q_domain[d_signal] != dest_clk else None
+    drv = comb.get(d_signal)
+    if not drv:
+        return None
+    for inp in drv[1]:
+        found = _resolve_cross_domain_source(
+            inp, comb, q_domain, dest_clk, _seen, _depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
 def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     """检测跨时钟域（CDC）采样隐患：一个时钟域的寄存器被另一个域的寄存器采样。
 
@@ -1710,6 +1799,10 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
                                         "message": f"Yosys exited non-zero ({proc.returncode})."}])
     rtlil = (proc.stdout or "")
     domain = _parse_rtlil_dff_domains(rtlil)
+    # 组合单元驱动关系：D 信号不是寄存器 Q 时用它回溯真正的跨域来源
+    # （见 _parse_rtlil_comb_drivers 的 docstring —— 原实现只认裸接，
+    #  组合逻辑一插入整条跨域就消失，实测 crossing_count=0 的假阴性）。
+    comb = _parse_rtlil_comb_drivers(rtlil)
 
     # 收集**所有** FF 的 (Q -> D, CLK) 关系，用于后续的同步器链路深度分析。
     # 只看单个 crossing 无法区分「危险的单级跨域采样」与「安全的两级同步器
@@ -1724,17 +1817,22 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
             continue
         if cur is None:
             continue
-        md = re.match(r"connect\s+\\D\s+\\(\S+)", s)
+        # 信号名统一去前导反斜杠（RTLIL 的 `\name` -> `name`），与
+        # _parse_rtlil_comb_drivers / _parse_rtlil_dff_domains 的 key 对齐。
+        # 且必须用 (\S+) 而不是 \\(\S+)：自动生成的线名可能形如 `$0\s1[0:0]`，
+        # 其中的 `\s` 在正则里是空白类，`\\(\S+)` 会匹配失败 -> D 记录为空
+        # -> 整条跨域消失（实测 comb_on_crossing 因此 crossing_count=0）。
+        md = re.match(r"connect\s+\\D\s+(\S+)", s)
         if md:
-            src = md.group(1)
+            src = _rtlil_bare(md.group(1))
             cur["d"] = src
             cur["d_domain"] = domain.get(src) or ""
-        mq = re.match(r"connect\s+\\Q\s+\\(\S+)", s)
+        mq = re.match(r"connect\s+\\Q\s+(\S+)", s)
         if mq:
-            cur["q"] = mq.group(1)
-        mc = re.match(r"connect\s+\\CLK\s+\\(\S+)", s)
+            cur["q"] = _rtlil_bare(mq.group(1))
+        mc = re.match(r"connect\s+\\CLK\s+(\S+)", s)
         if mc:
-            cur["clk"] = mc.group(1)
+            cur["clk"] = _rtlil_bare(mc.group(1))
         if s == "end":
             if cur.get("q"):
                 ffs.append(cur)
@@ -1777,7 +1875,18 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     crossings: List[Dict[str, Any]] = []
     for f in ffs:
         d, d_domain, clk = f.get("d"), f.get("d_domain"), f.get("clk")
-        if not (d_domain and clk and d_domain != clk):
+        if not clk:
+            continue
+        if not d_domain:
+            # 组合逻辑穿透：D 不是任何寄存器的 Q（中间隔了 mux/and/or/...），
+            # 原实现在此直接 continue -> 跨域完全消失。回溯到真正的跨域源。
+            src_q = _resolve_cross_domain_source(d or "", comb, q_domain, clk)
+            if src_q is None:
+                continue
+            d, d_domain = src_q, q_domain.get(src_q, "")
+            if not (d_domain and d_domain != clk):
+                continue
+        elif d_domain == clk:
             continue
         depth = _sync_chain_depth(f.get("q", ""), clk)
         # depth >= 2 => 存在同域打拍级，属经典 2 级同步器形态（安全）

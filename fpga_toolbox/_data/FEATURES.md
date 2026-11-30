@@ -716,7 +716,7 @@ python3 -m fpga_toolbox audit_harness
 | `W062` | `parse_yosys_stat` | nextpnr 报告非空但未解析出任何 Device utilisation 行（格式可能不匹配；返回 ok=False） |
 | `W063` | `parse_dc_pt_qor` | QoR 报告非空但未解析出任何时序/面积指标（格式可能不匹配；返回 ok=False，timing_clean 为 None 表示未知而非「时序脏」） |
 | `W064` | `run_formal` | 有界模型检查通过，但结论**只覆盖最初 `depth` 个周期**，不是完整时序证明。`run_formal` 用 `sat -seq <depth> -set-init-zero -prove-asserts` 展开设计：缺 `-seq` 时任何含寄存器的断言都会失败在 `Failed to import cell $dff to SAT database`（时序设计事实上完全无效）；缺 `-set-init-zero` 时寄存器初值被当作任意值，等于从不可达状态检查，会**假失败**（实测真不变量「计数器 0→3 循环、永不超过 3」被误报 FAIL）。但展开深度有限：实测 8 位自增计数器上的 `assert cnt != 200`（第 201 拍才翻转）在 `depth=10` 与 `depth=50` 下都报 SUCCESS（漏报），`depth=210` 才抓到，故通过时必须提示这不是全时序证明 |
-| `E092` | `detect_cdc`：检测到**未同步**的跨时钟域采样（`sync_chain_depth == 1`，即目标时钟域只打了一拍就使用）。已沿同域下游寄存器回溯同步链深度：`depth>=2` 视为两级同步器形态（`synchronized=True, risk=LOW`）不告警；本码仅对单级跨域采样告警，提示人工确认是否需要加同步器 |
+| `E092` | `detect_cdc`：检测到**未同步**的跨时钟域采样（`sync_chain_depth == 1`，即目标时钟域只打了一拍就使用）。已沿同域下游寄存器回溯同步链深度：`depth>=2` 视为两级同步器形态（`synchronized=True, risk=LOW`）不告警；本码仅对单级跨域采样告警，提示人工确认是否需要加同步器。判定**会穿透组合逻辑**：跨域信号经 `$mux` / `$and` / `$or` 等纯组合单元中转时，仍会回溯到真正的跨域源寄存器并归属到它 —— 旧实现只在 FF 的 `\D` 恰好等于另一寄存器的 `\Q` 时才判跨域，中间隔一层组合逻辑就整条消失（实测 `wire muxed = sel ? src_q : 1'b0`、`s1 <= src_q & en`、`s1 <= src_q \| x` 三种写法全部得到 `crossing_count=0`，即「无 CDC 风险」的假阴性，而组合毛刺进另一时钟域正是 CDC 最危险的形态）。另需注意 Yosys 自动生成线名形如 `$0\s1[0:0]`，其 `\s` 在正则里是空白类，解析 `connect \D` 时必须用 `(\S+)` 而非 `\\(\S+)`，否则同样漏检 |
 | `E082` | `aggregate_seed_medians`：`runs` 为空列表。对 0 个 run 求种子中位数不构成结论，返回 ok=False（避免把「没有运行数据」当成「聚合成功」） |
 | `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
 | `E061` | `parse_vivado_qor` | 时序门禁失败：`require_timing_clean=true` 但 WNS<0 或有 failing endpoints；fail-closed |

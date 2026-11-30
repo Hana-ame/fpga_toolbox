@@ -565,6 +565,112 @@ def test_vivado_fmax_ghz_is_not_1000x() -> None:
     assert "E060" in {x.get("code") for x in r2.get("diagnostics", [])}, r2
 
 
+def test_detect_cdc_sees_crossings_through_combinational_logic() -> None:
+    """CDC 必须穿透组合逻辑，否则最危险的一种跨域会被静默漏掉。
+
+    原实现的判定是 `domain.get(d_signal)` —— 只有当 FF 的 \\D **恰好等于**另一个
+    寄存器的 \\Q 时才认为存在跨域。但真实 RTL 里跨域信号很少裸接，中间常有一层
+    组合逻辑：
+
+        wire muxed = sel ? src_q : 1'b0;   // $mux
+        s1 <= src_q & en;                   // $and
+        s1 <= src_q | x;                    // $or
+
+    这时 \\D 接的是 `$muxed` / 自动生成线名，`domain.get()` 返回空，整条跨域
+    **凭空消失**。实测这三种写法全部得到 `crossing_count == 0`：一个标着
+    「无 CDC 风险」的结论，而实际上组合毛刺直接进了另一时钟域 —— 假阴性比
+    假阳性危险得多。
+
+    修复有**两个**必须同时到位的点，缺一个就仍然漏：
+      1) 回溯：沿组合单元（mux/and/or...）上溯到真正的跨域寄存器；
+      2) 信号名规范化 + 宽松的 \\D 正则：Yosys 自动生成的线名形如
+         `$0\\s1[0:0]`，其中 `\\s` 在 Python 正则里是空白类，用 `\\(\\S+)`
+         匹配 `connect \\D $0\\s1[0:0]` 会失败，D 记录为空、跨域同样消失。
+
+    同时锁住反向性质：**纯组合逻辑不得凭空制造跨域**（无寄存器的组合设计
+    应该没有任何 crossing），避免修复变成大量假阳性。
+    """
+    print("coverage: detect_cdc sees crossings through combinational logic")
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+
+    cases = {
+        # 1) mux between the two domains
+        "mux_gap": (
+            "module dut(input logic clk_a, clk_b, rst_n, sel, d_in, output logic d_out);\n"
+            "  logic src_q, s1, s2;\n"
+            "  always_ff @(posedge clk_a or negedge rst_n)\n"
+            "    if (!rst_n) src_q <= 1'b0; else src_q <= d_in;\n"
+            "  wire muxed = sel ? src_q : 1'b0;\n"
+            "  always_ff @(posedge clk_b or negedge rst_n)\n"
+            "    if (!rst_n) begin s1 <= 1'b0; s2 <= 1'b0; end\n"
+            "    else begin s1 <= muxed; s2 <= s1; end\n"
+            "  assign d_out = s2;\n"
+            "endmodule\n"),
+        # 2) AND gate on the crossing signal (glitch hazard)
+        "and_gap": (
+            "module dut(input logic clk_a, clk_b, rst_n, en, d_in, output logic d_out);\n"
+            "  logic src_q, s1, s2;\n"
+            "  always_ff @(posedge clk_a or negedge rst_n)\n"
+            "    if (!rst_n) src_q <= 1'b0; else src_q <= d_in;\n"
+            "  always_ff @(posedge clk_b or negedge rst_n)\n"
+            "    if (!rst_n) begin s1 <= 1'b0; s2 <= 1'b0; end\n"
+            "    else begin s1 <= src_q & en; s2 <= s1; end\n"
+            "  assign d_out = s2;\n"
+            "endmodule\n"),
+        # 3) OR gate
+        "or_gap": (
+            "module dut(input logic clk_a, clk_b, rst_n, x, d_in, output logic d_out);\n"
+            "  logic src_q, s1, s2;\n"
+            "  always_ff @(posedge clk_a or negedge rst_n)\n"
+            "    if (!rst_n) src_q <= 1'b0; else src_q <= d_in;\n"
+            "  always_ff @(posedge clk_b or negedge rst_n)\n"
+            "    if (!rst_n) begin s1 <= 1'b0; s2 <= 1'b0; end\n"
+            "    else begin s1 <= src_q | x; s2 <= s1; end\n"
+            "  assign d_out = s2;\n"
+            "endmodule\n"),
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+        for name, src in cases.items():
+            rtl = _P(td) / f"{name}.sv"
+            rtl.write_text(src, encoding="utf-8")
+            r = call_tool("detect_cdc", {"rtl_file": str(rtl)})
+            d = r["data"]
+            assert d["multi_clock"] is True, (name, d)
+            assert d["crossing_count"] >= 1, (
+                f"{name}: a crossing THROUGH combinational logic must still be "
+                f"detected; got crossing_count=0 (false negative). data={d}"
+            )
+            xs = [c for c in d["crossings"]
+                  if c["source_clk"] == "clk_a" and c["dest_clk"] == "clk_b"]
+            assert xs, (name, d["crossings"])
+            x = xs[0]
+            # the combinational pass-through must be attributed to the REAL source reg
+            assert x["source_reg"] == "src_q", (name, x)
+
+    # reverse property: no registers => no crossings (fix must not invent hazards)
+    with tempfile.TemporaryDirectory() as td:
+        comb_rtl = _P(td) / "pure_comb.sv"
+        comb_rtl.write_text(
+            "module dut(input logic a, b, c, output logic y);\n"
+            "  assign y = (a & b) | c;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("detect_cdc", {"rtl_file": str(comb_rtl)})
+        d2 = r2["data"]
+        assert d2["crossing_count"] == 0, (
+            "a purely combinational design has no clock domains and must not report "
+            f"crossings; got {d2['crossings']}"
+        )
+
+
 def test_detect_cdc_sees_async_reset_flip_flops() -> None:
     """detect_cdc 必须识别 $adff 等带复位/使能的 FF，不能只认裸 $dff。
 
@@ -1212,6 +1318,7 @@ def main() -> int:
     test_yosys_top_injection_is_rejected()
     test_vivado_fmax_ghz_is_not_1000x()
     test_detect_cdc_sees_async_reset_flip_flops()
+    test_detect_cdc_sees_crossings_through_combinational_logic()
     test_visual_report_escapes_mutation_and_pcie_fields()
     test_eda_env_rejects_tmp_symlink_outside_tmp()
     print("ALL test_security_coverage.py TESTS PASSED")
