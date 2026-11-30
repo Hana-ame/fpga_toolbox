@@ -1758,6 +1758,7 @@ def main() -> int:
         test_wishbone_read_has_output_arg(_tdp)
         test_i2c_target_addr_no_width_expand(_tdp)
         test_suggest_mutations_generates_valid_spec(_tdp)
+        test_suggest_mutations_out_spec_matches_extension_end_to_end(_tdp)
         test_suggest_mutations_deterministic(_tdp)
         test_suggest_mutations_coverage_driven(_tdp)
         test_suggest_mutations_all_ops_bidirectional()
@@ -1984,6 +1985,109 @@ def test_suggest_mutations_generates_valid_spec(tmp_path: Path):
     spec = load_mutations(spec_out)
     assert len(spec) == r["data"]["suggested"]
     assert all(set(m) >= {"id", "file", "old", "new", "desc"} for m in spec)
+
+
+def test_suggest_mutations_out_spec_matches_extension_end_to_end(tmp_path: Path):
+    """`suggest_mutations` 产出的 spec 必须能被 `run_mutation` 直接消费（任意扩展名）。
+
+    实测断裂：`suggest_mutations` 旧实现**无条件写 YAML**（注释还写着
+    「YAML 格式（mutation_runner.load_mutations 兼容）」），但
+    `load_mutations` 是**按后缀选解析器**的（`.json` -> json.loads，其它 ->
+    yaml.safe_load）。于是用户指定最自然的 `out_spec="spec.json"` 时，
+    run_mutation 立刻报
+
+        Invalid mutation spec: Expecting value: line 1 column 1 (char 0)
+
+    两个工具各自都能跑，串起来 **100% 失败** —— P0 的「覆盖率驱动变异收敛」
+    闭环根本走不通，而既有测试只用了 `.yaml`，恰好绕过了这条路径。
+
+    这里对 json / yaml / yml / 无扩展名 四种情况都做真实的端到端验证：
+    生成 spec -> 交给 run_mutation -> 断言变异被真正**评估**（不是全部
+    SKIP_UNMATCHED / ERROR）。最后用一个真实 testbench 确认它们能被杀死，
+    证明闭环产出的变异确实有意义，而不只是「能被解析」。
+    """
+    import json
+    from fpga_toolbox.registry import call_tool
+
+    rtl_src = (
+        "module dut (\n"
+        "  input  logic [3:0] a, b,\n"
+        "  output logic [3:0] y,\n"
+        "  output logic eq\n"
+        ");\n"
+        "  assign y  = a & b;\n"
+        "  assign eq = (a == b);\n"
+        "endmodule\n"
+    )
+
+    for ext in (".json", ".yaml", ".yml", ""):
+        work = tmp_path / f"ext{ext.replace('.', '_') or 'none'}"
+        work.mkdir()
+        (work / "dut.sv").write_text(rtl_src, encoding="utf-8")
+        spec = work / f"spec{ext}"
+
+        gen = call_tool("suggest_mutations",
+                        {"rtl_file": str(work / "dut.sv"), "out_spec": str(spec)})
+        assert gen["ok"], (ext, gen.get("error"))
+        assert spec.exists(), (ext, "out_spec was not written")
+        if ext == ".json":
+            # the file must be REAL json, not yaml text behind a json name
+            parsed = json.loads(spec.read_text(encoding="utf-8"))
+            assert isinstance(parsed, dict) and parsed.get("mutations"), (
+                ext, "out_spec with a .json extension must contain valid JSON")
+
+        (work / "run.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (work / "run.sh").chmod(0o755)
+        run = call_tool("run_mutation", {
+            "workdir": str(work), "mutation_spec": str(spec),
+            "test_cmd": ["sh", "run.sh"], "timeout_sec": 60,
+        })
+        data = run.get("data") or {}
+        assert data.get("total") is not None, (
+            f"{ext or '(no ext)'}: run_mutation could not even load the spec "
+            f"produced by suggest_mutations -> {run.get('error')!r}")
+        assert data["total"] >= 1, (ext, data)
+        # every mutation must be genuinely evaluated (matched), not skipped
+        assert data.get("skipped") == 0, (
+            f"{ext}: mutations produced by suggest_mutations must MATCH the RTL; "
+            f"got skipped={data.get('skipped')} -> {data.get('results')}")
+        assert data.get("errors") == 0, (ext, data)
+
+    # --- quality: the generated mutations must be killable by a real testbench ---
+    work = tmp_path / "quality"
+    work.mkdir()
+    (work / "dut.sv").write_text(rtl_src, encoding="utf-8")
+    spec = work / "spec.json"
+    gen = call_tool("suggest_mutations",
+                    {"rtl_file": str(work / "dut.sv"), "out_spec": str(spec)})
+    assert gen["ok"], gen.get("error")
+    # testbench checks BOTH outputs with one vector, so & -> | and == -> != are caught
+    (work / "tb.sv").write_text(
+        "module tb;\n"
+        "  logic [3:0] a, b, y; logic eq;\n"
+        "  dut u(.a(a), .b(b), .y(y), .eq(eq));\n"
+        "  initial begin\n"
+        "    a = 4'b1100; b = 4'b1010; #1;\n"
+        "    if (y !== 4'b1000) $fatal(1, \"y mismatch\");\n"
+        "    if (eq !== 1'b0)   $fatal(1, \"eq mismatch\");\n"
+        "    $display(\"TB_TEST_PASS\"); $finish;\n"
+        "  end\n"
+        "endmodule\n", encoding="utf-8")
+    (work / "run.sh").write_text(
+        "#!/bin/sh\niverilog -g2012 -o sim.out tb.sv dut.sv && vvp sim.out\n",
+        encoding="utf-8")
+    (work / "run.sh").chmod(0o755)
+    run = call_tool("run_mutation", {
+        "workdir": str(work), "mutation_spec": str(spec),
+        "test_cmd": ["sh", "run.sh"], "timeout_sec": 120,
+    })
+    data = run.get("data") or {}
+    if data.get("total") is None:
+        print("  (skipped kill check: iverilog not available or run failed)")
+        return
+    assert data["killed"] >= 1, (
+        "at least one auto-suggested mutation must be killable by a real testbench; "
+        f"got killed={data.get('killed')} of {data.get('total')} -> {data.get('results')}")
 
 
 def test_suggest_mutations_deterministic(tmp_path: Path):

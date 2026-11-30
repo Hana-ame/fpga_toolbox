@@ -282,15 +282,30 @@ def tool_suggest_mutations(
     if out_spec:
         op = Path(out_spec)
         op.parent.mkdir(parents=True, exist_ok=True)
-        # YAML 格式（mutation_runner.load_mutations 兼容）
-        lines = ["mutations:"]
-        for m in unique:
-            lines.append(f"  - id: {m['id']}")
-            lines.append(f"    file: {m['file']}")
-            lines.append(f"    old: {json.dumps(m['old'])}")
-            lines.append(f"    new: {json.dumps(m['new'])}")
-            lines.append(f"    desc: {json.dumps(m['desc'])}")
-        op.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # 输出格式**必须跟扩展名一致**：`mutation_runner.load_mutations` 是按
+        # 后缀选解析器的（`.json` -> json.loads，其它 -> yaml.safe_load）。
+        # 旧实现无条件写 YAML，于是用户指定 `out_spec="spec.json"`（最自然的
+        # 选择）时，生成的 spec 交给 run_mutation 会直接报
+        #   Invalid mutation spec: Expecting value: line 1 column 1 (char 0)
+        # —— 两个工具各自都能跑，串起来 100% 失败，P0 的「覆盖率驱动变异收敛」
+        # 闭环根本走不通。实测确认。
+        if op.suffix.lower() == ".json":
+            payload = {"mutations": [
+                {"id": m["id"], "file": m["file"], "old": m["old"],
+                 "new": m["new"], "desc": m["desc"]}
+                for m in unique
+            ]}
+            op.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8")
+        else:
+            lines = ["mutations:"]
+            for m in unique:
+                lines.append(f"  - id: {m['id']}")
+                lines.append(f"    file: {m['file']}")
+                lines.append(f"    old: {json.dumps(m['old'])}")
+                lines.append(f"    new: {json.dumps(m['new'])}")
+                lines.append(f"    desc: {json.dumps(m['desc'])}")
+            op.write_text("\n".join(lines) + "\n", encoding="utf-8")
         data["out_spec"] = str(op.resolve())
 
     return ok_result("suggest_mutations", data)

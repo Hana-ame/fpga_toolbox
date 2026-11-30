@@ -200,7 +200,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "seed": {"type": "integer", "description": "Random seed for candidate ordering (deterministic)."},
                 "max_per_op": {"type": "integer", "description": "Max candidates per mutation operator (default 5)."},
                 "ops": {"type": "array", "items": {"type": "string"}, "description": "Optional filter to only these operators (eq_neq/neq_eq/lt_le/gt_ge/and_or/or_and/bitand_bitor/bitor_bitand)."},
-                "out_spec": {"type": "string", "description": "Optional path to write the generated YAML spec (feed directly into run_mutation)."},
+                "out_spec": {"type": "string", "description": "Optional path to write the generated mutation spec, ready to feed directly into run_mutation. The FORMAT follows the file extension so the two tools always agree: a `.json` suffix produces real JSON; anything else produces YAML (run_mutation picks its parser by suffix, so writing YAML under a .json name would make run_mutation fail to parse it)."},
                 "coverage_path": {"type": "string", "description": "Optional coverage report (coverage_gate-parseable coverage.dat or verilator_coverage text). When given, enables coverage-driven mutation: only covered lines get mutations, and uncovered operator-bearing lines are reported as hotspots needing more test cases."},
             },
             "required": ["rtl_file"],
