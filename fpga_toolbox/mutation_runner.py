@@ -9,6 +9,7 @@ Ported from agent/verilog/axi/mutate.py:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -66,6 +67,45 @@ def load_mutations(spec_path: Path) -> List[Dict[str, str]]:
 # 文件可能处于变异中间态。残留判定用它作为**证据**，而不是从文本推断 ——
 # 因为「干净文件天然同时含 a==b 与 a!=b」和「变异未还原」在文本上完全一样。
 _JOURNAL_NAME = ".fpga_toolbox_mutation_journal"
+#: 目录级互斥锁文件名。`run_mutation` 会**就地改写 RTL** 再还原，因此同一
+#: workdir 上的两次调用绝不能重叠：后者的 `old` 文本可能已被前者改掉，
+#: 匹配失败后会被误判成 `SKIP_UNMATCHED`，用户看到「所有变异都没匹配上」
+#: 这种与事实相反的结论。实测 6 个并发调用同一目录，5 个报 SKIP_UNMATCHED，
+#: 而同一输入串行执行时两者都是正常的 SURVIVED。
+#:
+#: 用 `O_CREAT|O_EXCL` 原子建锁文件，而不是 `fcntl.flock`：后者在 Windows 上
+#: 不存在，而本工具的真实用户常在 Windows/WSL 挂载盘上工作。锁文件在被占用
+#: 时立刻返回错误（不做等待/重试），因为等待会让 MCP 请求长时间挂住、看起来
+#: 像超时。
+_LOCK_NAME = ".fpga_toolbox_mutation_lock"
+
+
+def _acquire_dir_lock(wd: Path) -> Optional[Path]:
+    """原子创建目录锁；已被占用时返回 None（调用方报可操作的错误）。"""
+    lock = wd / _LOCK_NAME
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return None
+    except OSError:
+        # 无权限等异常：不阻塞流程，退化为不加锁（与旧行为一致）
+        return None
+    else:
+        try:
+            os.write(fd, str(os.getpid()).encode())
+        finally:
+            os.close(fd)
+        return lock
+
+
+def _release_dir_lock(lock: Optional[Path]) -> None:
+    if lock is None:
+        return
+    try:
+        lock.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 
 
 def check_residual_mutations(workdir: Path, mutations: List[Dict[str, str]]) -> List[Dict[str, Any]]:
@@ -313,151 +353,170 @@ def tool_run_mutation(
     # 事务日志：进入变异循环前落盘。它存在 => 本次运行可能把 RTL 留在中间态。
     # finally 还原成功后才删除。这样下次运行的残留检查有**证据**可依，而不是
     # 从「old/new 是否并存」这种有歧义的文本特征去猜。
-    journal_path = wd / _JOURNAL_NAME
+    # 目录级互斥：从写 journal 到还原完成期间，本目录的 RTL 处于被改写的
+    # 中间态。并发进入会让彼此看到对方的变异文本，匹配失败后退化成
+    # SKIP_UNMATCHED，给出与事实相反的变异得分（见 _LOCK_NAME 注释）。
+    _lock = _acquire_dir_lock(wd)
+    if _lock is None:
+        return err_result(
+            "run_mutation",
+            f"Another run_mutation is already in progress in {workdir}. "
+            "Refusing to run concurrently: the RTL is temporarily mutated, so a "
+            "second run would read mutated sources and misreport every mutation as "
+            "unmatched. Wait for the other run to finish (or run it in a separate "
+            f"sandbox directory). If no other run is active, delete the stale lock "
+            f"file '{_LOCK_NAME}' in that directory.",
+            diagnostics=[{"severity": "ERROR", "code": "E032", "path": _LOCK_NAME,
+                          "message": "Concurrent run_mutation on the same workdir is not allowed."}],
+        )
     try:
-        ids = ",".join(str(m["id"]) for m in mutations)
-        journal_path.write_text('{"mutations": [' + ids + ']}', encoding="utf-8")
-    except OSError:
-        journal_path = None
-    for m in mutations:
-        # 越界防护：拒绝绝对路径 / ".." / 指向外部的符号链接（见 _resolve_mutation_target）
-        fp = _resolve_mutation_target(wd, m["file"])
-        if fp is None:
-            results.append({
-                "id": m["id"], "status": "ERROR",
-                "detail": (f"Refusing to mutate '{m['file']}': mutation target must be a "
-                           f"relative path inside the working directory ({wd_resolved})."),
-            })
-            continue
-        if not fp.is_file():
-            results.append({"id": m["id"], "status": "ERROR", "detail": f"Missing file {m['file']}"})
-            continue
-        # 变异目标按**字节**读写，而不是 text。
-        # 原因（实测）：RTL 可能是 GBK/Shift-JIS/latin-1 编码（注释里 0xE9 等字节）。
-        # 若用 read_text(utf-8)：非 UTF-8 文件直接抛 UnicodeDecodeError 冒泡。
-        # 若退而用 errors="replace"：非法字节变 U+FFFD，而下面 finally 的
-        # write_text(original, utf-8) 会把**含 U+FFFD 的文本写回**——实测 latin-1
-        # RTL 的 2 个 0xe9 全部丢失、字节不再一致，RTL 被 try/finally 强还原
-        # **永久破坏**（这正是变异测试最不能接受的：测完把被测代码改坏了）。
-        # 按字节读写则 old/new 编成 UTF-8 字节去匹配，非 ASCII 字节原样保留。
-        original_bytes = fp.read_bytes()
-        old_b = m["old"].encode("utf-8")
-        new_b = m["new"].encode("utf-8")
-        # 空 old 不是"匹配到所有位置"，而是 spec 本身写错了：b"" in bytes 恒真，
-        # replace(b"", new, 1) 把 new 插到文件**开头**（实测），变异于是"成功"，
-        # 看起来像一次合法变异。这种变异没有任何语义，却会进入分母影响得分。
-        # 明确拒绝，而不是静默按"插入到开头"执行。
-        if not old_b:
-            results.append({
-                "id": m["id"], "status": "ERROR",
-                "detail": "Mutation 'old' is empty: an empty search pattern matches "
-                          "anywhere and would insert 'new' at offset 0, which is not "
-                          "a meaningful mutation. Give the exact source text to replace.",
-            })
-            continue
-        if old_b not in original_bytes:
-            results.append({"id": m["id"], "status": "SKIP_UNMATCHED", "detail": "Pattern 'old' not found."})
-            continue
-        mutated_bytes = original_bytes.replace(old_b, new_b, 1)
+        journal_path = wd / _JOURNAL_NAME
         try:
-            fp.write_bytes(mutated_bytes)
-            proc = subprocess.run(
-                test_cmd, cwd=str(wd), capture_output=True, text=True,
-                encoding="utf-8", errors="replace",
-                timeout=timeout_sec, check=False)
-            if proc.returncode != 0:
-                killed += 1
-                results.append({"id": m["id"], "status": "KILLED", "returncode": proc.returncode, "desc": m["desc"]})
-            else:
-                results.append({"id": m["id"], "status": "SURVIVED", "returncode": 0, "desc": m["desc"]})
-        except subprocess.TimeoutExpired:
-            killed += 1
-            results.append({"id": m["id"], "status": "KILLED_TIMEOUT", "desc": m["desc"]})
-        except OSError as exc:
-            # 命令在 baseline 时还在、到某个变异时消失（被删/权限变了）——
-            # 这不是 KILLED（没测到任何东西），标 ERROR 并排除出分母。
-            results.append({"id": m["id"], "status": "ERROR",
-                            "detail": f"test_cmd could not be executed: {exc}", "desc": m["desc"]})
-        finally:
-            fp.write_bytes(original_bytes)
-
-        # 进度汇报：每个变异跑完（无论 KILLED/SURVIVED/ERROR/SKIP）都回调一次，
-        # 让长任务（几十上百个变异、每个 subprocess timeout 可能到几十秒）能给
-        # MCP 客户端发 notifications/progress，避免误判超时。回调异常绝不影响主流程。
-        if _progress is not None:
-            done += 1
+            ids = ",".join(str(m["id"]) for m in mutations)
+            journal_path.write_text('{"mutations": [' + ids + ']}', encoding="utf-8")
+        except OSError:
+            journal_path = None
+        for m in mutations:
+            # 越界防护：拒绝绝对路径 / ".." / 指向外部的符号链接（见 _resolve_mutation_target）
+            fp = _resolve_mutation_target(wd, m["file"])
+            if fp is None:
+                results.append({
+                    "id": m["id"], "status": "ERROR",
+                    "detail": (f"Refusing to mutate '{m['file']}': mutation target must be a "
+                               f"relative path inside the working directory ({wd_resolved})."),
+                })
+                continue
+            if not fp.is_file():
+                results.append({"id": m["id"], "status": "ERROR", "detail": f"Missing file {m['file']}"})
+                continue
+            # 变异目标按**字节**读写，而不是 text。
+            # 原因（实测）：RTL 可能是 GBK/Shift-JIS/latin-1 编码（注释里 0xE9 等字节）。
+            # 若用 read_text(utf-8)：非 UTF-8 文件直接抛 UnicodeDecodeError 冒泡。
+            # 若退而用 errors="replace"：非法字节变 U+FFFD，而下面 finally 的
+            # write_text(original, utf-8) 会把**含 U+FFFD 的文本写回**——实测 latin-1
+            # RTL 的 2 个 0xe9 全部丢失、字节不再一致，RTL 被 try/finally 强还原
+            # **永久破坏**（这正是变异测试最不能接受的：测完把被测代码改坏了）。
+            # 按字节读写则 old/new 编成 UTF-8 字节去匹配，非 ASCII 字节原样保留。
+            original_bytes = fp.read_bytes()
+            old_b = m["old"].encode("utf-8")
+            new_b = m["new"].encode("utf-8")
+            # 空 old 不是"匹配到所有位置"，而是 spec 本身写错了：b"" in bytes 恒真，
+            # replace(b"", new, 1) 把 new 插到文件**开头**（实测），变异于是"成功"，
+            # 看起来像一次合法变异。这种变异没有任何语义，却会进入分母影响得分。
+            # 明确拒绝，而不是静默按"插入到开头"执行。
+            if not old_b:
+                results.append({
+                    "id": m["id"], "status": "ERROR",
+                    "detail": "Mutation 'old' is empty: an empty search pattern matches "
+                              "anywhere and would insert 'new' at offset 0, which is not "
+                              "a meaningful mutation. Give the exact source text to replace.",
+                })
+                continue
+            if old_b not in original_bytes:
+                results.append({"id": m["id"], "status": "SKIP_UNMATCHED", "detail": "Pattern 'old' not found."})
+                continue
+            mutated_bytes = original_bytes.replace(old_b, new_b, 1)
             try:
-                _progress(done, len(mutations), str(m["id"]))
-            except Exception:  # noqa: BLE001 - 进度回调失败不能杀死变异测试
+                fp.write_bytes(mutated_bytes)
+                proc = subprocess.run(
+                    test_cmd, cwd=str(wd), capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                    timeout=timeout_sec, check=False)
+                if proc.returncode != 0:
+                    killed += 1
+                    results.append({"id": m["id"], "status": "KILLED", "returncode": proc.returncode, "desc": m["desc"]})
+                else:
+                    results.append({"id": m["id"], "status": "SURVIVED", "returncode": 0, "desc": m["desc"]})
+            except subprocess.TimeoutExpired:
+                killed += 1
+                results.append({"id": m["id"], "status": "KILLED_TIMEOUT", "desc": m["desc"]})
+            except OSError as exc:
+                # 命令在 baseline 时还在、到某个变异时消失（被删/权限变了）——
+                # 这不是 KILLED（没测到任何东西），标 ERROR 并排除出分母。
+                results.append({"id": m["id"], "status": "ERROR",
+                                "detail": f"test_cmd could not be executed: {exc}", "desc": m["desc"]})
+            finally:
+                fp.write_bytes(original_bytes)
+
+            # 进度汇报：每个变异跑完（无论 KILLED/SURVIVED/ERROR/SKIP）都回调一次，
+            # 让长任务（几十上百个变异、每个 subprocess timeout 可能到几十秒）能给
+            # MCP 客户端发 notifications/progress，避免误判超时。回调异常绝不影响主流程。
+            if _progress is not None:
+                done += 1
+                try:
+                    _progress(done, len(mutations), str(m["id"]))
+                except Exception:  # noqa: BLE001 - 进度回调失败不能杀死变异测试
+                    pass
+
+        # 变异全部跑完且文件已在 finally 里还原 —— 删除事务日志，表示「无未完成
+        # 变异」。若上面任何一步抛出未捕获异常，日志会留下，下次运行据此报残留。
+        if journal_path is not None:
+            try:
+                journal_path.unlink(missing_ok=True)
+            except OSError:
                 pass
 
-    # 变异全部跑完且文件已在 finally 里还原 —— 删除事务日志，表示「无未完成
-    # 变异」。若上面任何一步抛出未捕获异常，日志会留下，下次运行据此报残留。
-    if journal_path is not None:
-        try:
-            journal_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    total = len(mutations)
-    # ERROR / SKIP_UNMATCHED 不是「存活」——它们根本没被测到。旧实现用
-    # survived = total - killed 把它们算成 survived 并留在分母里：
-    # 一个文件写错就凭空多一个「存活变异」，让本来 100% 的分数掉到 50%，
-    # 而报告里 survived 的语义（「测试台没杀掉的故障」）被污染。
-    errors = sum(1 for r in results if r["status"] == "ERROR")
-    skipped = sum(1 for r in results if r["status"] == "SKIP_UNMATCHED")
-    evaluated = total - errors - skipped
-    survived = evaluated - killed
-    score = round((killed / evaluated) * 100.0, 2) if evaluated else 0.0
-    # 会计不变式自检：这两条必须恒成立，否则报告里的数字会互相矛盾而无人发现。
-    #   killed + survived == evaluated        （每个被评估的变异非杀即活）
-    #   evaluated + errors + skipped == total （每个变异归入且仅归入一类）
-    # 计算式天然满足，但这里是**防御性断言**：将来若有人改计数逻辑（比如新增
-    # 一种 status 却忘了加进分类），能立即发现而不是产出自相矛盾的分数。
-    if killed + survived != evaluated or evaluated + errors + skipped != total:
-        return err_result(
-            "run_mutation",
-            f"Internal accounting inconsistency: total={total} evaluated={evaluated} "
-            f"killed={killed} survived={survived} errors={errors} skipped={skipped}. "
-            "The mutation score would be meaningless.",
-            data={"total": total, "evaluated": evaluated, "killed": killed,
-                  "survived": survived, "errors": errors, "skipped": skipped,
-                  "results": results},
-        )
-    data = {
-        "workdir": str(wd.resolve()),
-        "total": total,
-        "evaluated": evaluated,
-        "killed": killed,
-        "survived": survived,
-        "errors": errors,
-        "skipped": skipped,
-        "mutation_score": score,
-        "min_score": min_score,
-        "baseline": {"ran": True, "returncode": baseline.returncode,
-                     "output_tail": baseline_detail},
-        "results": results,
-    }
-    # 一个变异都没评估到（全 ERROR / 全 SKIP）时不能说「0% 得分」了事：
-    # 分母是 0，任何 min_score 比较都无意义，必须显式失败。
-    if evaluated == 0:
-        return err_result(
-            "run_mutation",
-            f"No mutation could be evaluated ({errors} error(s), {skipped} unmatched "
-            f"out of {total}). The mutation score is undefined; check that spec "
-            "'file'/'old' patterns point at existing in-sandbox files.",
-            data=data,
-        )
-    if score < min_score:
-        # 分数低于门槛时仍带 data：调用方需要看到逐个变异的 killed/survived
-        # 结果（哪些变异存活 = 测试盲区），否则只能看到一句「50% < 100%」。
-        return err_result(
-            "run_mutation",
-            f"Mutation score {score}% is below threshold {min_score}%.",
-            data=data,
-            diagnostics=[{"severity": "ERROR", "code": "E031", "path": "mutation_score", "message": f"{killed}/{total} killed ({score}% < {min_score}%)."}],
-        )
-    return ok_result("run_mutation", data)
+        total = len(mutations)
+        # ERROR / SKIP_UNMATCHED 不是「存活」——它们根本没被测到。旧实现用
+        # survived = total - killed 把它们算成 survived 并留在分母里：
+        # 一个文件写错就凭空多一个「存活变异」，让本来 100% 的分数掉到 50%，
+        # 而报告里 survived 的语义（「测试台没杀掉的故障」）被污染。
+        errors = sum(1 for r in results if r["status"] == "ERROR")
+        skipped = sum(1 for r in results if r["status"] == "SKIP_UNMATCHED")
+        evaluated = total - errors - skipped
+        survived = evaluated - killed
+        score = round((killed / evaluated) * 100.0, 2) if evaluated else 0.0
+        # 会计不变式自检：这两条必须恒成立，否则报告里的数字会互相矛盾而无人发现。
+        #   killed + survived == evaluated        （每个被评估的变异非杀即活）
+        #   evaluated + errors + skipped == total （每个变异归入且仅归入一类）
+        # 计算式天然满足，但这里是**防御性断言**：将来若有人改计数逻辑（比如新增
+        # 一种 status 却忘了加进分类），能立即发现而不是产出自相矛盾的分数。
+        if killed + survived != evaluated or evaluated + errors + skipped != total:
+            return err_result(
+                "run_mutation",
+                f"Internal accounting inconsistency: total={total} evaluated={evaluated} "
+                f"killed={killed} survived={survived} errors={errors} skipped={skipped}. "
+                "The mutation score would be meaningless.",
+                data={"total": total, "evaluated": evaluated, "killed": killed,
+                      "survived": survived, "errors": errors, "skipped": skipped,
+                      "results": results},
+            )
+        data = {
+            "workdir": str(wd.resolve()),
+            "total": total,
+            "evaluated": evaluated,
+            "killed": killed,
+            "survived": survived,
+            "errors": errors,
+            "skipped": skipped,
+            "mutation_score": score,
+            "min_score": min_score,
+            "baseline": {"ran": True, "returncode": baseline.returncode,
+                         "output_tail": baseline_detail},
+            "results": results,
+        }
+        # 一个变异都没评估到（全 ERROR / 全 SKIP）时不能说「0% 得分」了事：
+        # 分母是 0，任何 min_score 比较都无意义，必须显式失败。
+        if evaluated == 0:
+            return err_result(
+                "run_mutation",
+                f"No mutation could be evaluated ({errors} error(s), {skipped} unmatched "
+                f"out of {total}). The mutation score is undefined; check that spec "
+                "'file'/'old' patterns point at existing in-sandbox files.",
+                data=data,
+            )
+        if score < min_score:
+            # 分数低于门槛时仍带 data：调用方需要看到逐个变异的 killed/survived
+            # 结果（哪些变异存活 = 测试盲区），否则只能看到一句「50% < 100%」。
+            return err_result(
+                "run_mutation",
+                f"Mutation score {score}% is below threshold {min_score}%.",
+                data=data,
+                diagnostics=[{"severity": "ERROR", "code": "E031", "path": "mutation_score", "message": f"{killed}/{total} killed ({score}% < {min_score}%)."}],
+            )
+        return ok_result("run_mutation", data)
+    finally:
+        _release_dir_lock(_lock)
 
 
 if __name__ == "__main__":

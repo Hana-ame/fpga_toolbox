@@ -741,6 +741,128 @@ def test_mutation_spec_non_object_entries_are_rejected() -> None:
         assert r4["ok"] is True, str(r4.get("error"))[:250]
         assert r4["data"]["results"][0]["id"] == "M01", r4["data"]["results"]
 
+def test_concurrent_mutation_on_same_workdir_is_refused_not_misreported() -> None:
+    """Two `run_mutation` calls must not overlap on one workdir.
+
+    `run_mutation` rewrites RTL in place and restores it in a `finally`. If two
+    calls overlap on the same directory, the second one reads the *first* one's
+    mutated text, its `old` patterns no longer match, and every mutation degrades
+    to `SKIP_UNMATCHED`. Measured before the fix with 6 concurrent threads on one
+    directory: 5 of 6 threads reported `SKIP_UNMATCHED` with the error "No
+    mutation could be evaluated", while the identical input run serially reports
+    the real statuses (`SURVIVED`). So the tool told the user "nothing matched"
+    when in fact everything matched and survived -- a wrong conclusion drawn from
+    a race, i.e. exactly the silent-misreport class this project targets.
+
+    The fix takes an atomic `O_CREAT|O_EXCL` directory lock (`E032`) instead of
+    `fcntl.flock`, because flock does not exist on Windows and real users run this
+    on Windows / WSL mounts. A busy directory returns immediately with an
+    actionable message rather than blocking (blocking would look like a timeout
+    to an MCP client).
+
+    This test asserts three properties:
+      1. a second concurrent call is refused with E032 (not silently misreported),
+      2. the lock is released afterwards, so sequential runs keep working,
+      3. the RTL is restored byte-identically.
+    """
+    print("coverage: concurrent run_mutation on same workdir is refused with E032")
+    import json as _json
+    import tempfile
+    from pathlib import Path as _Path
+
+    from fpga_toolbox.registry import call_tool
+
+    orig = (
+        "module dut (\n"
+        "  input  logic a,\n"
+        "  input  logic b,\n"
+        "  output logic y\n"
+        ");\n"
+        "  assign y = a & b;\n"
+        "endmodule\n"
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        td = _Path(td)
+        (td / "dut.sv").write_text(orig, encoding="utf-8")
+        (td / "spec.json").write_text(_json.dumps({"mutations": [
+            {"id": "M01", "file": "dut.sv", "old": "a & b", "new": "a | b"},
+        ]}), encoding="utf-8")
+        (td / "run.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (td / "run.sh").chmod(0o755)
+
+        args = {
+            "workdir": str(td),
+            "mutation_spec": str(td / "spec.json"),
+            "test_cmd": ["sh", "run.sh"],
+            "timeout_sec": 30,
+        }
+
+        # 1) two genuinely concurrent calls: exactly one may evaluate mutations.
+        #    Driven through the public registry only (no private lock symbols), so
+        #    the pre-fix code fails on the ASSERTION, not on an ImportError.
+        import threading
+
+        lock_name = ".fpga_toolbox_mutation_lock"
+        outcomes = []
+
+        def _worker() -> None:
+            r = call_tool("run_mutation", dict(args))
+            d = r.get("data") or {}
+            codes = [x.get("code") for x in (r.get("diagnostics") or [])]
+            outcomes.append({
+                "ok": r.get("ok"),
+                "codes": codes,
+                "error": str(r.get("error") or ""),
+                "statuses": [x.get("status") for x in (d.get("results") or [])],
+                "total": d.get("total"),
+            })
+
+        threads = [threading.Thread(target=_worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=240)
+
+        assert len(outcomes) == 2, outcomes
+        busy = [o for o in outcomes if "E032" in o["codes"]]
+        ran = [o for o in outcomes if o not in busy]
+        # A concurrent loser must be told so explicitly (E032)...
+        assert len(busy) == 1, (
+            "with a directory lock exactly one concurrent call must be refused "
+            f"with E032; got outcomes={outcomes}"
+        )
+        msg = busy[0]["error"]
+        assert "already in progress" in msg, msg
+        # ...and the actionable message must say how to recover
+        assert lock_name in msg, msg
+        # ...and must NOT pretend to have evaluated anything
+        assert busy[0]["total"] is None, busy[0]
+        assert busy[0]["statuses"] == [], busy[0]
+        # The winner must report the REAL mutation status, never SKIP_UNMATCHED.
+        assert len(ran) == 1, outcomes
+        assert ran[0]["total"] == 1, ran[0]
+        assert ran[0]["statuses"] == ["SURVIVED"], (
+            "the call that won the lock must evaluate mutations normally; "
+            f"got {ran[0]}"
+        )
+
+        # 2) after release the very same call must work and report the real status
+        ok_run = call_tool("run_mutation", dict(args))
+        data = ok_run.get("data") or {}
+        assert data.get("total") == 1, data
+        assert [r.get("status") for r in (data.get("results") or [])] == ["SURVIVED"], data
+        # 3) lock released + RTL restored byte-identically
+        assert not (td / ".fpga_toolbox_mutation_lock").exists(), "directory lock was not released"
+        assert (td / "dut.sv").read_text(encoding="utf-8") == orig, "RTL not restored"
+
+        # 4) repeated sequential runs must not be blocked by a stale lock
+        for _ in range(2):
+            again = call_tool("run_mutation", dict(args))
+            assert (again.get("data") or {}).get("total") == 1, again
+            assert not (td / ".fpga_toolbox_mutation_lock").exists(), "stale lock after sequential run"
+
+
 def test_mutation_accounting_is_self_consistent() -> None:
     """缺陷 194: mutation 报告的数字必须自洽。
 
@@ -966,6 +1088,7 @@ def main() -> int:
     test_regfile_spec_type_and_value_validation()
     test_mutation_rejects_empty_old_pattern()
     test_mutation_spec_non_object_entries_are_rejected()
+    test_concurrent_mutation_on_same_workdir_is_refused_not_misreported()
     test_mutation_accounting_is_self_consistent()
     test_review_fixes_mutation_baseline_and_accounting()
     test_review_fixes_artifact_escaping_and_polarity()

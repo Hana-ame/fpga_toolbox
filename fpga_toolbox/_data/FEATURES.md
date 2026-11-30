@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，18 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，26 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -660,6 +660,11 @@ python3 -m fpga_toolbox audit_harness
 | `E000` | 缺必需段 |
 | `E001` | 必需端口未映射 |
 | `E002` | 数据宽度非法（非 32/64）|
+| `E007` | 契约/规格参数缺失 | `validate_contract` / `emit_testbench`：`spec_path` 为空或所指文件不存在。空值报「spec_path is empty」并说明该传什么；路径不存在报「Spec file not found」——两者归因不同，便于 agent 立即定位 |
+| `E008` | 网表参数缺失 | `clean_pt_netlist`：`in_verilog` 为空或网表文件不存在 |
+| `E009` | 仿真脚本参数缺失 | `run_sim`：`sim_script` 为空或脚本不存在 |
+| `E010` | RTL 路径参数缺失 | `extract_interfaces` / `detect_cdc` / `run_formal` / `run_yosys_lint` / `suggest_mutations`：`rtl_file` 为空或文件不存在 |
+| `E011` | 变异参数缺失 | `run_mutation`：`workdir` / `mutation_spec` 为空或路径不存在 |
 | `E010` | `out_of_scope_ports` 的输入端口缺 `tie_off` |
 | `E011` | 契约端口在 RTL 中不存在 |
 | `E012` | 端口方向不符 |
@@ -677,8 +682,10 @@ python3 -m fpga_toolbox audit_harness
 | `E023` | `run_sim` | 套件静默跳过 |
 | `E024` | `run_sim` | 要求波形却无有效产物（缺 `--trace` 时 verilator 静默忽略 `$dumpvars`）；或 `require_waveform` 与 `waveform` 矛盾 |
 | `E025` | `run_sim` | `waveform_format=fst` 但环境缺 lz4 开发头文件，无法构建 `--trace-fst` |
+| `E026` | `run_yosys_lint` / `run_formal` | `top` 不是严格 SV 标识符。`top` 被直接拼进 `yosys -p` 脚本，`;` 可串联任意 Yosys 命令（实测可通过 `write_verilog` 写任意文件），故拒绝一切非标识符输入 |
 | `E030` | `run_mutation` | 残留变异未还原 |
 | `E031` | `run_mutation` | 变异得分低于门槛 |
+| `E032` | `run_mutation` | 同一 `workdir` 上已有另一次变异测试在进行（目录级互斥锁被占用）。`run_mutation` 会就地改写 RTL 再还原，重叠执行时后来者读到的是前者变异后的文本，`old` 匹配不上，每个变异体都退化成 `SKIP_UNMATCHED` —— 用户会看到「所有变异都没匹配上」这种与事实相反的结论（实测 6 线程并发：5 个报 SKIP_UNMATCHED，而同一输入串行时均为正常的 `SURVIVED`）。锁用 `O_CREAT\|O_EXCL` 原子创建而非 `fcntl.flock`（Windows 无 flock），被占用时立即报错而不阻塞（阻塞在 MCP 客户端看来像超时） |
 | `E040` | `audit_harness` | 自审计护栏失效 |
 | `E051` | `clean_pt_netlist` | 清理后仍残留黑盒实例 |
 
@@ -691,6 +698,9 @@ python3 -m fpga_toolbox audit_harness
 | `W011` | `extract_interfaces` | 未检测到复位，用默认值 |
 | `W012` | `extract_interfaces` | builtin 解析到 SV interface 端口，建议装 slang |
 | `W013` | `extract_interfaces` | slang 回退对调用方可见 |
+| `W017` | `index_repo` / `resolve_deps` | `` `include `` 的文件只在**大小写不敏感**文件系统上能解析 —— 仓库里实际文件名的大小写不同。这类代码在 Windows/macOS 能编译、在 Linux 失败，是最常见的跨平台陷阱；旧实现在此静默跳过，只表现为「依赖闭包不完整、零诊断」 |
+| `W016` | `run_sim` | 日志里**没有任何** `== sim: <name> ==` 套件头 —— 脚本跑完了但没有任何断言/套件结果被验证。不判失败（可能只是编译/清屏脚本，且未指定 `expected_suites` 时零套件是合法情形），但必须告警，避免调用方把「脚本退出 0」当成「仿真验证通过」 |
+| `W015` | `extract_interfaces` | 端口位宽表达式无法求值（典型 `logic [W-1:0]` 而参数 W 未定义）。该端口 width 报为 **0（未知）** 而非静默退化成 1 bit，并在 message 里给出原始表达式；下游据此走保守路径，避免用错误宽度生成 TB |
 | `W014` | `run_sim` | `waveform=true` 却没产出波形文件（脚本可能不响应 `WAVE=1` / 缺 `--trace`）；`require_waveform=true` 会把它升级成 `E024` 硬错误 |
 | `W050` | `render_visual_report` | HTML 标签不平衡 |
 | `W051` | `render_visual_report` | 规则行数不一致 |
@@ -701,6 +711,14 @@ python3 -m fpga_toolbox audit_harness
 | `W056` | `emit_testbench` | DUT 还有其它总线接口未被该 TB 驱动/检查，其端口保持悬空 |
 | `W057` | `emit_testbench` | 同一 RTL 文件里还有别的模块带相同协议接口，但 TB 只针对选中的那个 |
 | `W058` | `index_repo` | 同一 module 在多个文件中定义（旧版本/备份残留），一起编译会 `Duplicate declaration` |
+| `W060` | `parse_vivado_qor` | utilization 报告非空但未解析出任何资源行（表格格式可能不匹配；不假通过） |
+| `W061` | `parse_yosys_stat` | stat 报告非空但未解析出 Number of cells/wires/wire bits、Chip area 或任何 cell 行（格式可能不匹配；返回 ok=False，绝不把「什么都没读到」当成功） |
+| `W062` | `parse_yosys_stat` | nextpnr 报告非空但未解析出任何 Device utilisation 行（格式可能不匹配；返回 ok=False） |
+| `W063` | `parse_dc_pt_qor` | QoR 报告非空但未解析出任何时序/面积指标（格式可能不匹配；返回 ok=False，timing_clean 为 None 表示未知而非「时序脏」） |
+| `E092` | `detect_cdc`：检测到**未同步**的跨时钟域采样（`sync_chain_depth == 1`，即目标时钟域只打了一拍就使用）。已沿同域下游寄存器回溯同步链深度：`depth>=2` 视为两级同步器形态（`synchronized=True, risk=LOW`）不告警；本码仅对单级跨域采样告警，提示人工确认是否需要加同步器 |
+| `E082` | `aggregate_seed_medians`：`runs` 为空列表。对 0 个 run 求种子中位数不构成结论，返回 ok=False（避免把「没有运行数据」当成「聚合成功」） |
+| `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
+| `E061` | `parse_vivado_qor` | 时序门禁失败：`require_timing_clean=true` 但 WNS<0 或有 failing endpoints；fail-closed |
 | `W101` | `copy_sandbox` | 被 include 的文件未进沙箱 |
 | `W102` | `index_repo` | 例化了仓库内无定义的模块 |
 
@@ -713,6 +731,24 @@ python3 -m fpga_toolbox audit_harness
 | `E048` | K-2015.06 调用 `write_db` 报 `UID-530` |
 | `E049` | `Received Signal 15` 或磁盘满 |
 | `E050` | 旧 `simv` / 截断日志 |
+
+### `coverage_gate` 专用（覆盖率门禁）
+
+| 码 | 含义 |
+|---|---|
+| `E090` | 覆盖率报告无法解析（不是 `# SystemC::Coverage` 报告且 `verilator_coverage` 不可用）；fail-closed，绝不隐式通过 |
+| `E091` | 覆盖率门禁失败：line/toggle/branch 覆盖率低于配置下限（`min_line`/`min_toggle`/`min_branch`） |
+
+### `parse_yosys_lint` 专用（综合侧 Lint 门禁）
+
+| 码 | 含义 |
+|---|---|
+| `E070` | 综合推断出 Latch（`Latch inferred` / `$dlatch` / `$_DLATCH_*` cell）；仿真可能碰巧通过，综合后行为不确定 —— fail-closed |
+| `E071` | 检测到组合环（`combinational loop`）；不可时序收敛 —— fail-closed |
+| `E052` | `run_yosys_lint` 跑 Yosys 综合超时（`timeout` 秒） |
+| `E072` | Yosys 前端非零退出（语法/结构错误，没综合成）—— 不能算「综合干净」通过 |
+| `E080` | `run_formal`：断言被证伪（Yosys 日志 `model found: FAIL`）。**注意 Yosys 此时退出码仍为 0**，所以必须从日志判定，不能看 returncode |
+| `E081` | `run_formal`：无法判定证明结果（日志既无 SUCCESS 也无 FAIL），或 RTL 里**没有任何 assert**（Yosys 对零断言也打印 SUCCESS = 空洞真）。验证了 0 条性质不是通过 |
 
 ---
 
@@ -763,7 +799,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 17 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 26 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

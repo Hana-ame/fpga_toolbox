@@ -685,6 +685,7 @@ python3 -m fpga_toolbox audit_harness
 | `E026` | `run_yosys_lint` / `run_formal` | `top` 不是严格 SV 标识符。`top` 被直接拼进 `yosys -p` 脚本，`;` 可串联任意 Yosys 命令（实测可通过 `write_verilog` 写任意文件），故拒绝一切非标识符输入 |
 | `E030` | `run_mutation` | 残留变异未还原 |
 | `E031` | `run_mutation` | 变异得分低于门槛 |
+| `E032` | `run_mutation` | 同一 `workdir` 上已有另一次变异测试在进行（目录级互斥锁被占用）。`run_mutation` 会就地改写 RTL 再还原，重叠执行时后来者读到的是前者变异后的文本，`old` 匹配不上，每个变异体都退化成 `SKIP_UNMATCHED` —— 用户会看到「所有变异都没匹配上」这种与事实相反的结论（实测 6 线程并发：5 个报 SKIP_UNMATCHED，而同一输入串行时均为正常的 `SURVIVED`）。锁用 `O_CREAT\|O_EXCL` 原子创建而非 `fcntl.flock`（Windows 无 flock），被占用时立即报错而不阻塞（阻塞在 MCP 客户端看来像超时） |
 | `E040` | `audit_harness` | 自审计护栏失效 |
 | `E051` | `clean_pt_netlist` | 清理后仍残留黑盒实例 |
 
