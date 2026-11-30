@@ -12,7 +12,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -79,23 +79,91 @@ _JOURNAL_NAME = ".fpga_toolbox_mutation_journal"
 #: 像超时。
 _LOCK_NAME = ".fpga_toolbox_mutation_lock"
 
+#: 陈旧锁的回收宽限（秒）。持有者进程已死但锁文件还在时，立刻回收；
+#: 但若锁文件刚被创建、PID 又读不出来（写出前崩溃），短暂等待避免误删。
+_PID_ALIVE_UNKNOWN_IS_ALIVE = True
 
-def _acquire_dir_lock(wd: Path) -> Optional[Path]:
-    """原子创建目录锁；已被占用时返回 None（调用方报可操作的错误）。"""
-    lock = wd / _LOCK_NAME
+
+def _pid_alive(pid: int) -> Optional[bool]:
+    """判断 pid 是否仍在运行；无法判断时返回 None。
+
+    返回 None 与 False 必须区别对待：None 表示「不知道」，调用方必须按
+    存活处理（**宁可不回收，也不能误删别人正持有的锁**）。只有确定的
+    ProcessLookupError / ESRCH 才算「已死」。
+    """
+    if pid <= 0:
+        return None
     try:
-        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    except FileExistsError:
+        os.kill(pid, 0)
+    except ProcessLookupError:      # POSIX: ESRCH, 确定不存在
+        return False
+    except PermissionError:         # 存在但属于别的用户 -> 存活
+        return True
+    except (OSError, AttributeError, ValueError):
+        # Windows 没有 os.kill(pid, 0) 语义；AttributeError/通用 OSError 都
+        # 不能作为「已死」的证据。
         return None
+    return True
+
+
+def _read_lock_pid(lock: Path) -> Optional[int]:
+    try:
+        raw = lock.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        # 无权限等异常：不阻塞流程，退化为不加锁（与旧行为一致）
         return None
-    else:
+    if not raw:
+        return None
+    try:
+        return int(raw.split()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def _acquire_dir_lock(wd: Path) -> Tuple[Optional[Path], str]:
+    """原子创建目录锁。
+
+    返回 ``(lock, reason)``：
+      * ``(Path, "")``   —— 拿到锁（含回收死进程遗留的陈旧锁）
+      * ``(None, why)``  —— 被另一个**仍存活**的持有者占着，``why`` 说明情况
+
+    陈旧锁回收是必需的：`_acquire_dir_lock` 上一版只看锁文件是否存在，
+    于是 MCP server 被 SIGKILL / 崩溃后锁文件永久残留，**之后每一次**
+    `run_mutation` 都被永久拒绝（实测：手写一个 pid=999999 的锁文件后，
+    工具再也跑不起来）。那不是互斥，是把自己锁死在外面。
+
+    只有「持有者进程确定已死」才回收。pid 读不出来或平台不支持探测时
+    一律按存活处理 —— 误删别人正持有的锁会让并发保护彻底失效，比多拒绝
+    一次危险得多。
+    """
+    lock = wd / _LOCK_NAME
+    for _attempt in range(2):
         try:
-            os.write(fd, str(os.getpid()).encode())
-        finally:
-            os.close(fd)
-        return lock
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            holder = _read_lock_pid(lock)
+            alive = _pid_alive(holder) if holder is not None else None
+            if alive is False:
+                # 持有者确定已死 —— 回收并重试一次
+                try:
+                    lock.unlink(missing_ok=True)
+                except OSError:
+                    return None, (f"lock file '{_LOCK_NAME}' exists and its holder pid "
+                                  f"{holder} is dead, but the stale lock could not be removed.")
+                continue
+            if holder is None:
+                return None, (f"lock file '{_LOCK_NAME}' exists but records no readable pid.")
+            return None, (f"lock file '{_LOCK_NAME}' is held by pid {holder}, which is still running.")
+        except OSError:
+            # 无权限等异常：不阻塞流程，退化为不加锁（与旧行为一致）
+            return None, ""
+        else:
+            try:
+                os.write(fd, str(os.getpid()).encode())
+            finally:
+                os.close(fd)
+            return lock, ""
+    # 两次都撞上 FileExistsError（可能有人抢先重建了锁）
+    return None, f"lock file '{_LOCK_NAME}' kept reappearing while acquiring it."
 
 
 def _release_dir_lock(lock: Optional[Path]) -> None:
@@ -356,19 +424,22 @@ def tool_run_mutation(
     # 目录级互斥：从写 journal 到还原完成期间，本目录的 RTL 处于被改写的
     # 中间态。并发进入会让彼此看到对方的变异文本，匹配失败后退化成
     # SKIP_UNMATCHED，给出与事实相反的变异得分（见 _LOCK_NAME 注释）。
-    _lock = _acquire_dir_lock(wd)
+    _lock, _lock_why = _acquire_dir_lock(wd)
     if _lock is None:
-        return err_result(
-            "run_mutation",
-            f"Another run_mutation is already in progress in {workdir}. "
-            "Refusing to run concurrently: the RTL is temporarily mutated, so a "
-            "second run would read mutated sources and misreport every mutation as "
-            "unmatched. Wait for the other run to finish (or run it in a separate "
-            f"sandbox directory). If no other run is active, delete the stale lock "
-            f"file '{_LOCK_NAME}' in that directory.",
-            diagnostics=[{"severity": "ERROR", "code": "E032", "path": _LOCK_NAME,
-                          "message": "Concurrent run_mutation on the same workdir is not allowed."}],
-        )
+        if not _lock_why:
+            # 无权限等异常：退化为不加锁（与旧行为一致），不阻断流程
+            _lock = None
+        else:
+            return err_result(
+                "run_mutation",
+                f"Another run_mutation is already in progress in {workdir}. "
+                "Refusing to run concurrently: the RTL is temporarily mutated, so a "
+                "second run would read mutated sources and misreport every mutation as "
+                "unmatched. Wait for the other run to finish (or run it in a separate "
+                f"sandbox directory). Detail: {_lock_why}",
+                diagnostics=[{"severity": "ERROR", "code": "E032", "path": _LOCK_NAME,
+                              "message": "Concurrent run_mutation on the same workdir is not allowed."}],
+            )
     try:
         journal_path = wd / _JOURNAL_NAME
         try:

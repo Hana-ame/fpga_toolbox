@@ -741,6 +741,122 @@ def test_mutation_spec_non_object_entries_are_rejected() -> None:
         assert r4["ok"] is True, str(r4.get("error"))[:250]
         assert r4["data"]["results"][0]["id"] == "M01", r4["data"]["results"]
 
+def test_stale_mutation_lock_is_reclaimed_but_live_lock_is_respected() -> None:
+    """A crashed run must not lock the tool out forever; a live run must still block.
+
+    The directory lock added for concurrency is a FILE. If the process crashes
+    (SIGKILL, MCP server restart, OOM) the file survives, and a naive
+    "file exists => busy" check rejects **every subsequent run forever**. Measured
+    before this fix: writing a lock file containing pid 999999 (a pid that does not
+    exist) made `run_mutation` permanently return E032 for that directory, with no
+    way forward except knowing to delete an internal dot-file by hand.
+
+    The fix records the holder pid and reclaims the lock only when that pid is
+    provably dead (`os.kill(pid, 0)` -> ProcessLookupError). Everything uncertain
+    (unreadable pid, unsupported platform) is treated as ALIVE, because wrongly
+    stealing a lock breaks concurrency protection, which is worse than one extra
+    refusal.
+
+    This test pins down all three behaviours:
+      1. a lock whose holder pid is dead is reclaimed and the run succeeds,
+      2. a lock whose holder pid is alive is still refused with E032,
+      3. within one process (same pid, different threads) the lock is NOT stolen.
+    """
+    print("coverage: stale mutation lock reclaimed, live lock respected")
+    import json as _json
+    import os
+    import tempfile
+    import threading
+    from pathlib import Path as _Path
+
+    from fpga_toolbox.registry import call_tool
+
+    orig = (
+        "module dut (\n"
+        "  input  logic a,\n"
+        "  input  logic b,\n"
+        "  output logic y\n"
+        ");\n"
+        "  assign y = a & b;\n"
+        "endmodule\n"
+    )
+    lock_name = ".fpga_toolbox_mutation_lock"
+
+    with tempfile.TemporaryDirectory() as td:
+        td = _Path(td)
+        (td / "dut.sv").write_text(orig, encoding="utf-8")
+        (td / "spec.json").write_text(_json.dumps({"mutations": [
+            {"id": "M01", "file": "dut.sv", "old": "a & b", "new": "a | b"},
+        ]}), encoding="utf-8")
+        (td / "run.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (td / "run.sh").chmod(0o755)
+        args = {
+            "workdir": str(td),
+            "mutation_spec": str(td / "spec.json"),
+            "test_cmd": ["sh", "run.sh"],
+            "timeout_sec": 30,
+        }
+        lock = td / lock_name
+
+        # --- 1) dead holder: lock must be reclaimed, run must succeed -----------
+        # 999999 is far beyond any realistic pid on this system; verified below.
+        dead_pid = 999999
+        try:
+            os.kill(dead_pid, 0)
+            alive_when_should_be_dead = True
+        except ProcessLookupError:
+            alive_when_should_be_dead = False
+        except OSError:
+            alive_when_should_be_dead = True
+        if alive_when_should_be_dead:
+            print("  skip: pid 999999 unexpectedly exists on this machine")
+        else:
+            lock.write_text(str(dead_pid), encoding="utf-8")
+            r = call_tool("run_mutation", dict(args))
+            data = r.get("data") or {}
+            codes = [d.get("code") for d in (r.get("diagnostics") or [])]
+            assert "E032" not in codes, (
+                "a lock held by a dead pid must be reclaimed, not treated as busy; "
+                f"got {r.get('error')}"
+            )
+            # it must actually have run: the real status is reported
+            assert data.get("total") == 1, data
+            assert [x.get("status") for x in (data.get("results") or [])] == ["SURVIVED"], data
+            assert not lock.exists(), "reclaimed lock must be released after the run"
+
+        # --- 2) live holder: must still be refused ------------------------------
+        # our own pid is alive by definition
+        lock.write_text(str(os.getpid()), encoding="utf-8")
+        r2 = call_tool("run_mutation", dict(args))
+        codes2 = [d.get("code") for d in (r2.get("diagnostics") or [])]
+        assert r2.get("ok") is False, r2
+        assert "E032" in codes2, (codes2, r2.get("error"))
+        assert "still running" in str(r2.get("error") or ""), r2.get("error")
+        # it must not have touched the RTL
+        assert (td / "dut.sv").read_text(encoding="utf-8") == orig
+        lock.unlink(missing_ok=True)
+
+        # --- 3) same-process threads: same pid must NOT be treated as stale -----
+        outcomes = []
+
+        def _worker() -> None:
+            rr = call_tool("run_mutation", dict(args))
+            outcomes.append([d.get("code") for d in (rr.get("diagnostics") or [])])
+
+        threads = [threading.Thread(target=_worker) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=240)
+        refused = [o for o in outcomes if "E032" in o]
+        assert len(refused) == len(outcomes) - 1, (
+            "with N same-process threads exactly N-1 must be refused: a lock whose "
+            f"pid equals our own pid is ALIVE, never stale; got outcomes={outcomes}"
+        )
+        assert not lock.exists(), "lock leaked after the threaded run"
+        assert (td / "dut.sv").read_text(encoding="utf-8") == orig, "RTL not restored"
+
+
 def test_concurrent_mutation_on_same_workdir_is_refused_not_misreported() -> None:
     """Two `run_mutation` calls must not overlap on one workdir.
 
@@ -1089,6 +1205,7 @@ def main() -> int:
     test_mutation_rejects_empty_old_pattern()
     test_mutation_spec_non_object_entries_are_rejected()
     test_concurrent_mutation_on_same_workdir_is_refused_not_misreported()
+    test_stale_mutation_lock_is_reclaimed_but_live_lock_is_respected()
     test_mutation_accounting_is_self_consistent()
     test_review_fixes_mutation_baseline_and_accounting()
     test_review_fixes_artifact_escaping_and_polarity()
