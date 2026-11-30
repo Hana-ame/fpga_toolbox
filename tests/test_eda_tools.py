@@ -362,6 +362,66 @@ def test_run_sim_backend_dispatch() -> None:
             assert "E020" in codes or "cocotb" in (r.get("error") or "").lower(), r
 
 
+def test_run_sim_waveform_feeds_diagnose_waveform() -> None:
+    """跨工具契约：run_sim 产出的波形必须能被 diagnose_waveform 直接消费。
+
+    run_sim 的 data.waveform.files[i].path 是它发现的波形文件；
+    diagnose_waveform 的入参是 waveform_path。两者是文档上的一对，但没有
+    任何测试锁定这条跨工具链 —— 每个工具独立测过，组合起来是否可用没人管。
+    这类「unit 全绿、组合是坏的」缺口在本次会话里已出现多次（如
+    suggest_mutations 产出的 spec 喂不进 run_mutation、emit_testbench 的
+    Makefile 喂进 run_sim 因缺 cocotbext 报笼统 E022）。
+
+    本测试跑一次真实 iverilog 仿真，把 run_sim 报出的波形路径原样喂给
+    diagnose_waveform，断言能解析出信号与时间范围。
+    """
+    print("contract: run_sim waveform -> diagnose_waveform")
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+    from fpga_toolbox.registry import call_tool
+
+    if not (shutil.which("iverilog") and shutil.which("vvp")):
+        print("  (skipped: iverilog not installed)")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        work = _P(td)
+        (work / "tb.v").write_text(
+            "module tb;\n"
+            "  logic clk = 1'b0; logic [3:0] cnt = 4'd0;\n"
+            "  always #5 clk = ~clk;\n"
+            "  always_ff @(posedge clk) cnt <= cnt + 4'd1;\n"
+            "  initial begin\n"
+            "    $dumpfile(\"wave.vcd\"); $dumpvars(0, tb);\n"
+            "    #100 $display(\"== sim: basic =\");\n"
+            "    $display(\"PASS: basic ok\"); $finish;\n"
+            "  end\n"
+            "endmodule\n", encoding="utf-8")
+        (work / "sim.sh").write_text(
+            '#!/bin/sh\ncd "$(dirname "$0")"\n'
+            "iverilog -g2012 -o sim.out tb.v && vvp sim.out\n",
+            encoding="utf-8")
+        (work / "sim.sh").chmod(0o755)
+
+        sim = call_tool("run_sim", {
+            "sim_script": str(work / "sim.sh"), "backend": "iverilog",
+            "timeout_sec": 120, "waveform": True, "require_waveform": True,
+        })
+        assert sim["ok"], (sim.get("error"), sim.get("diagnostics"))
+        waves = ((sim.get("data") or {}).get("waveform") or {}).get("files") or []
+        assert waves, "run_sim reported ok but produced no waveform file"
+
+        wave_path = waves[0]["path"]
+        diag = call_tool("diagnose_waveform", {"waveform_path": wave_path})
+        assert diag["ok"], (wave_path, diag.get("error"), diag.get("diagnostics"))
+        dd = diag.get("data") or {}
+        # the VCD must actually be parsed into signals + a time window
+        assert dd.get("signal_count", 0) >= 1, dd
+        tr = dd.get("time_range") or {}
+        assert tr.get("end", 0) > 0, tr
+
+
 def test_run_sim_cocotb_backend_checks_cocotbext_axi() -> None:
     """run_sim 的 cocotb 后端必须检查 cocotbext-axi，并给出对应的 pip 命令。
 
@@ -793,6 +853,7 @@ def main() -> int:
     test_generate_remote_run_script_tool()
     test_run_sim_backend_dispatch()
     test_run_sim_cocotb_backend_checks_cocotbext_axi()
+    test_run_sim_waveform_feeds_diagnose_waveform()
     test_run_sim_iverilog_backend_real_run()
     test_emit_testbench_iverilog_backend()
     test_parse_vivado_qor_resources_and_timing()
