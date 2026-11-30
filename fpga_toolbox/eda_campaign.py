@@ -1746,6 +1746,7 @@ def _resolve_cross_domain_source(
     return None
 
 
+@_requires_tool("yosys")
 def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     """检测跨时钟域（CDC）采样隐患：一个时钟域的寄存器被另一个域的寄存器采样。
 

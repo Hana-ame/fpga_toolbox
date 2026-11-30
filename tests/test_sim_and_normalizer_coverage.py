@@ -85,6 +85,22 @@ def test_junit_no_triple_counting_and_bool_not_numeric() -> None:
         assert (ok["data"] or {}).get("coverage_summary", {}).get("line") == 50, ok
 
 
+def _eda_available() -> bool:
+    """零 EDA 环境下 run_sim(verilator) 会 fail-closed（E020），那些用例必须跳过。
+
+    缺这个守卫时，零 EDA 环境跑门禁会在 Layer 4 的测试收集阶段直接崩溃，而不是
+    安全跳过 —— 实测（隐藏 verilator/iverilog/yosys/slang 后）：
+    `test_run_sim_no_suite_header_warns` 断言 r["ok"] is True 但拿到
+    "Verilator requirement unmet: verilator not found"，整个 verify_invariants
+    在到达 Layer 4 之前就崩。这与 W016 告警逻辑无关，纯粹是缺 skip 守卫。
+    """
+    # 必须与 run_sim 的判定**完全一致**：只查"是否安装"不够 —— 本机
+    # verilator 5.020 存在但低于 run_sim 要求的 5.040，run_sim 会返回 E020，
+    # 此时用例仍应跳过。用 probe_eda_env() 拿到与 run_sim 同源的门槛判定。
+    from fpga_toolbox.eda_env import probe_eda_env
+    return bool(probe_eda_env()["verilator"]["meets_min_version"])
+
+
 def test_run_sim_no_suite_header_warns(tmp_path: "Path") -> None:
     """脚本跑完但日志零套件头时必须给 W016 告警（不能静默无提示）。
 
@@ -100,6 +116,9 @@ def test_run_sim_no_suite_header_warns(tmp_path: "Path") -> None:
 
     修法：给 W016 告警（不改 ok，因为「只跑编译/清屏脚本」是合法用法）。
     """
+    if not _eda_available():
+        print("  (skipped: verilator not installed -- zero-EDA environment)")
+        return
     import stat
     from pathlib import Path as _P
 
@@ -766,6 +785,9 @@ def test_suite_verification_works_without_expected_list() -> None:
          一个真实崩溃被报告成核对通过。且 `failed` 只从 expected_suites 里取，
          无预期时恒为 []。
     """
+    if not _eda_available():
+        print("  (skipped: verilator not installed)")
+        return
     print("coverage: suite verification works without expected list")
     from fpga_toolbox.sim_runner import verify_suite_identities
 
@@ -825,6 +847,9 @@ def test_log_files_are_deduplicated() -> None:
 
     修复：按 realpath 去重（符号链接/相对路径写法不同但指向同一文件时也合并）。
     """
+    if not _eda_available():
+        print("  (skipped: verilator not installed)")
+        return
     print("coverage: log files are deduplicated")
 
     from fpga_toolbox.registry import call_tool

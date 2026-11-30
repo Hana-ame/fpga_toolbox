@@ -751,6 +751,7 @@ def main() -> int:
     test_emit_icarus_script_pcie_params_and_path_quoting()
     test_copy_sandbox_same_dir_include_not_false_positive()
     test_suggest_mutations_skips_comments_and_strings()
+    test_cdc_rtlil_helpers_zero_eda()
     test_detect_cdc_comb_before_sync_not_downgraded()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
@@ -940,6 +941,76 @@ def test_suggest_mutations_skips_comments_and_strings() -> None:
         assert any("(line 32)" in m["desc"] for m in muts2), (
             f"the surviving mutation must be on the COVERED line; got "
             f"{[m['desc'] for m in muts2]}")
+
+
+def test_cdc_rtlil_helpers_zero_eda() -> None:
+    r"""零 EDA 单测：直接喂合成 RTLIL 覆盖 detect_cdc 的纯 Python 解析器。
+
+    这四个函数都是纯字符串/字典逻辑，但原先只在装有 yosys 的分支里被间接触发
+    —— 零 EDA 环境（CI test-no-eda 节点）跑 Layer 4 时它们全部未覆盖，门禁报
+    `Coverage 267/273`。这里用合成 RTLIL 直接构造输入，不需要任何 EDA 工具。
+
+    同时锁定 detect_cdc 曾有的两个解析缺陷：
+      * `connect \Y { \a \b }` 拼接 / `\bus [0]` 位选里 `\s` 在正则里是空白类，
+        用 `\\(\S+)` 会漏掉，信号名必须去前导反斜杠（_rtlil_bare）才能和
+        q_domain 对上；
+      * 组合驱动必须能穿透 mux/and 回溯到真正的跨域寄存器。
+    """
+    from fpga_toolbox.eda_campaign import (
+        _parse_rtlil_comb_drivers,
+        _parse_rtlil_derived_clocks,
+        _resolve_cross_domain_source,
+        _rtlil_bare,
+    )
+
+    # --- _rtlil_bare: strip leading backslash, keep auto-generated names ---
+    assert _rtlil_bare("\\src_q") == "src_q"
+    assert _rtlil_bare("src_q") == "src_q"
+    assert _rtlil_bare("$0\\s1[1:0]") == "$0\\s1[1:0]"  # 无前导反斜杠，原样保留
+
+    # --- synthetic RTLIL: a mux fed by a cross-domain register ---
+    rtlil = (
+        "module \\dut\n"
+        "  cell $mux $ternary$1\n"
+        "    connect \\A \\zero\n"
+        "    connect \\B \\src_q\n"
+        "    connect \\S \\sel\n"
+        "    connect \\Y \\muxed\n"
+        "  end\n"
+        "  cell $and $and$2\n"
+        "    connect \\A \\src_q\n"
+        "    connect \\B \\en\n"
+        "    connect \\Y \\anded\n"
+        "  end\n"
+        "  cell $dff $dff$3\n"
+        "    connect \\CLK \\clk_b\n"
+        "    connect \\D \\muxed\n"
+        "    connect \\Q \\s1\n"
+        "  end\n"
+        "end\n"
+    )
+
+    drv = _parse_rtlil_comb_drivers(rtlil)
+    # mux has inputs A/B/S; and has A/B; both outputs recorded
+    assert drv["muxed"][0] == "$mux"
+    assert set(drv["muxed"][1]) == {"zero", "src_q", "sel"}
+    assert drv["anded"][0] == "$and"
+    assert set(drv["anded"][1]) == {"src_q", "en"}
+
+    # a pure register signal resolves to itself (no comb driver)
+    assert _resolve_cross_domain_source("src_q", drv, {"src_q": "clk_a"}, "clk_b") == "src_q"
+    # a comb-driven signal backtracks THROUGH the mux to the real source
+    assert _resolve_cross_domain_source("muxed", drv, {"src_q": "clk_a"}, "clk_b") == "src_q"
+    # same-clock destination => not a crossing (None)
+    assert _resolve_cross_domain_source(
+        "muxed", drv, {"src_q": "clk_b"}, "clk_b") is None
+    # an undriven/unknown signal => None
+    assert _resolve_cross_domain_source("nope", drv, {"src_q": "clk_a"}, "clk_b") is None
+
+    # derived-clock graph: muxed/anded both trace back to src_q
+    derived = _parse_rtlil_derived_clocks(rtlil)
+    assert derived["muxed"] == {"zero", "sel", "src_q"}
+    assert derived["anded"] == {"en", "src_q"}
 
 
 def test_detect_cdc_comb_before_sync_not_downgraded() -> None:
