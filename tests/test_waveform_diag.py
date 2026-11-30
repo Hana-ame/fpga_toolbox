@@ -585,6 +585,62 @@ def test_ahb_real_deadlock_reports_signal_name_not_vcd_id(tmp_path):
         f"ready_signal must name the HREADY signal, not the VCD id symbol; got {rs!r}")
 
 
+
+
+def test_apb_deadlock_channel_prefix_pairing(tmp_path):
+    """APB 死锁必须按**通道前缀**配对，支持 s_apb_psel/s_apb_pready。
+
+    旧实现只在**同 scope** 内找 `{prefix}.pready`，配不上
+    `s_apb_psel`/`s_apb_pready` 这类「前缀写在同一 basename 里」的常见命名
+    （实测漏报）。同时锁：常高 PREADY（always-ready）不得误报。
+    """
+    from fpga_toolbox.waveform_scan import _scan, _find_apb_deadlocks
+
+    # 真死锁：PSEL 拉高，PREADY 起始为低且从未拉高
+    # VCD $var 格式：$var <type> <width> <ID> <NAME> $end（ID 在 NAME 之前）
+    sigs = ("$var wire 1 ! s_apb_psel $end\n"
+            '$var wire 1 " s_apb_penable $end\n'
+            "$var wire 1 # s_apb_pready $end\n")
+    # VCD 值变化行必须是「值+id」，裸数字会被解析器跳过
+    body = ("#0\n$dumpvars\n0!\n0\"\n0#\n$end\n"
+            "#10\n1!\n1\"\n#60\n")
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    dl = _find_apb_deadlocks(_scan(vcd, None, None))
+    assert len(dl) == 1, (
+        "a PSEL high with a never-high PREADY (s_apb_ prefix) is a deadlock; "
+        f"got {[(d['valid_signal'], d['ready_signal']) for d in dl]}")
+    assert dl[0]["ready_signal"].endswith("s_apb_pready"), dl[0]
+
+    # always-high PREADY -> 不得误报
+    sigs2 = ("$var wire 1 ! s_apb_psel $end\n"
+             "$var wire 1 # s_apb_pready $end\n")
+    body2 = "#0\n$dumpvars\n0!\n1#\n$end\n#10\n1!\n"
+    vcd2 = _gen_vcd(tmp_path, body2, sigs2)
+    dl2 = _find_apb_deadlocks(_scan(vcd2, None, None))
+    assert dl2 == [], (
+        "an always-high PREADY must NOT be reported as a deadlock; got "
+        f"{[(d['valid_signal'], d['ready_signal']) for d in dl2]}")
+
+
+def test_scope_full_chain_not_truncated(tmp_path):
+    """VCD 信号全名必须保留完整 scope 链，不能只取最后一级。
+
+    旧实现 `scope_stack[-1]` 在深层嵌套（tb.u_mid.u_leaf.sig）时丢掉中间层级，
+    得到 "u_leaf.sig"，与 tb 下的同名信号无法区分。
+    """
+    from fpga_toolbox.waveform_scan import _scan
+    # 注意：_gen_vcd 已经包了一层 `tb` scope，这里只加 u_mid/u_leaf 两级
+    sigs = ("$var wire 1 ! clk $end\n"
+            "$scope module u_mid $end\n"
+            "$scope module u_leaf $end\n"
+            '$var wire 1 " sig $end\n'
+            "$upscope $end\n$upscope $end\n")
+    body = "#0\n$dumpvars\n0!\n0\"\n$end\n#5\n1!\n#10\n0!\n"
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    scan = _scan(vcd, None, None)
+    names = list(scan["id_to_name"].values())
+    assert "tb.u_mid.u_leaf.sig" in names, (
+        f"deep nesting must preserve the full scope chain; got {names}")
 def test_coverage_gate_pass_and_fail(tmp_path):
     """v0.13.0: coverage_gate 解析 Verilator 覆盖率并强制最低门禁。"""
     from fpga_toolbox.coverage_gate import tool_coverage_gate

@@ -149,7 +149,11 @@ def _scan(
                 if mv:
                     var_type, width_s, idc, name, _idx = mv.groups()
                     width = int(width_s)
-                    full = (scope_stack[-1] + "." + name) if scope_stack else name
+                    # 用**完整 scope 链**而不是只取最后一级：深层嵌套
+                    # （tb.u_mid.u_leaf.sig）若只取 scope_stack[-1]，会得到
+                    # "u_leaf.sig"，丢掉 tb.u_mid 前缀，与 tb 下的同名信号无法区分
+                    # （实测深层嵌套 VCD 确认）。
+                    full = (".".join(scope_stack) + "." + name) if scope_stack else name
                     signals[idc] = {
                         "name": name, "full": full, "width": width,
                         "type": var_type,
@@ -403,8 +407,22 @@ def _find_apb_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not base.endswith("psel"):
             continue
         prefix = name[: name.rfind(".")] if "." in name else ""
-        ready_full = f"{prefix}.pready" if prefix else "pready"
-        rchanges = by_name.get(ready_full)
+        # 通道前缀：PSEL 去掉 psel 后缀得到 `s_apb_`/`apb_`/``（裸名）。
+        # 旧实现只在**同 scope** 内找 `{prefix}.pready`，配不上
+        # `s_apb_psel`/`s_apb_pready` 这类「前缀在同一 basename 里」的常见命名
+        # （实测漏报）。改为：同 scope 且 basename 以通道前缀开头 + pready 结尾。
+        chan = base[: -len("psel")]
+        ready_full = None
+        rchanges = None
+        for cand, ch in by_name.items():
+            cand_prefix = cand[: cand.rfind(".")] if "." in cand else ""
+            cand_base = cand.split(".")[-1].lower()
+            if cand_prefix != prefix or not cand_base.endswith("pready"):
+                continue
+            if cand_base[: -len("pready")] == chan:   # 同通道前缀
+                rchanges = ch
+                ready_full = cand
+                break
         if rchanges is None:
             # 裸名兜底
             for cand, ch in by_name.items():
