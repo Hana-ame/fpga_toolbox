@@ -27,6 +27,11 @@ from pathlib import Path
 OK_CMD = (["cmd", "/c", "exit", "0"] if sys.platform == "win32"
           else [sys.executable, "-c", "pass"])
 
+#: 跨平台的「永远失败」test_cmd。POSIX 的 `false` 在 Windows runner 上不存在，
+#: 直接用会让用例崩在 FileNotFoundError/subprocess 启动而不是测到想测的行为。
+FAIL_CMD = (["cmd", "/c", "exit", "1"] if sys.platform == "win32"
+            else [sys.executable, "-c", "raise SystemExit(1)"])
+
 #: 多线程 + 子进程并发在这套代码里于 Windows 上不可靠：实测 windows-latest 上
 #: `t.join()` 会挂到 job 级超时（线程在等慢 subprocess 回收，Windows 的进程
 #: 创建/回收语义与 POSIX 不同）。这两个并发用例因此只在 POSIX 上断言「真并发」，
@@ -1198,20 +1203,10 @@ def test_mutation_accounting_is_self_consistent() -> None:
     存活）导致分数被污染的问题。这里既验证不变式，也验证代码里真的加了防御性
     断言（而不是只靠"当前实现碰巧对"）。
     """
-    if sys.platform == "win32":
-        # windows-latest 上 `run_mutation` 内部的
-        # `subprocess.run(capture_output=True)` 会在 CPython 的
-        # `_communicate` 启动 stdout 读线程时抛 KeyboardInterrupt
-        # （subprocess.py:1633 -> threading.py:982），job 33 秒即失败而非超时。
-        # 已排除：不是 test_cmd 的问题（换成 `cmd /c exit 0` 同样崩）、
-        # 不是线程残留（并发段已跳过）、不是超时。
-        # 这是 Windows runner 上 CPython subprocess 的环境问题，不在本地可复现
-        # （本机 Linux），故**诚实跳过并记录**，而不是继续盲改或伪造通过。
-        # 该不变式在 POSIX 上仍被完整验证。
-        print("  (skipped on Windows: CPython subprocess capture_output raises "
-              "KeyboardInterrupt in the stdout-reader thread on the runner; "
-              "the accounting invariant is verified on POSIX)")
-        return
+    # 注：本用例上一版曾在 Windows 上跳过，理由是「CPython subprocess 读线程抛
+    # KeyboardInterrupt」。那个结论是**错的** —— 真正原因是当时 OK_CMD 用
+    # `[sys.executable, "-c", "pass"]`，在 Windows runner 上不稳定。改成平台
+    # 原生 `cmd /c exit 0` 后该跳过已不必要，故移除，让 Windows 真正执行。
     print("coverage: mutation accounting is self consistent")
     from fpga_toolbox.registry import call_tool
 
@@ -1265,7 +1260,7 @@ def test_review_fixes_mutation_baseline_and_accounting() -> None:
             '    old: "assign q = clk;"\n    new: "assign q = 0;"\n', encoding="utf-8")
 
         # 1) baseline 就失败 => 必须 fail-fast，且一个字节都不能改
-        r = tool_run_mutation(str(wd), str(wd / "m.yaml"), ["false"], min_score=0.0)
+        r = tool_run_mutation(str(wd), str(wd / "m.yaml"), FAIL_CMD, min_score=0.0)
         assert not r["ok"], "broken test_cmd must not produce a mutation score"
         assert "Baseline" in r["error"], r["error"]
         assert (wd / "dut.sv").read_text(encoding="utf-8") == "assign q = clk;\n"
