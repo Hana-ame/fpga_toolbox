@@ -934,9 +934,50 @@ def test_doc_tool_count_gate_catches_drift() -> None:
     assert ok, detail
 
 
+def test_suggest_mutations_old_matches_raw_bytes_on_crlf() -> None:
+    """suggest_mutations 产出的 `old` 必须在**原始字节**里找得到（CRLF 安全）。
+
+    真实 CI（windows-latest）抓到：`suggest_mutations` 用 `read_text()` 读 RTL，
+    Python 文本模式会把 CRLF 折成 LF；而 `mutation_runner` 用 `read_bytes()` +
+    原样字节匹配。两边口径不一致 -> Windows 上每条变异都 SKIP_UNMATCHED
+    （"Pattern 'old' not found"），mutation_score 变成 0 而看不出原因。
+
+    这是真实的跨平台契约，不是 Windows 特例：在 Linux 上写 CRLF 文件同样会踩到
+    （编辑器/检出配置都可能产生 CRLF）。所以这里用 CRLF fixture 锁住，
+    与平台无关。
+    """
+    print("contract: suggest_mutations `old` matches raw bytes (CRLF safe)")
+    import tempfile
+    from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
+
+    body = ("module d(input logic a, input logic b, output logic y);\r\n"
+            "  assign y = a & b;\r\n"
+            "endmodule\r\n")
+    with tempfile.TemporaryDirectory() as td:
+        f = _P(td) / "d.sv"
+        # 按字节写，保留 CRLF（不能用 write_text，它同样会做换行转换）
+        f.write_bytes(body.encode("utf-8"))
+        r = call_tool("suggest_mutations", {"rtl_file": str(f), "seed": 1})
+        assert r.get("ok"), r.get("error")
+        d = r.get("data") or {}
+        muts = d.get("mutations") or []
+        assert muts, d
+        raw = f.read_bytes().decode("utf-8")
+        for m in muts:
+            assert m["old"] in raw, (
+                f"mutation {m['id']} has an `old` that does not exist verbatim in "
+                f"the file bytes; mutation_runner would report SKIP_UNMATCHED. "
+                f"old={m['old']!r}")
+        # 行号也必须按原始字节算，不能因换行转换偏移
+        assert all("line " in m["desc"] for m in muts), muts
+
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
+    test_suggest_mutations_old_matches_raw_bytes_on_crlf()
     test_doc_tool_count_gate_catches_drift()
     test_parse_uvm_log_fixtures()
     test_parse_dc_pt_qor_trap_detection()

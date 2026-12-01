@@ -306,7 +306,13 @@ def tool_suggest_mutations(
         )
 
     try:
-        src = p.read_text(encoding="utf-8", errors="replace")
+        # **必须按字节读再解码**，不能用 read_text：Python 的文本模式默认做
+        # 通用换行转换，在 Windows 上把 CRLF 折成 LF，而 mutation_runner 是用
+        # `read_bytes()` 读同一份文件、在原样字节里找 `old` 模式的。两边口径
+        # 不一致时，Windows 上产出的每个变异都会 SKIP_UNMATCHED（"Pattern 'old'
+        # not found"）—— 真实 CI 的 windows-latest 就这样红了 2 条变异。
+        # 按字节读 + 显式 UTF-8 解码，保持与 mutation_runner 完全一致。
+        src = p.read_bytes().decode("utf-8", errors="replace")
     except Exception as exc:
         return err_result("suggest_mutations", f"Cannot read RTL: {exc}")
 
