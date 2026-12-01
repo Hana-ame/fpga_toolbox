@@ -35,7 +35,17 @@ def _cached_glob(d: Path, pattern: str) -> List[Path]:
     """
     key = (str(d), pattern)
     try:
-        stamp = d.stat().st_mtime_ns
+        st = d.stat()
+        # 缓存键不能只用目录 mtime：**Windows 上目录 mtime 的更新不可靠**
+        # （NTFS 对目录时间戳的更新粒度/时机与 POSIX 不同，实测在同一秒内新增
+        # 文件后 mtime 可能不变），会导致缓存命中旧列表、slang 上下文漏掉新
+        # package —— 这是真实的静默漏文件，不只是测试不稳定。
+        # 加上「目录条目数」作为第二判据：目录里新增/删除文件必然改变它。
+        try:
+            _entries = len(list(d.iterdir()))
+        except OSError:
+            _entries = -1
+        stamp = (st.st_mtime_ns, _entries)
     except OSError:
         return sorted(d.glob(pattern))
     hit = _GLOB_CACHE.get(key)

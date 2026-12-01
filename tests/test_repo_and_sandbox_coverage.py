@@ -89,9 +89,9 @@ def test_cached_glob_invalidates_on_directory_change() -> None:
     但朴素缓存有陈旧风险：同进程内先解析项目、之后有人新增 `*_pkg.sv`，
     再解析会用到旧列表而**漏掉新 package**（实测：index_repo 自己的 rglob
     能看到新文件，但 slang 上下文漏掉 → 解析报 unknown package）。
-    修法：用目录 st_mtime_ns 作版本号，目录变化即失效。
+    修法：用 (目录 mtime, 条目数) 双判据作版本号（单靠 mtime 在 Windows
+    上不可靠，实测会静默漏文件）。
     """
-    import os
     import tempfile
     from pathlib import Path as _P
 
@@ -105,9 +105,11 @@ def test_cached_glob_invalidates_on_directory_change() -> None:
         # 同一目录再 glob 应命中缓存（结果相同）
         assert [f.name for f in _cached_glob(d, "*_pkg.sv")] == first
 
-        # 新增文件 + 确保目录 mtime 前进 -> 缓存必须失效
+        # 新增文件 -> 缓存必须失效。**不再显式 os.utime**：那是在掩盖缺陷 ——
+        # 实现若只靠目录 mtime 做版本号，Windows 上目录时间戳更新不可靠，
+        # 真实场景（进程内新增 package 后重新解析）会静默漏文件。实现已改为
+        # (mtime, 条目数) 双判据，因此这里**不碰时间戳**也能验证失效。
         (d / "new_pkg.sv").write_text("package new_pkg; endpackage\n", encoding="utf-8")
-        os.utime(d, None)
         second = [f.name for f in _cached_glob(d, "*_pkg.sv")]
         assert "new_pkg.sv" in second, (
             f"新增 package 后缓存未失效，slang 上下文会漏掉新文件: {second}")

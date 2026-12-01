@@ -792,6 +792,13 @@ def test_eda_env_rejects_tmp_symlink_outside_tmp() -> None:
     对 /tmp/x -> /etc/hostname（uid 0），parts 是 ('/','etc','hostname')，
     判断为真 -> 直接 return True，把 root 拥有的文件当成自己的，安全判断反转。
     """
+    if sys.platform == "win32":
+        # 本用例验证的是 POSIX 的 /tmp + /etc 语义（临时目录归自己、/etc 下
+        # 文件归 root）。Windows 上既没有 /tmp 也没有 /etc/hostname，硬编码
+        # 路径会让 tempfile 直接抛 FileNotFoundError（真实 CI 抓到）——
+        # 这是**平台不适用**，不是实现 bug。
+        print("  (skipped: POSIX /tmp + /etc semantics; not applicable on Windows)")
+        return
     import os
     import tempfile
     from pathlib import Path as _P
