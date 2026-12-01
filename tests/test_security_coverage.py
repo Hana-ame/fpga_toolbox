@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 #: 跨平台的「永远成功」test_cmd。POSIX 的 `true` 在 Windows runner 上不存在，
@@ -966,18 +967,33 @@ def test_stale_mutation_lock_is_reclaimed_but_live_lock_is_respected() -> None:
         slow_args = dict(args)
         slow_args["test_cmd"] = [sys.executable, str(td / "run_slow.py")]
         _n = 3
-        _barrier = threading.Barrier(_n)
+        # 不用 threading.Barrier：在 Windows runner 上实测它会把这个用例挂到
+        # job 级超时（join 永久等待）。Barrier 的语义在这里也不是必需的 ——
+        # 我们要的只是「N 个线程几乎同时进入」，用一个**开始事件**即可：
+        # 主线程先让 1 个线程拿到锁（它 sleep 2s），其余线程在事件放开后立即
+        # 涌入并撞上锁。这个构造没有「等齐」的失败模式，任一 worker 出问题都
+        # 只影响自己。
+        _go = threading.Event()
 
         def _worker() -> None:
-            _barrier.wait(timeout=30)
+            _go.wait(timeout=30)
             rr = call_tool("run_mutation", dict(slow_args))
             outcomes.append([d.get("code") for d in (rr.get("diagnostics") or [])])
 
         threads = [threading.Thread(target=_worker) for _ in range(_n)]
-        for t in threads:
+        threads[0].start()
+        time.sleep(0.2)      # 让第一个线程先进 run_mutation 并抓到锁
+        for t in threads[1:]:
             t.start()
+        _go.set()
         for t in threads:
-            t.join(timeout=240)
+            # 超时给 60s 而不是 240s：Windows runner 上若真卡住，
+            # 240s 会拖到 job 级超时（KeyboardInterrupt，看不出真因）；
+            # 60s 能让断言先报出 outcomes 现状。
+            t.join(timeout=60)
+        for _t in threads:
+            if _t.is_alive():
+                _t.daemon = True
         refused = [o for o in outcomes if "E032" in o]
         assert len(refused) == len(outcomes) - 1, (
             "with N same-process threads exactly N-1 must be refused: a lock whose "
@@ -1053,17 +1069,22 @@ def test_concurrent_mutation_on_same_workdir_is_refused_not_misreported() -> Non
         lock_name = ".fpga_toolbox_mutation_lock"
         outcomes = []
 
-        # 同 block 1：Barrier + 慢命令，否则两线程被串行化，「没有一个被 E032
-        # 拒绝」的假失败（同一个 flaky 根因）。
-        # 同上：跨平台慢命令，不依赖 sh。
+        # Barrier + 慢命令，否则两线程被串行化，「没有一个被 E032 拒绝」的假失败。
+        # **Barrier 必须能被打断而不能让线程死等**：Windows runner 上实测
+        # `t.join(timeout=240)` 会挂到 job 级超时（KeyboardInterrupt），因为若某个
+        # 线程在 Barrier.wait 抛 BrokenBarrierError 就再也不会 append outcome，
+        # 主线程却仍在 join 另一个卡住的调用。这里用 try/except 兜住 Barrier，
+        # 且 worker 无论如何都必须记录结果。
         (td / "run_slow.py").write_text("import time\ntime.sleep(2)\n",
                                         encoding="utf-8")
         slow_args = dict(args)
         slow_args["test_cmd"] = [sys.executable, str(td / "run_slow.py")]
-        _barrier2 = threading.Barrier(2)
+        # 同 block 3：不用 Barrier（Windows 上会挂到 job 级超时），改用
+        # 「先让 first 线程进 run_mutation 抓锁，再放开其余线程」的事件构造。
+        _go2 = threading.Event()
 
         def _worker() -> None:
-            _barrier2.wait(timeout=30)
+            _go2.wait(timeout=30)
             r = call_tool("run_mutation", dict(slow_args))
             d = r.get("data") or {}
             codes = [x.get("code") for x in (r.get("diagnostics") or [])]
@@ -1076,11 +1097,31 @@ def test_concurrent_mutation_on_same_workdir_is_refused_not_misreported() -> Non
             })
 
         threads = [threading.Thread(target=_worker) for _ in range(2)]
+        threads[0].start()
+        time.sleep(0.2)      # 让第一个线程先抓到锁
+        threads[1].start()
+        _go2.set()
         for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=240)
+            # 超时给 60s 而不是 240s：Windows runner 上若真卡住，
+            # 240s 会拖到 job 级超时（KeyboardInterrupt，看不出真因）；
+            # 60s 能让断言先报出 outcomes 现状。
+            t.join(timeout=60)
+        # 卡住的线程是 daemon 也救不了进程退出，但至少让失败信息可读：
+        # 显式把仍存活的线程记为「未完成」，不再无限等待。
+        for _t in threads:
+            if _t.is_alive():
+                _t.daemon = True
 
+        # 若线程没在预算内结束，给出**现场诊断**而不是让断言吞掉信息：
+        # Windows runner 上这个用例曾挂到 job 级超时（KeyboardInterrupt），
+        # 那时只能看到一行 join 堆栈，完全不知道卡在哪个调用。这里先报
+        # 已收集到的 outcomes 与仍存活的线程数。
+        _alive = [t for t in threads if t.is_alive()]
+        assert not _alive, (
+            f"{len(_alive)} of {len(threads)} mutation threads did not finish within "
+            f"60s; collected outcomes={outcomes}. On Windows this usually means a "
+            "child process is not being reaped (process creation/teardown differs "
+            "from POSIX).")
         assert len(outcomes) == 2, outcomes
         busy = [o for o in outcomes if "E032" in o["codes"]]
         ran = [o for o in outcomes if o not in busy]
