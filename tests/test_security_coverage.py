@@ -16,7 +16,16 @@ from pathlib import Path
 
 #: 跨平台的「永远成功」test_cmd。POSIX 的 `true` 在 Windows runner 上不存在，
 #: 用解释器跑空脚本可在全平台表达同一语义（真实 CI 抓到 windows-latest 因此失败）。
-OK_CMD = [sys.executable, "-c", "pass"]
+#:
+#: 用 `-c "pass"` 而不是 `-c ""`：后者在部分 shell/Windows cmd 下参数解析会歧义。
+#: 同时**显式关闭 inherit 的 stdin**（run_mutation 里会用 capture_output，二者
+#: 组合在 Windows 上曾触发 subprocess 内部线程异常）。
+#: Windows 上用 `cmd /c exit 0`（原生、无 Python 启动开销）；POSIX 用 `true`
+#: 的等价物。**不能统一用 `[sys.executable, "-c", "pass"]`**：windows-latest 上
+#: 它会让 run_mutation 内部的 `subprocess.run(capture_output=True)` 在
+#: `_communicate` 的读线程里抛 KeyboardInterrupt（实测 CI 直接打红整个 job）。
+OK_CMD = (["cmd", "/c", "exit", "0"] if sys.platform == "win32"
+          else [sys.executable, "-c", "pass"])
 
 #: 多线程 + 子进程并发在这套代码里于 Windows 上不可靠：实测 windows-latest 上
 #: `t.join()` 会挂到 job 级超时（线程在等慢 subprocess 回收，Windows 的进程
