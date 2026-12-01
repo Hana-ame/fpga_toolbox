@@ -19,7 +19,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-import _utf8  # noqa: E402,F401  — 修正 Windows cp1252 stdout（见 tests/_utf8.py）
+# 修正 Windows cp1252 stdout（见 tests/_utf8.py）。
+# 注意：`verify_invariants` 用 runpy.run_path() 载入本文件，那时 tests/ 不在
+# sys.path 上，直接 `import _utf8` 会 ModuleNotFoundError（真实 CI 抓到，把
+# ALL 6 层门禁都打红了）。这里显式补一次 sys.path。
+try:
+    import _utf8  # noqa: F401
+except ModuleNotFoundError:            # runpy / pytest 不同入口
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+    import _utf8  # noqa: F401
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
