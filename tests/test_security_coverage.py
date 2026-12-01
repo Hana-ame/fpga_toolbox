@@ -14,6 +14,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import _utf8  # noqa: E402,F401  — 修正 Windows cp1252 stdout（见 tests/_utf8.py）
+
 #: 跨平台的「永远成功」test_cmd。POSIX 的 `true` 在 Windows runner 上不存在，
 #: 用解释器跑空脚本可在全平台表达同一语义（真实 CI 抓到 windows-latest 因此失败）。
 #:

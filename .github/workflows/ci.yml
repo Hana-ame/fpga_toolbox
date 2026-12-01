@@ -17,6 +17,9 @@ jobs:
   lint:
     name: lint
     runs-on: ubuntu-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -57,6 +60,14 @@ jobs:
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }}${{ matrix.slang == false && ', no slang' || '' }})
     runs-on: ${{ matrix.os }}
+    # Windows runner 的默认 stdout 编码是 cp1252，而本项目所有诊断/print 都是
+    # 中文 —— 测试里的 `print("coverage: MCP JSON-RPC 边界…")` 会在
+    # cp1252.py 的 encode 处抛 UnicodeEncodeError，把整个 job 打红（真实 CI
+    # 抓到，失败点是 test_mcp_server.py 里一句纯 print）。
+    # 用 **job 级 env** 一次覆盖所有 step，而不是逐个 step 加（极易漏）。
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -215,6 +226,9 @@ jobs:
   test-no-eda:
     name: test (ubuntu-latest, py3.11, zero EDA tools)
     runs-on: ubuntu-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
 

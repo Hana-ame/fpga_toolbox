@@ -24,6 +24,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import _utf8  # noqa: E402,F401  — 修正 Windows cp1252 stdout（见 tests/_utf8.py）
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 

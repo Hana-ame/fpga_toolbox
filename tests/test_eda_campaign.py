@@ -6,6 +6,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import _utf8  # noqa: E402,F401  — 修正 Windows cp1252 stdout（见 tests/_utf8.py）
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fpga_toolbox.eda_campaign import (
