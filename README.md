@@ -2,11 +2,11 @@
 
 将 **`fpga_toolbox`** 的 AI Agent / MCP 控制面与 **`agent/verilog`** 沉淀出的硬件验证与反静默通过护栏融为一体：
 
-- **控制面（零 EDA 强依赖，仅 PyYAML）**：18 个原子工具统一走 `ToolResult(ok / tool / data / diagnostics / error)` 信封，自动导出 MCP JSON Schema 与 CLI 子命令。
+- **控制面（零 EDA 强依赖，仅 PyYAML）**：26 个原子工具统一走 `ToolResult(ok / tool / data / diagnostics / error)` 信封，自动导出 MCP JSON Schema 与 CLI 子命令。
 - **验证与防假通过护栏**：支持 APB 协议分类、SV `interface/modport` 识别与可选 `slang` AST 后端、位域契约校验（兼容 `apb-regfile-spec/v2`）、三套静态反踩坑 Lint（时钟竞争 / AXI 握手 / 静默通过）、参数化变异测试（`try/finally` 强还原 + 残留拦截）、Verilator ≥ 5.040 封装与故障注入自审计。
 - **参考靶场（`examples/axi_apb_ref/`）**：完整保留原 `agent/verilog` 的 AXI4-Lite ↔ APB 串行/并发桥、25 个 Verilator 测试套件、VIP/UVM-lite 与 `regfile_spec.json` 作为跨库集成回归基准。
 
-## 19 个原子工具一览
+## 26 个原子工具一览
 
 | # | 工具 | 职责 |
 |---|---|---|
@@ -70,7 +70,7 @@ APB→AXI4 / PCIe→AXI4 / AXI4→DDR3）+ `soc_fabric/`（SPI/ETH/PM/LTSSM）+ 
 ## 作为 MCP 服务接入 Agent 客户端
 
 `serve-mcp` 在 **stdio** 上提供 MCP（JSON-RPC 2.0）服务，让 Claude Desktop / Cursor
-等客户端直接调用这 18 个原子工具。**零外部依赖** —— 只用标准库，不需要装任何
+等客户端直接调用这 26 个原子工具。**零外部依赖** —— 只用标准库，不需要装任何
 MCP SDK，与「仅 PyYAML」的部署口径一致。
 
 ### Claude Desktop

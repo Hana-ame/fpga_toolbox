@@ -945,11 +945,24 @@ def test_stale_mutation_lock_is_reclaimed_but_live_lock_is_respected() -> None:
         # --- 3) same-process threads: same pid must NOT be treated as stale -----
         outcomes = []
 
+        # 必须让线程**真正同时**冲进 run_mutation。只 start() 不设栅栏时，
+        # mutant 命令若只跑几毫秒，第一个线程拿锁-跑完-释放后第二个才开始，
+        # 请求被内核调度串行化 -> 「没有一个被拒绝」的假失败（实测三条全是 E031）。
+        # 解法：Barrier 对齐起跑 + 慢命令拉长锁的持有窗口。
+        (td / "run_slow.sh").write_text("#!/bin/sh\nsleep 2\nexit 0\n",
+                                        encoding="utf-8")
+        (td / "run_slow.sh").chmod(0o755)
+        slow_args = dict(args)
+        slow_args["test_cmd"] = ["sh", "run_slow.sh"]
+        _n = 3
+        _barrier = threading.Barrier(_n)
+
         def _worker() -> None:
-            rr = call_tool("run_mutation", dict(args))
+            _barrier.wait(timeout=30)
+            rr = call_tool("run_mutation", dict(slow_args))
             outcomes.append([d.get("code") for d in (rr.get("diagnostics") or [])])
 
-        threads = [threading.Thread(target=_worker) for _ in range(3)]
+        threads = [threading.Thread(target=_worker) for _ in range(_n)]
         for t in threads:
             t.start()
         for t in threads:
@@ -1028,8 +1041,18 @@ def test_concurrent_mutation_on_same_workdir_is_refused_not_misreported() -> Non
         lock_name = ".fpga_toolbox_mutation_lock"
         outcomes = []
 
+        # 同 block 1：Barrier + 慢命令，否则两线程被串行化，「没有一个被 E032
+        # 拒绝」的假失败（同一个 flaky 根因）。
+        (td / "run_slow.sh").write_text("#!/bin/sh\nsleep 2\nexit 0\n",
+                                        encoding="utf-8")
+        (td / "run_slow.sh").chmod(0o755)
+        slow_args = dict(args)
+        slow_args["test_cmd"] = ["sh", "run_slow.sh"]
+        _barrier2 = threading.Barrier(2)
+
         def _worker() -> None:
-            r = call_tool("run_mutation", dict(args))
+            _barrier2.wait(timeout=30)
+            r = call_tool("run_mutation", dict(slow_args))
             d = r.get("data") or {}
             codes = [x.get("code") for x in (r.get("diagnostics") or [])]
             outcomes.append({

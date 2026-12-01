@@ -162,7 +162,7 @@ python3 -m fpga_toolbox audit_harness
 # 4. （可选）作为 MCP 服务接入 Agent 客户端
 python3 -m fpga_toolbox serve-mcp</code></pre></div>
 <h3 id="mcp-服务入口serve-mcp">MCP 服务入口（<code>serve-mcp</code>）</h3>
-<p><code>serve-mcp</code> 在 <strong>stdio</strong> 上提供 MCP（Model Context Protocol，JSON-RPC 2.0） 服务，让 Agent 客户端直接调用这 18 个原子工具。<strong>零外部依赖</strong> —— 只用标准库， 不需要安装 <code>mcp</code> 包，与「仅 PyYAML」的部署口径一致。</p>
+<p><code>serve-mcp</code> 在 <strong>stdio</strong> 上提供 MCP（Model Context Protocol，JSON-RPC 2.0） 服务，让 Agent 客户端直接调用这 26 个原子工具。<strong>零外部依赖</strong> —— 只用标准库， 不需要安装 <code>mcp</code> 包，与「仅 PyYAML」的部署口径一致。</p>
 <p>Claude Desktop 配置示例（<code>claude_desktop_config.json</code>）：</p>
 <div class="code-block"><div class="code-lang">json</div><pre><code>{
   "mcpServers": {

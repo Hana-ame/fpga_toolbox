@@ -149,6 +149,7 @@ def _suggest_from_source(
     max_per_op: int,
     covered_lines: Optional[set] = None,
     only_ops: Optional[set] = None,
+    slang_candidates: Optional[List[str]] = None,
 ) -> List[Dict[str, str]]:
     """对一个 RTL 源文件生成变异候选。
 
@@ -158,12 +159,50 @@ def _suggest_from_source(
     只对**已覆盖**的行生成变异 —— 这是「覆盖率驱动变异」的核心：死代码上的
     变异永远不会被任何用例逃逸（杀死），纯属浪费回归预算；只保留覆盖到的
     行上的变异，能把有限的回归时间花在真正被执行过的逻辑上。
+
+    ``slang_candidates`` 给出时（来自 ``core.slang_backend.slang_mutation_targets``，
+    它用 slang CST 取出真实的表达式 token），正则命中点必须**能在 CST 候选里
+    找到对应文本**才被采纳。这解决的是纯正则的根本盲区：正则只能按字符模式
+    匹配，无法判断这段文本是否真的处在可执行的表达式位置。CST 看到的是语法树，
+    天然排除宏定义体、`ifdef` 未选中分支、注释/字符串（已由 masked 处理）
+    以及被 generate 条件包裹但未例化的代码。
+    保守策略：**只有确认不了才丢弃**（宁可漏一个变异，也不要产出一个改错位置
+    的等价变异体 —— 后者会污染 mutation_score）。
     """
     out: List[Dict[str, str]] = []
     rng = random.Random(seed)
     mid = 0
 
     masked = _mask_comments_and_strings(src)
+
+    # slang CST 候选集合（小写去空白后比较）。None = 没有 slang / 未启用 ->
+    # 完全不启用该校验，行为与旧版一致（纯正则）。
+    _slang_set: Optional[set] = None
+    if slang_candidates is not None:
+        _slang_set = {c.strip().lower() for c in slang_candidates if c and c.strip()}
+
+    def _slang_confirms(m_start: int, m_end: int) -> bool:
+        """该正则命中是否被 slang CST 确认是可变异位置。
+
+        * 无 slang（_slang_set is None）-> 一律放行（回退到纯正则，保持旧行为）；
+        * 有 slang 但候选为空（_slang_set == set()）-> 一律拒绝：说明 CST 一个
+          可变异 token 都没找到，此时正则命中的必然不是表达式位置（典型：整段
+          都在 `ifdef 未选中分支里）。
+        """
+        if _slang_set is None:
+            return True
+        if not _slang_set:
+            return False
+        # 用命中所在的**整行**去比对：CST 候选是 token 文本（如 `<=`、`a & b`），
+        # 而正则命中是行内一小段。只要该行包含任一候选 token，就认为位置可信。
+        line_start = src.rfind("\n", 0, m_start) + 1
+        line_end = src.find("\n", m_end)
+        if line_end < 0:
+            line_end = len(src)
+        line = src[line_start:line_end].strip().lower()
+        if not line:
+            return False
+        return any(cand in line for cand in _slang_set)
 
     for op_spec in _MUTATION_OPS:
         op = op_spec["op"]
@@ -189,6 +228,10 @@ def _suggest_from_source(
             if count >= max_per_op:
                 break
             start, end = m.span()
+            # slang CST 交叉校验（见 _slang_confirms）：正则只知道字符模式，
+            # CST 才知道这段文本是否真处在可执行表达式位置。
+            if not _slang_confirms(start, end):
+                continue
             # 上下文窗口：前后各 30 字符，保证 old 在文件里唯一
             ctx_start = max(0, start - 30)
             ctx_end = min(len(src), end + 30)
@@ -309,8 +352,24 @@ def tool_suggest_mutations(
     # 只调用**一次**：_suggest_from_source 内部自己遍历算子表。
     # 旧实现在外层再套一层 `for op_spec in _MUTATION_OPS` 并把整个函数调 N 次
     # （N = 算子数），每次都全量遍历 —— 8 倍冗余工作 + 去重后才勉强正确。
+    # slang CST 交叉校验（P0-1）：slang_mutation_targets 早已实现却从未被调用 ——
+    # 它用 CST 取出真实的表达式 token，能排除正则必然误匹配的形态（宏定义体、
+    # ifdef 未选中分支、generate 未例化块）。slang 不可用时返回 None -> 纯正则
+    # 回退，行为与旧版一致。这里必须 try/except：slang 是可选的加速器，
+    # 它的任何内部失败都不该让 suggest_mutations 整体不可用。
+    slang_candidates: Optional[List[str]] = None
+    targeting = "regex"
+    try:
+        from .core.slang_backend import slang_mutation_targets
+        slang_candidates = slang_mutation_targets(p)
+        if slang_candidates is not None:
+            targeting = "slang_cst"
+    except Exception:      # noqa: BLE001 - slang 缺失/失败一律回退纯正则
+        slang_candidates = None
+
     all_muts = _suggest_from_source(
-        src, file_name, seed, max_per_op, covered_lines, allowed)
+        src, file_name, seed, max_per_op, covered_lines, allowed,
+        slang_candidates=slang_candidates)
 
     # 去重（同一 old_ctx 可能被多个算子命中）
     seen: set = set()
@@ -337,7 +396,19 @@ def tool_suggest_mutations(
                  "Same RTL + seed reproduces the same suggestions."),
         # 覆盖率驱动变异闭环：
         "coverage_driven": coverage_driven,
+        # 变异定位来源：slang_cst（有 slang，CST 校验过）或 regex（纯正则回退）。
+        # 显式暴露是为了避免「装了 slang 却没生效」被静默忽略 —— 这两种模式的
+        # 候选质量不同，Agent 需要知道当前是哪一种。
+        "targeting": targeting,
     }
+    if targeting == "regex":
+        data["targeting_note"] = (
+            "slang is not available, so mutation targets were chosen by regex "
+            "only. Regex cannot tell whether a textual match sits in an "
+            "expression position (macro bodies, unselected `ifdef branches and "
+            "uninstantiated generate blocks all match). Install slang for CST "
+            "validation of every target."
+        )
 
     if coverage_driven:
         # 未覆盖热点：RTL 里含变异算子的行但没被覆盖 -> Agent 应补用例覆盖它们，

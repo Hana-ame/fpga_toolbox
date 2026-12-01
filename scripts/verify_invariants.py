@@ -284,6 +284,27 @@ def _check_layer4_function_coverage() -> Tuple[bool, str]:
 
 
 def _check_layer5_intent_and_docs() -> Tuple[bool, str]:
+    # 0. 文档里的「N 个原子工具」必须等于 len(TOOL_REGISTRY)。
+    # 这条是本项目真实的漂移：README/FEATURES 长期写「18 个原子工具」而注册表
+    # 实际有 26 个。人手工维护的数字必然漂移，所以把它变成门禁而不是靠自觉。
+    # 同时扫两种写法：
+    #   * 行内「N 个原子工具」（README 正文、FEATURES 架构图）
+    #   * 标题「## N 个原子工具一览」（README 的小节标题）
+    _actual = len(TOOL_REGISTRY)
+    _drift = []
+    for _doc in (ROOT / "README.md", ROOT / "docs" / "FEATURES.md",
+                 ROOT / "docs" / "USER_MANUAL.md"):
+        if not _doc.is_file():
+            continue
+        _txt = _doc.read_text(encoding="utf-8", errors="ignore")
+        for _m in re.finditer(r"(\d+)\s*个原子工具", _txt):
+            if int(_m.group(1)) != _actual:
+                _line = _txt[:_m.start()].count("\n") + 1
+                _drift.append(f"{_doc.name}:{_line} claims "
+                              f"{_m.group(1)} atomic tools, TOOL_REGISTRY has {_actual}")
+    if _drift:
+        return False, ("documented tool COUNT drifted from TOOL_REGISTRY: "
+                       + "; ".join(_drift[:4]))
     # 1. Every registered tool MUST be documented in docs/USER_MANUAL.md
     manual_p = ROOT / "docs" / "USER_MANUAL.md"
     if not manual_p.is_file():

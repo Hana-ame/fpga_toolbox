@@ -19,7 +19,6 @@ token 候选（操作符/字面量/标识符），作为 AST 变异定位的替�
   扫源码少假匹配）。slang 不可用返回 `None`（不是 `[]`）。
 - 测试：`test_slang_mutation_targets_cst_walk` 锁 ≥5 候选、含操作符 `<=`、
   含标识符、不含空白。
-- 同步修广安知识库 v27（「广安主城有没有」→ 广安城区已在预售、最近几天开业）。
 
 ### Changed
 - 版本号 `0.16.14` → `0.16.15`（`pyproject.toml` + `__init__.__version__`）。

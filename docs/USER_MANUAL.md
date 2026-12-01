@@ -56,7 +56,7 @@ python3 -m fpga_toolbox serve-mcp
 ### MCP 服务入口（`serve-mcp`）
 
 `serve-mcp` 在 **stdio** 上提供 MCP（Model Context Protocol，JSON-RPC 2.0）
-服务，让 Agent 客户端直接调用这 18 个原子工具。**零外部依赖** —— 只用标准库，
+服务，让 Agent 客户端直接调用这 26 个原子工具。**零外部依赖** —— 只用标准库，
 不需要安装 `mcp` 包，与「仅 PyYAML」的部署口径一致。
 
 Claude Desktop 配置示例（`claude_desktop_config.json`）：

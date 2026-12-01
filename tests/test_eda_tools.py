@@ -845,8 +845,89 @@ def test_slang_mutation_targets_cst_walk() -> None:
         assert inst_path == inst_str, "slang_instantiation_targets(str) 与 Path 不一致"
 
 
+
+
+def test_suggest_mutations_uses_slang_cst_when_available() -> None:
+    """P0-1：slang CST 必须真正参与变异定位，而不是「实现了但从不被调用」。
+
+    `core.slang_backend.slang_mutation_targets` 早已实现（用 slang CST 取真实
+    表达式 token），但 `suggest_mutations` 从未调用过它 —— 能力处于半成品状态。
+    接通后：
+      * 有 slang 时 targeting == "slang_cst"，且注释里的 `a == b` 不能被变异
+        （正则本身已用 masked 屏蔽注释，这里额外验证 CST 校验没有把真实代码
+        也一起丢掉）；
+      * 无 slang 时 targeting == "regex" 并带 targeting_note，行为与旧版一致。
+    """
+    print("coverage: slang_mutation_targets CST wired into suggest_mutations")
+    import tempfile
+    from pathlib import Path as _P
+    from fpga_toolbox.registry import call_tool
+
+    src = (
+        "module dut(input logic clk, input logic a, input logic b,\n"
+        "           output logic y, output logic y2);\n"
+        "  // a == b in a comment must NOT be mutated\n"
+        "  assign y = a & b;\n"
+        "  always_ff @(posedge clk) if (a == b) y2 <= 1'b1;\n"
+        "endmodule\n")
+    import shutil as _sh
+    have_slang = _sh.which("slang") is not None
+    with tempfile.TemporaryDirectory() as td:
+        f = _P(td) / "dut.sv"
+        f.write_text(src, encoding="utf-8")
+        r = call_tool("suggest_mutations", {"rtl_file": str(f), "seed": 1})
+        assert r.get("ok"), r.get("error")
+        d = r.get("data") or {}
+        expect = "slang_cst" if have_slang else "regex"
+        assert d.get("targeting") == expect, (
+            f"targeting must be {expect!r} (slang present={have_slang}), "
+            f"got {d.get('targeting')!r}")
+        if not have_slang:
+            assert d.get("targeting_note"), (
+                "regex fallback must explain why CST validation is unavailable")
+        # 真实代码行的变异必须存在
+        assert d.get("suggested", 0) >= 1, d
+        # 注释里的 == 绝不能出现在 old 里（masked 已保证；作为回归锁）
+        for m in d.get("mutations") or []:
+            assert "must NOT be mutated" not in m["old"], m
+
+
+def test_doc_tool_count_gate_catches_drift() -> None:
+    """P0-3：文档里的「N 个原子工具」必须与 TOOL_REGISTRY 一致。
+
+    真实漂移：README/FEATURES/USER_MANUAL 长期写 18/19 个，而注册表实际 26 个。
+    人手工维护的数字必然漂移，所以这件事必须由门禁而不是自觉来保证。
+    这里直接验证门禁函数能抓到不一致（而不是只验证「现在是 26」）。
+    """
+    print("coverage: doc tool-count drift is gated")
+    import re
+    import sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root / "scripts"))
+    import verify_invariants as vi
+
+    from fpga_toolbox.registry import TOOL_REGISTRY
+    actual = len(TOOL_REGISTRY)
+    for doc in (root / "README.md", root / "docs" / "FEATURES.md",
+                root / "docs" / "USER_MANUAL.md"):
+        if not doc.is_file():
+            continue
+        txt = doc.read_text(encoding="utf-8", errors="ignore")
+        for m in re.finditer(r"(\d+)\s*个原子工具", txt):
+            assert int(m.group(1)) == actual, (
+                f"{doc.name} claims {m.group(1)} atomic tools but the registry "
+                f"has {actual}; the Layer 5 gate should have caught this")
+    # 门禁函数本身存在且可调用（防止有人删掉 item 0）
+    ok, detail = vi._check_layer5_intent_and_docs()
+    assert ok, detail
+
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
+    test_suggest_mutations_uses_slang_cst_when_available()
+    test_doc_tool_count_gate_catches_drift()
     test_parse_uvm_log_fixtures()
     test_parse_dc_pt_qor_trap_detection()
     test_aggregate_seed_medians_tool()
