@@ -448,6 +448,13 @@ def test_run_sim_cocotb_backend_checks_cocotbext_axi() -> None:
         real_import = __import__
 
         def _fake_import_missing_cocotbext(name, *a, **kw):
+            # 关键：cocotb 必须**假装存在**。实现里「cocotb 缺失时就不再检查
+            # cocotbext」是有意为之（缺主包时提子包没意义），但这个用例测的是
+            # 「cocotb 在、cocotbext 不在」这一格。CI 的 zero-EDA 节点两个都没装，
+            # 若不放行 cocotb，用例会落到「cocotb 缺失」分支而永远测不到
+            # cocotbext 提示（实测 CI 上就这么红的）。
+            if name == "cocotb" or name.startswith("cocotb."):
+                return mock.MagicMock()
             if name.startswith("cocotbext"):
                 raise ImportError("No module named 'cocotbext'")
             return real_import(name, *a, **kw)

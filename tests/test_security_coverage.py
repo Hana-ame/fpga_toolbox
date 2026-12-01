@@ -13,6 +13,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+#: 跨平台的「永远成功」test_cmd。POSIX 的 `true` 在 Windows runner 上不存在，
+#: 用解释器跑空脚本可在全平台表达同一语义（真实 CI 抓到 windows-latest 因此失败）。
+OK_CMD = [sys.executable, "-c", "pass"]
+
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -48,7 +53,7 @@ def test_mutation_target_containment() -> None:
         # 全部变异都越界 => 一个都评估不到 => 必须 ok=False（分数未定义），
         # 而不是像旧实现那样报一个「0% 或 100%」的分数。这条同时锁住缺陷 113
         # 的 evaluated==0 分支。
-        r_abs = tool_run_mutation(str(wd), str(spec_abs), ["true"], min_score=0.0)
+        r_abs = tool_run_mutation(str(wd), str(spec_abs), OK_CMD, min_score=0.0)
         assert not r_abs["ok"], "all-out-of-sandbox spec must not report a score"
         assert "No mutation could be evaluated" in r_abs["error"], r_abs["error"]
         assert r_abs["data"]["evaluated"] == 0
@@ -60,7 +65,7 @@ def test_mutation_target_containment() -> None:
         spec_rel.write_text(
             'mutations:\n  - id: M01\n    file: "../ext_target.sv"\n    old: "EXT_ORIG"\n    new: "MUT"\n',
             encoding="utf-8")
-        r_rel = tool_run_mutation(str(wd), str(spec_rel), ["true"], min_score=0.0)
+        r_rel = tool_run_mutation(str(wd), str(spec_rel), OK_CMD, min_score=0.0)
         assert not r_rel["ok"] and r_rel["data"]["evaluated"] == 0
         assert any(x["status"] == "ERROR" for x in r_rel["data"]["results"])
         assert outside.read_text(encoding="utf-8") == "EXT_ORIG\n"
@@ -73,7 +78,7 @@ def test_mutation_target_containment() -> None:
         spec_link.write_text(
             'mutations:\n  - id: M01\n    file: "link.sv"\n    old: "EXT2_ORIG"\n    new: "MUT"\n',
             encoding="utf-8")
-        r_link = tool_run_mutation(str(wd), str(spec_link), ["true"], min_score=0.0)
+        r_link = tool_run_mutation(str(wd), str(spec_link), OK_CMD, min_score=0.0)
         assert not r_link["ok"] and r_link["data"]["evaluated"] == 0
         assert any(x["status"] == "ERROR" and "inside the working directory" in x["detail"]
                    for x in r_link["data"]["results"]), r_link["data"]["results"]
@@ -421,8 +426,11 @@ def test_min_score_bounds_are_enforced() -> None:
         sp.write_text(json.dumps({"mutations": [
             {"id": "m1", "file": "dut.sv", "old": "assign b = a;",
              "new": "assign b = ~a;"}]}), encoding="utf-8")
+        # `true` 是 POSIX 命令，Windows runner 上没有。用解释器跑空脚本，
+        # 全平台等价（真实 CI 抓到过 windows-latest 上这里失败）。
+        (root / "ok.py").write_text("", encoding="utf-8")
         base = {"workdir": str(root), "mutation_spec": str(sp),
-                "test_cmd": ["true"]}
+                "test_cmd": [sys.executable, str(root / "ok.py")]}
 
         for bad in (-1, -0.5, 101, 150):
             r = call_tool("run_mutation", {**base, "min_score": bad})
@@ -783,7 +791,7 @@ def test_mutation_rejects_empty_old_pattern() -> None:
         (wd / "m.json").write_text(json.dumps({"mutations": [
             {"id": "E", "file": "a.txt", "old": "", "new": "ZZ", "desc": "empty"}]}),
             encoding="utf-8")
-        r = tool_run_mutation(str(wd), str(wd / "m.json"), ["true"], min_score=0.0)
+        r = tool_run_mutation(str(wd), str(wd / "m.json"), OK_CMD, min_score=0.0)
         assert not r["ok"], "empty 'old' must not produce a score"
         assert "No mutation could be evaluated" in r["error"], r["error"]
         res = r["data"]["results"][0]
@@ -816,7 +824,7 @@ def test_mutation_spec_non_object_entries_are_rejected() -> None:
             sp.write_text(json.dumps(spec), encoding="utf-8")
             return call_tool("run_mutation", {
                 "workdir": str(root), "mutation_spec": str(sp),
-                "test_cmd": ["true"], "min_score": 0})
+                "test_cmd": OK_CMD, "min_score": 0})
 
         # 全部是非对象 → 必须明确报错，不能说「0 个变异」
         r = _run("all_bad.json", {"mutations": ["oops"]})
@@ -894,12 +902,13 @@ def test_stale_mutation_lock_is_reclaimed_but_live_lock_is_respected() -> None:
         (td / "spec.json").write_text(_json.dumps({"mutations": [
             {"id": "M01", "file": "dut.sv", "old": "a & b", "new": "a | b"},
         ]}), encoding="utf-8")
-        (td / "run.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        (td / "run.sh").chmod(0o755)
+        # 基础命令也走解释器：Windows runner 没有 `sh`，用 shell 脚本会让
+        # 这些用例在 windows-latest 上失败（真实 CI 抓到）。
+        (td / "run_ok.py").write_text("", encoding="utf-8")
         args = {
             "workdir": str(td),
             "mutation_spec": str(td / "spec.json"),
-            "test_cmd": ["sh", "run.sh"],
+            "test_cmd": [sys.executable, str(td / "run_ok.py")],
             "timeout_sec": 30,
         }
         lock = td / lock_name
@@ -949,11 +958,13 @@ def test_stale_mutation_lock_is_reclaimed_but_live_lock_is_respected() -> None:
         # mutant 命令若只跑几毫秒，第一个线程拿锁-跑完-释放后第二个才开始，
         # 请求被内核调度串行化 -> 「没有一个被拒绝」的假失败（实测三条全是 E031）。
         # 解法：Barrier 对齐起跑 + 慢命令拉长锁的持有窗口。
-        (td / "run_slow.sh").write_text("#!/bin/sh\nsleep 2\nexit 0\n",
+        # 跨平台慢命令：**不能假设 `sh` 存在** —— Windows runner 上没有 sh，
+        # 用 `["sh", ...]` 会让这个用例在 windows-latest 上直接失败（真实 CI
+        # 抓到）。用当前解释器跑一个 sleep 脚本，全平台一致。
+        (td / "run_slow.py").write_text("import time\ntime.sleep(2)\n",
                                         encoding="utf-8")
-        (td / "run_slow.sh").chmod(0o755)
         slow_args = dict(args)
-        slow_args["test_cmd"] = ["sh", "run_slow.sh"]
+        slow_args["test_cmd"] = [sys.executable, str(td / "run_slow.py")]
         _n = 3
         _barrier = threading.Barrier(_n)
 
@@ -1023,13 +1034,14 @@ def test_concurrent_mutation_on_same_workdir_is_refused_not_misreported() -> Non
         (td / "spec.json").write_text(_json.dumps({"mutations": [
             {"id": "M01", "file": "dut.sv", "old": "a & b", "new": "a | b"},
         ]}), encoding="utf-8")
-        (td / "run.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        (td / "run.sh").chmod(0o755)
+        # 基础命令也走解释器：Windows runner 没有 `sh`，用 shell 脚本会让
+        # 这些用例在 windows-latest 上失败（真实 CI 抓到）。
+        (td / "run_ok.py").write_text("", encoding="utf-8")
 
         args = {
             "workdir": str(td),
             "mutation_spec": str(td / "spec.json"),
-            "test_cmd": ["sh", "run.sh"],
+            "test_cmd": [sys.executable, str(td / "run_ok.py")],
             "timeout_sec": 30,
         }
 
@@ -1043,11 +1055,11 @@ def test_concurrent_mutation_on_same_workdir_is_refused_not_misreported() -> Non
 
         # 同 block 1：Barrier + 慢命令，否则两线程被串行化，「没有一个被 E032
         # 拒绝」的假失败（同一个 flaky 根因）。
-        (td / "run_slow.sh").write_text("#!/bin/sh\nsleep 2\nexit 0\n",
+        # 同上：跨平台慢命令，不依赖 sh。
+        (td / "run_slow.py").write_text("import time\ntime.sleep(2)\n",
                                         encoding="utf-8")
-        (td / "run_slow.sh").chmod(0o755)
         slow_args = dict(args)
-        slow_args["test_cmd"] = ["sh", "run_slow.sh"]
+        slow_args["test_cmd"] = [sys.executable, str(td / "run_slow.py")]
         _barrier2 = threading.Barrier(2)
 
         def _worker() -> None:
@@ -1142,7 +1154,7 @@ def test_mutation_accounting_is_self_consistent() -> None:
 
         r = call_tool("run_mutation", {
             "workdir": str(root), "mutation_spec": str(root / "spec.json"),
-            "test_cmd": ["true"], "min_score": 0})
+            "test_cmd": OK_CMD, "min_score": 0})
         d = r["data"]
         # 不变式 1：被评估的变异非杀即活
         assert d["killed"] + d["survived"] == d["evaluated"], d
@@ -1205,7 +1217,7 @@ def test_review_fixes_mutation_baseline_and_accounting() -> None:
             '    old: "assign q = clk;"\n    new: "assign q = 0;"\n'
             '  - id: BAD\n    file: "nope.sv"\n'
             '    old: "x"\n    new: "y"\n', encoding="utf-8")
-        r4 = tool_run_mutation(str(wd), str(wd / "m2.yaml"), ["true"], min_score=0.0)
+        r4 = tool_run_mutation(str(wd), str(wd / "m2.yaml"), OK_CMD, min_score=0.0)
         d4 = r4["data"]
         assert d4["total"] == 2 and d4["errors"] == 1 and d4["evaluated"] == 1, d4
         assert d4["survived"] == 1, d4
@@ -1215,7 +1227,7 @@ def test_review_fixes_mutation_baseline_and_accounting() -> None:
         (wd / "m3.yaml").write_text(
             'mutations:\n  - id: B1\n    file: "nope.sv"\n'
             '    old: "x"\n    new: "y"\n', encoding="utf-8")
-        r5 = tool_run_mutation(str(wd), str(wd / "m3.yaml"), ["true"], min_score=0.0)
+        r5 = tool_run_mutation(str(wd), str(wd / "m3.yaml"), OK_CMD, min_score=0.0)
         assert not r5["ok"] and "No mutation could be evaluated" in r5["error"], r5.get("error")
 
 def test_review_fixes_artifact_escaping_and_polarity() -> None:

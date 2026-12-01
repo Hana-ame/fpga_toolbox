@@ -95,8 +95,10 @@ def test_bridge_decl_helpers_cover_all_ports() -> None:
 def test_bridge_tb_split_and_catches_faults() -> None:
     """axi4→apb 桥接 TB：合法 DUT 跑绿，且工具生成的 TB 必须真的验证转换。"""
     print("coverage: axi4->apb bridge TB emits and verifies width split")
-    if not shutil.which("verilator"):
-        print("  (skipped: verilator not installed)")
+    if not (shutil.which("verilator") and shutil.which("bash")):
+        # 生成的是 `run_*.sh`，用 bash 执行。Windows runner 上可能没有 bash
+        # （即使有 verilator），缺它时这里必须跳过而不是让用例假红。
+        print("  (skipped: verilator or bash not installed)")
         return
     with tempfile.TemporaryDirectory() as td:
         r = call_tool("emit_testbench", {
@@ -119,8 +121,10 @@ def test_bridge_tb_split_and_catches_faults() -> None:
 
 def test_axi4_to_axi4_bridge_tb() -> None:
     print("coverage: axi4->axi4 bridge TB emits and verifies data passthrough")
-    if not shutil.which("verilator"):
-        print("  (skipped: verilator not installed)")
+    if not (shutil.which("verilator") and shutil.which("bash")):
+        # 生成的是 `run_*.sh`，用 bash 执行。Windows runner 上可能没有 bash
+        # （即使有 verilator），缺它时这里必须跳过而不是让用例假红。
+        print("  (skipped: verilator or bash not installed)")
         return
     with tempfile.TemporaryDirectory() as td:
         r = call_tool("emit_testbench", {
@@ -292,8 +296,10 @@ endmodule
 def test_stream_bridge_detects_missing_conversion() -> None:
     """空壳桥接 DUT（APB 侧从不写）必须 FAIL，而不是静默通过。"""
     print("coverage: stream bridge detects missing downstream write")
-    if not shutil.which("verilator"):
-        print("  (skipped: verilator not installed)")
+    if not (shutil.which("verilator") and shutil.which("bash")):
+        # 生成的是 `run_*.sh`，用 bash 执行。Windows runner 上可能没有 bash
+        # （即使有 verilator），缺它时这里必须跳过而不是让用例假红。
+        print("  (skipped: verilator or bash not installed)")
         return
     # 空壳 DUT 内联构造：s_axis_tready 恒 0 → 桥接收不到任何 beat → 0 次 APB 写
     # → 必须 FAIL。（旧写法指向 /tmp/br2p 探针，CI 环境无此文件 → 测试静默跳过）

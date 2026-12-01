@@ -1365,9 +1365,12 @@ endmodule
         assert "int            errs = 0;" in _txt0, "errs must be int, not logic"
         assert Path(_r0["data"]["artifacts"]["sim_script"]).is_file()
 
+    # bash 也必须检查：生成的 run_*.sh 用 `bash` 执行，Windows runner 上可能
+    # 没有 bash（即便有 verilator），缺它时会假红而不是「跳过」。
     vlt = _shutil.which("verilator")
-    if not vlt:
-        print("  (structure verified; skipped real Verilator run: not installed)")
+    if not (vlt and _shutil.which("bash")):
+        print("  (structure verified; skipped real Verilator run: "
+              "verilator or bash not installed)")
         return
 
     good = """`timescale 1ns/1ps
