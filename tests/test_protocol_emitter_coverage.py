@@ -2245,7 +2245,10 @@ def test_suggest_mutations_all_ops_bidirectional():
             f"非阻塞赋值被误变异（会产出非法 q < d;）：{r2['data']['mutations']}")
 
         # 3) 每个产出的 old 上下文必须在源码里唯一（mutation_runner 的硬要求）
-        src = rtl.read_text(encoding="utf-8")
+        # 必须**按字节**读再解码，与 suggest_mutations / mutation_runner 的口径
+        # 一致：read_text() 在 Windows 上把 CRLF 折成 LF，而产出的 old 是从
+        # 原始字节里截的（含 \r\n），两边不一致会让 count 判定失真。
+        src = rtl.read_bytes().decode("utf-8", errors="replace")
         for m in r["data"]["mutations"]:
             assert src.count(m["old"]) == 1, f"{m['id']} 的 old 上下文不唯一：{m['old']!r}"
 
