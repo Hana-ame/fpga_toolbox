@@ -34,11 +34,11 @@ from .common import (
 from .ddr import _emit_ddr3_tb, _emit_ddr4_tb, _emit_ddr5_tb
 from .ethernet import _emit_ethernet_tb
 from .hbm import _emit_hbm_tb
+from .i2c import _emit_i2c_tb
 from .pcie import _emit_pcie_tb
-from .postprocess import _emit_run_script, _emit_icarus_script, add_lint_off, add_waveform_dump
+from .postprocess import _emit_icarus_script, _emit_run_script, add_lint_off, add_waveform_dump
 from .spi import _emit_spi_tb
 from .uart import _emit_uart_tb
-from .i2c import _emit_i2c_tb
 from .wishbone import _emit_wishbone_tb
 
 

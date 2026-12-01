@@ -26,7 +26,6 @@ from typing import Any, Dict, List, Optional
 
 from .core.types import err_result, ok_result
 
-
 # Real ``verilator_coverage`` output uses two distinct shapes:
 
 #   (1) The point format written by ``verilator_coverage --write`` (and the same
@@ -159,7 +158,8 @@ def _parse_coverage_dat(path: Path) -> Dict[str, Dict[str, int]]:
     txt = path.with_suffix(".txt")
     import subprocess
     try:
-        proc = subprocess.run(
+        # 结果不使用，但 run 本身有副作用（生成 txt 供下面读取）。
+        subprocess.run(
             [verilator_coverage, "--write", str(txt), str(path)],
             capture_output=True, text=True, timeout=60, check=False,
         )

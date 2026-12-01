@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from fpga_toolbox import TOOL_REGISTRY
+from fpga_toolbox import TOOL_REGISTRY  # noqa: E402
 from fpga_toolbox.mcp_server import (  # noqa: E402
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -460,9 +460,9 @@ def test_mcp_progress_notifications() -> None:
     progress/total/message；③没有进度出口时（emit=None）行为不变、帧数不变。
     """
     import io
-    import os as _os
     import tempfile
     from pathlib import Path
+
     from fpga_toolbox.mcp_server import serve
 
     def _count_progress_frames(tool: str, args: dict) -> int:
@@ -522,7 +522,6 @@ def test_mcp_jsonrpc_edge_cases() -> None:
        registry 层有意放行 `_` 键（内部调用方需要），但 MCP 入口必须挡住。
     """
     print("coverage: MCP JSON-RPC 边界（空batch / 非法params / 传输键注入）")
-    import json as _json
 
     from fpga_toolbox.mcp_server import McpServer
 
@@ -567,17 +566,18 @@ def test_mcp_http_transport() -> None:
       * 只绑 127.0.0.1（不暴露到网络）。
     """
     import http.client
-    import threading
-    from fpga_toolbox.mcp_server import serve_http
 
     # 端口 0 让内核分配空闲端口，避免固定端口被占/竞争
     import socket
+    import threading
+
+    from fpga_toolbox.mcp_server import serve_http
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     free_port = s.getsockname()[1]
     s.close()
 
-    stop = threading.Event()
+    _stop = threading.Event()
     t = threading.Thread(target=serve_http, kwargs={"host": "127.0.0.1", "port": free_port},
                          daemon=True)
     t.start()

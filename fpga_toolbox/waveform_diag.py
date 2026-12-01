@@ -17,7 +17,10 @@ from .waveform_scan import (
     _find_ahb_deadlocks,
     _find_apb_deadlocks,
     _find_handshake_deadlocks,
-    _ready_of,
+    # 刻意的再导出：tests/test_waveform_diag.py 按
+    # `from fpga_toolbox.waveform_diag import _ready_of` 取它。
+    # ruff F401 会删掉（已实测打断测试），故 noqa 保留。
+    _ready_of,  # noqa: F401
     _scan,
 )
 

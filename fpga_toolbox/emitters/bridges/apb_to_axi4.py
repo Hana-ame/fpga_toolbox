@@ -67,7 +67,7 @@ def emit_bridge_testbench(
 
     hi_word = 0xDEADBEEF
     lo_word = 0x12345678
-    wdata = ((hi_word << 32) | lo_word) & ((1 << max(32, w_dn["dw"])) - 1)
+    _wdata = ((hi_word << 32) | lo_word) & ((1 << max(32, w_dn["dw"])) - 1)  # noqa: F841
     ahex = max(1, (w_up["addr"] + 3) // 4)
     dhex = max(1, (w_dn["dw"] + 3) // 4)
 

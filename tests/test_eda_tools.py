@@ -379,6 +379,7 @@ def test_run_sim_waveform_feeds_diagnose_waveform() -> None:
     import shutil
     import tempfile
     from pathlib import Path as _P
+
     from fpga_toolbox.registry import call_tool
 
     if not (shutil.which("iverilog") and shutil.which("vvp")):
@@ -436,8 +437,9 @@ def test_run_sim_cocotb_backend_checks_cocotbext_axi() -> None:
     """
     print("coverage: run_sim cocotb backend checks cocotbext-axi")
     import tempfile
-    from unittest import mock
     from pathlib import Path as _P
+    from unittest import mock
+
     from fpga_toolbox.registry import call_tool
 
     with tempfile.TemporaryDirectory() as td:
@@ -861,6 +863,7 @@ def test_suggest_mutations_uses_slang_cst_when_available() -> None:
     print("coverage: slang_mutation_targets CST wired into suggest_mutations")
     import tempfile
     from pathlib import Path as _P
+
     from fpga_toolbox.registry import call_tool
 
     src = (
@@ -1013,6 +1016,7 @@ def test_coverage_driven_mutations_never_land_on_uncovered_lines() -> None:
     import re
     import tempfile
     from pathlib import Path as _P
+
     from fpga_toolbox.coverage_gate import extract_covered_lines
     from fpga_toolbox.registry import call_tool
 
@@ -1084,8 +1088,8 @@ def test_emit_icarus_script_pcie_params_and_path_quoting() -> None:
     3. rtl_abs/tb_abs 必须用 shlex.quote：双引号内 `$`、反引号仍会被 bash 展开，
        路径 `/tmp/a$b"x` 会生成 `"/tmp/a$b"x/dut.sv"` 造成注入面。
     """
-    import sys as _sys
     from pathlib import Path as _P
+
     from fpga_toolbox.emitters import postprocess as pp
 
     # --- 1) -P (iverilog) not -G (verilator) ---
@@ -1134,6 +1138,7 @@ def test_copy_sandbox_same_dir_include_not_false_positive() -> None:
     「exists in project but not staged」。同时真正的缺失仍必须报（不引入假阴性）。
     """
     import tempfile
+
     from fpga_toolbox.registry import call_tool
     with tempfile.TemporaryDirectory() as td:
         proj = Path(td)
@@ -1177,6 +1182,7 @@ def test_suggest_mutations_skips_comments_and_strings() -> None:
         个随机匹配都落在未覆盖行，count 达上限直接 break，该算子产出 0 个变异。
     """
     import tempfile
+
     from fpga_toolbox.suggest_mutations import _suggest_from_source
     src = (
         "module m(input logic a,b, output logic y);\n"

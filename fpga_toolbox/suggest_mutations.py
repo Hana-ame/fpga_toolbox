@@ -27,7 +27,6 @@ from typing import Any, Dict, List, Optional
 
 from .core.types import err_result, ok_result
 
-
 # 变异算子表：每个算子按优先级列出正则 + 替换函数。
 # 顺序重要：先匹配长运算符（<=、>=、==）再匹配短的（<、>、=），否则短算子先吃掉。
 _MUTATION_OPS: List[Dict[str, Any]] = [

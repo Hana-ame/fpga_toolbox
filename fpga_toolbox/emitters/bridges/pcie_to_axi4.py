@@ -51,7 +51,7 @@ def _emit_pcie_to_axi4_bridge_tb(
         "sw": _pw(down_iface, "wstrb", 4),
         "resp": _pw(down_iface, "bresp", 2),
     }
-    dn_conns = ",\n    ".join(f".{p_dn[k]}({p_dn[k]})" for k in (
+    _dn_conns = ",\n    ".join(f".{p_dn[k]}({p_dn[k]})" for k in (
         "awid", "awaddr", "awlen", "awsize", "awburst", "awvalid", "awready",
         "wdata", "wstrb", "wlast", "wvalid", "wready",
         "bid", "bresp", "bvalid", "bready",

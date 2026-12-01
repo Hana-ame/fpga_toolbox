@@ -313,6 +313,7 @@ def main() -> int:
 def test_detect_format_vcd_gz_not_dead_branch():
     """x.vcd.gz 的 Path.suffix 只返回 '.gz'，早年 suffix in (..., '.vcd.gz') 是死分支。"""
     from pathlib import Path
+
     from fpga_toolbox.waveform_diag import _detect_format
     assert _detect_format(Path("dump.vcd")) == "vcd"
     # 核心修复：.vcd.gz 必须识别为 VCD（此前永远匹配不到 .vcd.gz -> 当不支持漏掉）
@@ -408,6 +409,7 @@ def test_reset_window_detected(tmp_path):
 def test_vcd_gz_streaming(tmp_path):
     """v0.7.8: .vcd.gz 必须能被 gzip 流式解压诊断（此前 open() 读到二进制乱码）。"""
     import gzip
+
     from fpga_toolbox.waveform_diag import diagnose_waveform
     vcd = tmp_path / "gz.vcd.gz"
     data = (
@@ -495,7 +497,7 @@ def test_handshake_deadlock_always_ready_not_false_positive(tmp_path):
     在 VALID 拉高（t=20）时不会产生新记录；旧判据
     `any(is_r and ct_r >= high_start)` 找不到 >= high_start 的跳变就误判死锁。
     """
-    from fpga_toolbox.waveform_scan import _scan, _find_handshake_deadlocks
+    from fpga_toolbox.waveform_scan import _find_handshake_deadlocks, _scan
     sigs = ("$var wire 1 ! awvalid $end\n"
             "$var wire 1 \" awready $end\n")
     # awready 拉高一次后永久保持高；awvalid 在 t=20 才拉高
@@ -510,7 +512,7 @@ def test_handshake_deadlock_always_ready_not_false_positive(tmp_path):
 
 def test_handshake_deadlock_real_case_still_detected(tmp_path):
     """真死锁（VALID 拉高、READY 一直为低）必须仍被检出（不因上面的修复漏掉）。"""
-    from fpga_toolbox.waveform_scan import _scan, _find_handshake_deadlocks
+    from fpga_toolbox.waveform_scan import _find_handshake_deadlocks, _scan
     sigs = ("$var wire 1 ! awvalid $end\n"
             "$var wire 1 \" awready $end\n")
     # awready 起始为低且从未拉高 -> 真死锁
@@ -529,7 +531,7 @@ def test_handshake_deadlock_uppercase_prefix_not_missed(tmp_path):
     旧实现的通道前缀 `chan` 没转小写（且重复赋值两次），而候选信号做了
     `.lower()`，导致大写前缀对永远配不上、真实死锁漏报。
     """
-    from fpga_toolbox.waveform_scan import _scan, _find_handshake_deadlocks
+    from fpga_toolbox.waveform_scan import _find_handshake_deadlocks, _scan
     sigs = ("$var wire 1 ! S_AXI_AWVALID $end\n"
             "$var wire 1 \" S_AXI_AWREADY $end\n")
     body = ("#0\n$dumpvars\n0!\n0\"\n$end\n#20\n1!\n")
@@ -549,7 +551,7 @@ def test_ahb_non_idle_then_idle_not_deadlock(tmp_path):
     与 docstring「过滤掉 HTRANS 自身回到 IDLE 的情况」相反。实测
     「NONSEQ -> 回 IDLE、传输正常完成」被误报死锁。
     """
-    from fpga_toolbox.waveform_scan import _scan, _find_ahb_deadlocks
+    from fpga_toolbox.waveform_scan import _find_ahb_deadlocks, _scan
     sigs = ("$var wire 1 ! HCLK $end\n"
             "$var wire 2 \" HTRANS $end\n"
             "$var wire 1 # HREADY $end\n")
@@ -570,7 +572,7 @@ def test_ahb_real_deadlock_reports_signal_name_not_vcd_id(tmp_path):
     旧兜底分支 `ready_full = cand` 写入的是 transitions 的键（VCD id，如 `'#'`），
     不是 id_to_name[cand]。
     """
-    from fpga_toolbox.waveform_scan import _scan, _find_ahb_deadlocks
+    from fpga_toolbox.waveform_scan import _find_ahb_deadlocks, _scan
     sigs = ("$var wire 1 ! HCLK $end\n"
             "$var wire 2 \" HTRANS $end\n"
             "$var wire 1 # HREADY $end\n")
@@ -594,7 +596,7 @@ def test_apb_deadlock_channel_prefix_pairing(tmp_path):
     `s_apb_psel`/`s_apb_pready` 这类「前缀写在同一 basename 里」的常见命名
     （实测漏报）。同时锁：常高 PREADY（always-ready）不得误报。
     """
-    from fpga_toolbox.waveform_scan import _scan, _find_apb_deadlocks
+    from fpga_toolbox.waveform_scan import _find_apb_deadlocks, _scan
 
     # 真死锁：PSEL 拉高，PREADY 起始为低且从未拉高
     # VCD $var 格式：$var <type> <width> <ID> <NAME> $end（ID 在 NAME 之前）

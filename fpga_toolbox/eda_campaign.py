@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-import shlex
 import statistics
-from shlex import quote as shlex_quote
 from pathlib import Path
+from shlex import quote as shlex_quote
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):
@@ -25,8 +24,8 @@ if __package__ in (None, ""):
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
     __package__ = "fpga_toolbox"
 
-from .core.types import err_result, ok_result
 from .core.slang_backend import _requires_tool
+from .core.types import err_result, ok_result
 
 # ---- VCS / UVM Golden Regexes (Paper 1 DLR-MAC §1.2) ----
 # 数字模式：允许千分位逗号（真实 VCS/DC 日志常写 `10,000`）。
@@ -778,7 +777,6 @@ def _parse_timing_table(txt: str) -> Dict[str, Optional[float]]:
     按列序对齐取值。返回 {wns, tns, failing_endpoints}，缺列给 None。
     """
     lines = [ln.strip() for ln in (txt or "").splitlines()]
-    heads = ("wns", "tns", "failing endpoints")
     out: Dict[str, Optional[float]] = {"wns": None, "tns": None,
                                        "failing_endpoints": None}
     for i, ln in enumerate(lines):

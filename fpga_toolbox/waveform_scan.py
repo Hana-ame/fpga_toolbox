@@ -14,9 +14,6 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .core.types import err_result, ok_result
-
-
 _VAR_RE = re.compile(r"\$var\s+(\S+)\s+(\d+)\s+(\S+)\s+([^\s]+)(?:\s+(\S+))?\s*\$end")
 _SCOPE_RE = re.compile(r"\$scope\s+(\S+)\s+(\S+)\s*\$end")
 _UPSCOPE_RE = re.compile(r"\$upscope")

@@ -214,6 +214,7 @@ def test_timing_table_integer_wns_does_not_eat_failing_endpoints() -> None:
     后者直接让 require_timing_clean 假通过 —— 关键路径门禁失效。
     """
     import shutil
+
     from fpga_toolbox.eda_campaign import _parse_timing_table
 
     cases = [

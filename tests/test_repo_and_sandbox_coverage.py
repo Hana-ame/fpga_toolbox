@@ -92,12 +92,10 @@ def test_cached_glob_invalidates_on_directory_change() -> None:
     修法：用目录 st_mtime_ns 作版本号，目录变化即失效。
     """
     import os
-    import time
+    import tempfile
     from pathlib import Path as _P
 
     from fpga_toolbox.core.slang_backend import _cached_glob
-
-    import tempfile
     with tempfile.TemporaryDirectory() as td:
         d = _P(td)
         (d / "old_pkg.sv").write_text("package old_pkg; endpackage\n", encoding="utf-8")

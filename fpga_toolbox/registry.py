@@ -6,6 +6,7 @@ import inspect
 from typing import Any, Callable, Dict, List, Optional
 
 from .core.types import err_result
+from .coverage_gate import tool_coverage_gate
 from .eda_campaign import (
     tool_aggregate_seed_medians,
     tool_clean_pt_netlist,
@@ -20,14 +21,13 @@ from .eda_campaign import (
     tool_run_yosys_lint,
 )
 from .iface_extractor import tool_extract_interfaces
-from .coverage_gate import tool_coverage_gate
 from .mutation_runner import tool_run_mutation
 from .repo_indexer import tool_index_repo, tool_resolve_deps
-from .suggest_mutations import tool_suggest_mutations
 from .result_normalizer import tool_normalize_sim_result
 from .sandbox_copier import tool_copy_sandbox
 from .self_auditor import tool_audit_harness
 from .sim_runner import tool_run_sim
+from .suggest_mutations import tool_suggest_mutations
 from .tb_emitter import tool_emit_testbench, tool_validate_contract
 from .tb_linter import tool_lint_tb
 from .visual_renderer import tool_render_visual_report

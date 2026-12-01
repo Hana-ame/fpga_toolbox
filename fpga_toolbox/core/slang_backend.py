@@ -17,7 +17,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .lexer import SVModuleAST, SVPortAST, eval_int_expr
 
-
 # 目录 glob 缓存：(目录绝对路径, 模式) -> 排序后的文件列表。
 # 批量解析同一项目的多个文件时，_find_slang_context 会为每个文件重复扫描
 # 同一批上级目录；实测这部分占 index_repo 总耗时的 30%。glob 是只读且幂等的，

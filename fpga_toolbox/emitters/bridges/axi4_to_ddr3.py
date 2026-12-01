@@ -34,14 +34,14 @@ def _emit_axi4_to_ddr3_bridge_tb(
     方向说明：上游 = AXI4 **slave**（DUT 是 AXI4 从机，TB 作 AXI4 主机驱动
     s_axi_*），下游 = DDR3 PHY（TB 采样 ddr3_* 总线时序）。
     """
-    p_up = {k: _pm(up_iface, k, f"s_axi_{k}") for k in (
+    _p_up = {k: _pm(up_iface, k, f"s_axi_{k}") for k in (
         "awid", "awaddr", "awlen", "awsize", "awburst", "awvalid", "awready",
         "wdata", "wstrb", "wlast", "wvalid", "wready",
         "bid", "bresp", "bvalid", "bready",
         "arid", "araddr", "arlen", "arsize", "arburst", "arvalid", "arready",
         "rid", "rdata", "rresp", "rlast", "rvalid", "rready",
     )}
-    w_up: Dict[str, int] = {
+    _w_up: Dict[str, int] = {
         "id": _pw(up_iface, "awid", 4),
         "aw": _pw(up_iface, "awaddr", 16),
         "len": _pw(up_iface, "awlen", 8),

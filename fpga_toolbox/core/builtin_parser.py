@@ -6,10 +6,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
-from .lexer import (SVToken, SVPortAST, SVModuleAST, sv_tokenize,
-                    _parse_sv_literal, eval_int_expr)
+from .lexer import SVModuleAST, SVPortAST, SVToken, eval_int_expr, sv_tokenize
 
 
 class SVModuleParser:

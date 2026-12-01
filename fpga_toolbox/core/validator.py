@@ -21,7 +21,6 @@ from .types import (
     REQUIRED_WISHBONE_SIGNALS,
     RESP_CODE_MAP,
     VALID_ACCESS_MODES,
-    WISHBONE_SLAVE_EXPECTED_DIR,
     ApbBoundaryIR,
     AxiLiteBoundaryIR,
     BitFieldIR,

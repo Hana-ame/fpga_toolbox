@@ -1959,7 +1959,7 @@ def test_suggest_mutations_generates_valid_spec(tmp_path: Path):
     生成的 spec 必须能被 mutation_runner.load_mutations 直接消费（round-trip），
     且覆盖多种算子（比较/边界/逻辑）。
     """
-    import json
+
     from fpga_toolbox.mutation_runner import load_mutations
     from fpga_toolbox.suggest_mutations import tool_suggest_mutations
 
@@ -2007,6 +2007,7 @@ def test_suggest_mutations_out_spec_matches_extension_end_to_end(tmp_path: Path)
     证明闭环产出的变异确实有意义，而不只是「能被解析」。
     """
     import json
+
     from fpga_toolbox.registry import call_tool
 
     rtl_src = (
@@ -2200,9 +2201,10 @@ def test_suggest_mutations_all_ops_bidirectional():
     宁可少变异，也不能产出编译不过的假 mutant。本测试同时断言这两点。
     """
     print("coverage: suggest_mutations bidirectional ops + nonblocking assignment guard")
-    from fpga_toolbox.registry import call_tool
     import tempfile
     from pathlib import Path as _P
+
+    from fpga_toolbox.registry import call_tool
 
     with tempfile.TemporaryDirectory() as td:
         tdp = _P(td)

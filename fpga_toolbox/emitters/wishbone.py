@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from .common import _pm, _pw
+from .common import _pm
 
 
 def _emit_wishbone_tb(mod: str, clk: str, rst: str, iface: Optional[Dict[str, Any]] = None) -> str:

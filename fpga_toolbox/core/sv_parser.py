@@ -10,12 +10,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Optional
 
 from .builtin_parser import SVModuleParser, _enrich_from_builtin, _read_rtl
 from .lexer import SVModuleAST, SVPortAST, SVToken, eval_int_expr, sv_tokenize
 from .slang_backend import (
-    _find_slang_context,
+    # 刻意的再导出：tests/test_repo_and_sandbox_coverage.py 按
+    # `from fpga_toolbox.core.sv_parser import _find_slang_context` 取它。
+    # ruff F401 会删掉（已实测打断测试），故 noqa 保留。
+    _find_slang_context,  # noqa: F401
     _parse_with_slang,
     slang_instantiation_targets,
 )
