@@ -1893,49 +1893,64 @@ def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
     else:
         print("  (skipped E052: yosys not installed)")
 
-    # ---- E021：require_slang=true 但 slang 不可用 ----
-    # 直接打桩 `probe_eda_env`（run_sim 唯一的环境探测入口），把 slang 置为
-    # 不可用、其余保持真实。
+
+    # 统一的 EDA 环境打桩。run_sim 在目标分支（E021/E022/E025）之前有**多处
+    # 独立的环境检查**，必须全部覆盖才能走到目标分支：
+    #   1. probe_eda_env()（verilator 版本 / cocotb / iverilog 各自字段）
+    #   2. shutil.which("iverilog"/"vvp"/"make")（后端准入，不走 probe_eda_env）
+    # 逐处试错会让 CI 一次只报一个失败点（E021 -> E022 -> E025 连踩三次）。
     #
-    # **为什么不能只打桩 shutil.which**（第一版就这么写，CI 上红了）：
-    # run_sim 会按 backend 先做别的检查 —— 自动推断可能选中 verilator，而
-    # zero-EDA job 里没有 verilator，于是先返回 E020，根本走不到 require_slang。
-    # 打桩更上层的东西，才能稳定命中目标分支。
-    import fpga_toolbox.sim_runner as _sim_mod
-    _real_probe = _sim_mod.probe_eda_env
+    # `unavailable` 里的工具会被标记为**不可用**，其余全部可用的。
+    import contextlib as _ctx
 
-    def _probe_no_slang():
-        info = _real_probe()
-        # 深拷贝后只改 slang，避免污染其它字段
-        new_info = {k: (dict(v) if isinstance(v, dict) else v)
-                    for k, v in info.items()}
-        new_info["slang"] = dict(info.get("slang") or {})
-        new_info["slang"]["available"] = False
-        new_info["slang"]["message"] = "slang not found on PATH (test-injected)"
-        return new_info
+    import fpga_toolbox.sim_runner as _sr_env
 
-    _sim_mod.probe_eda_env = _probe_no_slang     # type: ignore[assignment]
-    try:
-        script = tmp / "noop_run.sh"
-        script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-        # 显式 backend="iverilog"：它的准入检查只要求 iverilog，不像 verilator
-        # 分支会先报 E020。**踩了两次坑**：(1) 不指定 backend 时自动推断成
-        # verilator，而 CI 所有 job 都没有 verilator（连普通 ubuntu job 也没装）
-        # -> 先报 E020 走不到 E021；(2) 只打桩 shutil.which 隐藏 slang 也不够，
-        # 打桩层级太低。现在同时 (a) 打桩 probe_eda_env 保证 slang 不可用,
-        # (b) 显式 backend=iverilog 跳过 verilator 准入检查。
-        r = call_tool("run_sim", {"sim_script": str(script),
+    @_ctx.contextmanager
+    def _eda_env(unavailable=()):
+        _real_probe = _sr_env.probe_eda_env
+        _real_which = shutil.which
+        _unavail = set(unavailable)
+
+        def _probe():
+            info = _real_probe()
+            n = {k: (dict(v) if isinstance(v, dict) else v)
+                 for k, v in info.items()}
+            for tool in ("verilator", "iverilog", "slang", "cocotb", "stdbuf"):
+                n[tool] = dict(info.get(tool) or {})
+                ok = tool not in _unavail
+                n[tool]["available"] = ok
+                n[tool]["message"] = "" if ok else f"{tool} not found (injected)"
+            n["verilator"]["meets_min_version"] = "verilator" not in _unavail
+            return n
+
+        def _which(cmd, *a, **k):
+            base = os.path.basename(str(cmd))
+            if base in _unavail:
+                return None
+            if base in ("iverilog", "vvp", "verilator", "slang", "make"):
+                return f"/usr/bin/{base}"
+            return _real_which(cmd, *a, **k)
+
+        _sr_env.probe_eda_env = _probe       # type: ignore[assignment]
+        shutil.which = _which                # type: ignore[assignment]
+        try:
+            yield
+        finally:
+            _sr_env.probe_eda_env = _real_probe    # type: ignore[assignment]
+            shutil.which = _real_which             # type: ignore[assignment]
+
+    # ---- E021：require_slang=true 但 slang 不可用 ----
+    _noop = tmp / "noop_run.sh"
+    _noop.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    with _eda_env(unavailable=("slang",)):
+        r = call_tool("run_sim", {"sim_script": str(_noop),
                                   "require_slang": True,
-                                  "backend": "iverilog"})
-        assert r["ok"] is False, r
-        _codes = {d["code"] for d in r["diagnostics"]}
-        # 优先 E021；若环境连 iverilog 都没有则先报 E020 —— 同一语义
-        # （必需 EDA 工具缺失），两者至少命中其一，绝不静默通过。
-        assert "E021" in _codes or "E020" in _codes, (
-            f"a required EDA binary is missing but neither E020 nor E021 was "
-            f"emitted; got codes={sorted(_codes)} error={r.get('error')!r}")
-    finally:
-        _sim_mod.probe_eda_env = _real_probe    # type: ignore[assignment]
+                                  "backend": "verilator"})
+    assert r["ok"] is False, r
+    assert "E021" in {d["code"] for d in r["diagnostics"]}, (
+        f"E021 (required EDA binary missing) must fire when slang is unavailable; "
+        f"got codes={[d['code'] for d in r['diagnostics']]} "
+        f"error={r.get('error')!r}")
 
     # ---- E040：自审计发现护栏失效 ----
     # 把一个被审计的工具打桩成"永远通过"，A1 检查会因此失败 -> E040。
@@ -2013,52 +2028,19 @@ def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
         f"{codes}")
 
     # ---- E022：仿真脚本非零退出 ----
-    # 必须打桩 `probe_eda_env` 声称 iverilog/verilator 都可用：否则 CI 上
-    # （所有 job 都没装 verilator）会先报 E020 准入失败，根本跑不到脚本、
-    # 也就发不出 E022。打桩层级必须在**环境探测**这一层，不是 shutil.which。
-    import fpga_toolbox.sim_runner as _sr22
-    _real_probe22 = _sr22.probe_eda_env
-
-    def _probe_all_available():
-        info = _real_probe22()
-        n = {k: (dict(v) if isinstance(v, dict) else v) for k, v in info.items()}
-        for tool in ("verilator", "iverilog", "slang"):
-            n[tool] = dict(info.get(tool) or {})
-            n[tool]["available"] = True
-            n[tool]["message"] = ""
-        n["verilator"]["meets_min_version"] = True
-        return n
-
-    _sr22.probe_eda_env = _probe_all_available    # type: ignore[assignment]
-    # **还必须同时打桩 shutil.which**：iverilog 分支的准入检查是
-    #   `missing = [t for t in ("iverilog","vvp") if shutil.which(t) is None]`
-    # 它**不走** probe_eda_env。zero-EDA 环境下这里会先报 E020，
-    # 根本跑不到脚本执行 -> 发不出 E022（实测确认）。
-    # 两处独立的环境检查都要覆盖。
-    _real_which22 = shutil.which
-    _fake_tools = {"iverilog", "vvp", "verilator", "slang", "make"}
-
-    def _which_all_available(cmd, *a, **k):
-        if os.path.basename(str(cmd)) in _fake_tools:
-            return f"/usr/bin/{cmd}"
-        return _real_which22(cmd, *a, **k)
-
-    shutil.which = _which_all_available       # type: ignore[assignment]
-    try:
-        bad_script = tmp / "fail_run.sh"
-        bad_script.write_text("#!/bin/sh\necho 'ERROR: boom' >&2\nexit 1\n",
-                              encoding="utf-8")
-        bad_script.chmod(0o755)
-        r = call_tool("run_sim", {"sim_script": str(bad_script),
+    # 其余工具"可用"、脚本真的非零退出。
+    _bad = tmp / "fail_run.sh"
+    _bad.write_text("#!/bin/sh\necho 'ERROR: boom' >&2\nexit 1\n",
+                    encoding="utf-8")
+    _bad.chmod(0o755)
+    with _eda_env():
+        r = call_tool("run_sim", {"sim_script": str(_bad),
                                   "backend": "iverilog"})
-        assert r["ok"] is False, r
-        assert "E022" in {d["code"] for d in r["diagnostics"]}, (
-            f"E022 (simulation exited non-zero) must fire; got "
-            f"codes={[d['code'] for d in r['diagnostics']]} "
-            f"error={r.get('error')!r}")
-    finally:
-        _sr22.probe_eda_env = _real_probe22    # type: ignore[assignment]
-        shutil.which = _real_which22           # type: ignore[assignment]
+    assert r["ok"] is False, r
+    assert "E022" in {d["code"] for d in r["diagnostics"]}, (
+        f"E022 (simulation exited non-zero) must fire; got "
+        f"codes={[d['code'] for d in r['diagnostics']]} "
+        f"error={r.get('error')!r}")
 
     # ---- E031：变异分数低于门槛 ----
     # test_cmd 永远成功 -> 变异存活 -> 分数 0% < 门槛
@@ -2078,24 +2060,27 @@ def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
         f"{[(d['code'], d['message'][:50]) for d in r['diagnostics']]}")
 
     # ---- E025：请求 FST 波形但环境不支持（不能静默降级成 VCD）----
-    # 打桩 `_fst_available` 模拟缺 lz4 头文件的环境（本机通常支持）。
-    import fpga_toolbox.sim_runner as _sr
-    _real_fst = _sr._fst_available
-    _sr._fst_available = lambda path: (False, "lz4 headers missing (simulated)")
+    # 需要：verilator 可用（否则先报 E020），但 FST 支持不可用。
+    import fpga_toolbox.sim_runner as _sr_fst
+    _real_fst = _sr_fst._fst_available
+    _sr_fst._fst_available = lambda path: (False, "lz4 headers missing (simulated)")
     try:
-        ok_script = tmp / "ok_run.sh"
-        ok_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        ok_script.chmod(0o755)
-        r = call_tool("run_sim", {
-            "sim_script": str(ok_script), "waveform": True,
-            "waveform_format": "fst", "backend": "verilator"})
-        assert r["ok"] is False, (
-            "requesting FST without lz4 support must fail, NOT silently fall back "
-            "to VCD (that produces .fst files containing VCD text)")
-        assert "E025" in {d["code"] for d in r["diagnostics"]}, (
-            "E025 (requested waveform format unavailable) must fire")
+        _ok_script = tmp / "ok_run.sh"
+        _ok_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        _ok_script.chmod(0o755)
+        with _eda_env():
+            r = call_tool("run_sim", {
+                "sim_script": str(_ok_script), "waveform": True,
+                "waveform_format": "fst", "backend": "verilator"})
     finally:
-        _sr._fst_available = _real_fst
+        _sr_fst._fst_available = _real_fst
+    assert r["ok"] is False, (
+        "requesting FST without lz4 support must fail, NOT silently fall back "
+        "to VCD (that produces .fst files containing VCD text)")
+    assert "E025" in {d["code"] for d in r["diagnostics"]}, (
+        f"E025 (requested waveform format unavailable) must fire; got "
+        f"codes={[d['code'] for d in r['diagnostics']]} "
+        f"error={r.get('error')!r}")
 
     # W115：set_input_delay 缺 -clock（延迟不挂任何时钟域，无效）
     xdc = tmp / "io_delay.xdc"
