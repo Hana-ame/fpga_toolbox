@@ -14,6 +14,7 @@ Covers the failure modes found during the first audit:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -2012,14 +2013,52 @@ def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
         f"{codes}")
 
     # ---- E022：仿真脚本非零退出 ----
-    bad_script = tmp / "fail_run.sh"
-    bad_script.write_text("#!/bin/sh\necho 'ERROR: boom' >&2\nexit 1\n",
-                          encoding="utf-8")
-    bad_script.chmod(0o755)
-    r = call_tool("run_sim", {"sim_script": str(bad_script)})
-    assert r["ok"] is False, r
-    assert "E022" in {d["code"] for d in r["diagnostics"]}, (
-        "E022 (simulation exited non-zero) must fire")
+    # 必须打桩 `probe_eda_env` 声称 iverilog/verilator 都可用：否则 CI 上
+    # （所有 job 都没装 verilator）会先报 E020 准入失败，根本跑不到脚本、
+    # 也就发不出 E022。打桩层级必须在**环境探测**这一层，不是 shutil.which。
+    import fpga_toolbox.sim_runner as _sr22
+    _real_probe22 = _sr22.probe_eda_env
+
+    def _probe_all_available():
+        info = _real_probe22()
+        n = {k: (dict(v) if isinstance(v, dict) else v) for k, v in info.items()}
+        for tool in ("verilator", "iverilog", "slang"):
+            n[tool] = dict(info.get(tool) or {})
+            n[tool]["available"] = True
+            n[tool]["message"] = ""
+        n["verilator"]["meets_min_version"] = True
+        return n
+
+    _sr22.probe_eda_env = _probe_all_available    # type: ignore[assignment]
+    # **还必须同时打桩 shutil.which**：iverilog 分支的准入检查是
+    #   `missing = [t for t in ("iverilog","vvp") if shutil.which(t) is None]`
+    # 它**不走** probe_eda_env。zero-EDA 环境下这里会先报 E020，
+    # 根本跑不到脚本执行 -> 发不出 E022（实测确认）。
+    # 两处独立的环境检查都要覆盖。
+    _real_which22 = shutil.which
+    _fake_tools = {"iverilog", "vvp", "verilator", "slang", "make"}
+
+    def _which_all_available(cmd, *a, **k):
+        if os.path.basename(str(cmd)) in _fake_tools:
+            return f"/usr/bin/{cmd}"
+        return _real_which22(cmd, *a, **k)
+
+    shutil.which = _which_all_available       # type: ignore[assignment]
+    try:
+        bad_script = tmp / "fail_run.sh"
+        bad_script.write_text("#!/bin/sh\necho 'ERROR: boom' >&2\nexit 1\n",
+                              encoding="utf-8")
+        bad_script.chmod(0o755)
+        r = call_tool("run_sim", {"sim_script": str(bad_script),
+                                  "backend": "iverilog"})
+        assert r["ok"] is False, r
+        assert "E022" in {d["code"] for d in r["diagnostics"]}, (
+            f"E022 (simulation exited non-zero) must fire; got "
+            f"codes={[d['code'] for d in r['diagnostics']]} "
+            f"error={r.get('error')!r}")
+    finally:
+        _sr22.probe_eda_env = _real_probe22    # type: ignore[assignment]
+        shutil.which = _real_which22           # type: ignore[assignment]
 
     # ---- E031：变异分数低于门槛 ----
     # test_cmd 永远成功 -> 变异存活 -> 分数 0% < 门槛
