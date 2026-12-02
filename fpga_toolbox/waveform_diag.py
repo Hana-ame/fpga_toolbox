@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -140,11 +141,21 @@ def _convert_to_vcd(path: Path, converter: str) -> Tuple[Optional[Path], Optiona
     """
     tmpdir = tempfile.mkdtemp(prefix="fpga_wave_")
     out = Path(tmpdir) / (path.stem + ".converted.vcd")
+    # **Windows 不能直接执行 .py 脚本**：`subprocess.run(["foo.py", ...])` 会抛
+    #   OSError: [WinError 193] %1 is not a valid Win32 application
+    # 因为 Windows 没有 shebang 机制，需要显式用解释器启动。真实 CI
+    # （windows-latest）就是这么红的。
+    # 判据：转换器是 `.py` 文件 -> 用当前解释器显式调用。这不是"只在 Windows
+    # 生效"的特例：任何平台上用 Python 脚本作为转换器（如包一层自定义逻辑）
+    # 都必须这样调用，否则依赖可执行位 + shebang 两个前提。
+    cmd = [converter, "-o", str(out), str(path)]
+    if converter.lower().endswith((".py", ".pyw")):
+        cmd = [sys.executable] + cmd
     try:
         # fst2vcd 的用法是 `fst2vcd -o out.vcd in.fst`（也支持写 stdout，
         # 但显式 -o 更稳，避免与日志混流）。
         proc = subprocess.run(
-            [converter, "-o", str(out), str(path)],
+            cmd,
             capture_output=True, text=True, timeout=300, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

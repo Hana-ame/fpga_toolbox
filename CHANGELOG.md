@@ -1040,6 +1040,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **154** · [CI 真实失败（仅 windows-latest）：`.py` 转换器无法直接执行（WinError 193）](changelog/154-win-py-converter-exec.md)
 - **153** · [P1-2：协议事务级摘要 + FST 透明回退](changelog/153-p1-2-protocol-txn-and-fst.md)
 - **152** · [P2-3 收尾：`detect_cdc` 识别异步复位跨时钟域（E094 / W116）](changelog/152-cdc-reset-synchronizer.md)
 - **151** · [把「隐藏 EDA 工具跑测试」做成门禁：`scripts/check_zero_eda.py`](changelog/151-zero-eda-preflight-gate.md)
@@ -1051,6 +1052,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **145** · [新增第 27 个工具 `lint_constraints`：XDC/SDC 约束防静默通过 lint（P1-3）](changelog/145-lint-constraints.md)
 - **144** · [P0 路线图落地：slang CST 接通 / eda_campaign 拆分 / 文档漂移门禁](changelog/144-p0-roadmap.md)
 - **143** · [CI 首次真实运行暴露的问题全集（12 个）](changelog/143-ci-first-real-run-issues.md)
-- **142** · [缺陷修复 · 波形诊断的跨通道误配与 READY 前缀漏配](changelog/142-waveform-cross-channel-pairing.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
