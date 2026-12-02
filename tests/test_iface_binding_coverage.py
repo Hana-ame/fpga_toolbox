@@ -346,7 +346,17 @@ def test_secondary_clock_names_are_recognised() -> None:
     for n in ("clken", "clk_en", "clock_en", "clk_gate_en", "clear", "data", "psel"):
         assert not _is_clock(n), f"false positive clock name: {n}"
 
-    # 端到端：第二个时钟必须落进 out_of_scope 并带 warning
+    # 端到端：第二个时钟必须被**识别为时钟**，不能 tie 死。
+    #
+    # **断言方向在 changelog/168 反转了。** 旧测试断言 `clk_extra` 落在
+    # `out_of_scope_ports` 里"带 warning"——那等于把缺陷当规格：落进 oos 就
+    # 意味着它会被 `tie_off=1'b0`，多域模块接上去**直接死锁**（被 tie 的时钟
+    # 永不翻转）。当时的理由是"至少给了 warning 而不是完全静默"，但那只是
+    # 从"完全没有提示"改善到"有提示但仍会死锁"，不是可用状态。
+    #
+    # 现在 `classify_module` 收集**全部**时钟（`clocks` 列表），`clock` 保留
+    # 第一个以兼容既有消费者。断言随之改为：`clk_extra` 在 `clocks` 里、
+    # **不在** oos 里、`multi_clock` 为 True。
     rtl = (
         "module twoclk (\n"
         "  input  logic clk,\n"
@@ -365,9 +375,15 @@ def test_secondary_clock_names_are_recognised() -> None:
         assert rr["ok"], str(rr.get("error"))[:200]
         mod = rr["data"]["modules"][0]
         oos = {o["port"]: o for o in mod["out_of_scope_ports"]}
-        assert "clk_extra" in oos, sorted(oos)
-        assert "warning" in oos["clk_extra"], oos["clk_extra"]
-        assert "clock/reset-like" in oos["clk_extra"]["warning"], oos["clk_extra"]
+        clk_names = [c["port"] for c in mod["clocks"]]
+        assert clk_names == ["clk", "clk_extra"], (
+            f"两个时钟都要被识别为时钟; got {clk_names}")
+        assert mod["multi_clock"] is True, mod
+        # 向后兼容：单值字段仍是第一个
+        assert mod["clock"]["port"] == "clk", mod["clock"]
+        # **不能**落进 oos（那会被 tie 到 1'b0 而把 DUT 挂死）
+        assert "clk_extra" not in oos, (
+            f"第二个时钟不能 tie 死（多域模块会直接死锁）; oos={sorted(oos)}")
 
 def test_secondary_reset_names_are_recognised() -> None:
     """Defect 165: 第二复位 `rst_extra` / `rst2` / `rst_i` 等识别不到。
@@ -442,9 +458,15 @@ def test_secondary_reset_names_are_recognised() -> None:
         mod = rr["data"]["modules"][0]
         assert (mod["reset"] or {}).get("port") == "rst_n", mod["reset"]
         oos = {o["port"]: o for o in mod["out_of_scope_ports"]}
-        assert "rst_extra" in oos, sorted(oos)
-        assert "warning" in oos["rst_extra"], oos["rst_extra"]
-        assert "clock/reset-like" in oos["rst_extra"]["warning"], oos["rst_extra"]
+        # **断言方向同 changelog/168 反转**：`rst_extra` 必须被识别为复位
+        # （进 `resets` 列表），而不是落进 oos 被 tie 到固定电平。多复位域
+        # 设计里第二个复位被 tie 死同样是灾难性的。
+        rst_names = [r["port"] for r in mod["resets"]]
+        assert rst_names == ["rst_n", "rst_extra"], (
+            f"两个复位都要被识别为复位; got {rst_names}")
+        assert mod["reset"]["port"] == "rst_n", "单值字段仍给第一个（向后兼容）"
+        assert "rst_extra" not in oos, (
+            f"第二个复位不能 tie 死; oos={sorted(oos)}")
 
 def test_direction_suffixed_bus_ports_are_classified() -> None:
     """Defect 166: `psel_i` / `pready_o` 方向后缀让协议识别彻底失败。
@@ -841,6 +863,145 @@ def test_draft_yaml_exports_all_protocols_and_validates() -> None:
         assert "axi4_lite" in bn, [k for k in bn if k not in _META]
 
 
+def test_multi_clock_domains_are_all_reported_and_never_tied_off() -> None:
+    """多时钟/多复位：**全部**必须被报告，且不能落进 out_of_scope 被 tie 死。
+
+    旧实现只认第一个 clk / 第一个 rst（`if clk is None`），其余时钟落进
+    out_of_scope_ports 并被 `tie_off=1'b0`。大型 FPGA 子系统（配置面 pclk +
+    数据面 aclk + PHY user_clk）接上去**直接死锁**：被 tie 的时钟永不翻转，
+    依赖它的逻辑一直停在复位态，而工具报 ok=True。
+
+    实测（修复前）：三时钟模块 -> clock=pclk，aclk 与 user_clk 都 `1'b0`。
+
+    向后兼容约束：`clock` / `reset` 单值字段必须仍返回**第一个**（既有
+    消费者依赖），新增的 `clocks` / `resets` 列表才是完整信息。
+    """
+    print("coverage: 多时钟/多复位全部报告")
+    rtl = (
+        "module multi_domain (\n"
+        "  input  logic pclk, pclk_rst_n,\n"
+        "  input  logic aclk, aclk_rst_n,\n"
+        "  input  logic user_clk, user_rst_n,\n"
+        "  input  logic [31:0] cfg_din,\n"
+        "  input  logic [63:0] data_in,\n"
+        "  output logic [63:0] data_out\n"
+        ");\n"
+        "  assign data_out = data_in;\n"
+        "endmodule\n")
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "multi_domain.sv"
+        f.write_text(rtl, encoding="utf-8")
+        rr = call_tool("extract_interfaces", {"rtl_file": str(f)})
+        assert rr["ok"], str(rr.get("error"))[:200]
+        mod = rr["data"]["modules"][0]
+
+        assert [c["port"] for c in mod["clocks"]] == ["pclk", "aclk", "user_clk"], (
+            f"三个时钟都要被识别; got {mod['clocks']}")
+        assert [r["port"] for r in mod["resets"]] == [
+            "pclk_rst_n", "aclk_rst_n", "user_rst_n"], mod["resets"]
+        assert mod["multi_clock"] is True, mod
+        assert mod["clock_count"] == 3 and mod["reset_count"] == 3, mod
+        # 向后兼容：单值字段仍是第一个
+        assert mod["clock"]["port"] == "pclk", mod["clock"]
+        assert mod["reset"]["port"] == "pclk_rst_n", mod["reset"]
+        # 关键：不能有任何时钟/复位被 tie 死
+        tied = {o["port"] for o in mod["out_of_scope_ports"]}
+        for name in ("aclk", "user_clk", "aclk_rst_n", "user_rst_n"):
+            assert name not in tied, (
+                f"{name} 被 tie 死会让多域 DUT 直接死锁; oos={sorted(tied)}")
+
+
+def test_protocol_signals_win_over_clock_name_heuristic() -> None:
+    """`sclk` 这类名字必须以**协议信号**优先，不能被时钟启发式抢走。
+
+    实测回归：真实 omnihub 参考设计里 `s_spi_sclk`（SPI 的串行时钟）名字以
+    `clk` 结尾，被 `_is_clock` 认成时钟域并 `claimed` 抢走 —— 随后 SPI 协议
+    绑定拿不到 sclk，**SPI 从 protocols 列表里整个消失**（修复前实测：
+    protocols 只有 apb/axi4/ddr4/ethernet/pcie，少 spi）。
+
+    判据的可靠性差异：协议绑定用「token 后缀 + 方向 + 位宽」多重证据，
+    时钟识别只用名字后缀。更具体的证据优先。
+    """
+    print("coverage: sclk 归协议而非时钟")
+    ref = ROOT / "examples" / "multi_bus_ref" / "omni_hub" / "soc_omni_bus_hub.sv"
+    if not ref.is_file():
+        print(f"  (skipped: {ref} not found)")
+        return
+    r = call_tool("extract_interfaces", {"rtl_file": str(ref)})
+    assert r["ok"], str(r.get("error"))[:200]
+    mod = r["data"]["modules"][0]
+    protos = {i["protocol"] for i in mod["interfaces"]}
+    assert "spi" in protos, (
+        f"SPI 必须被识别（s_spi_sclk 不能被时钟抢走）; got {sorted(protos)}")
+    # s_spi_sclk 必须归 SPI，不能出现在 clocks 里
+    spi = next(i for i in mod["interfaces"] if i["protocol"] == "spi")
+    assert (spi.get("port_map") or {}).get("sclk") == "s_spi_sclk", spi.get("port_map")
+    clk_names = [c["port"] for c in mod["clocks"]]
+    assert "s_spi_sclk" not in clk_names, (
+        f"SPI 的 sclk 不是时钟域; clocks={clk_names}")
+
+
+def test_multi_clock_emit_is_refused_not_silently_broken() -> None:
+    """多时钟 DUT 上 `emit_testbench(protocol=...)` 必须**明确拒绝**。
+
+    单协议 native 模板只驱动一个时钟，其余时钟会被 tie 死 -> 生成的 TB
+    **能编译但永远跑不通**（DUT 停在复位态）。旧实现会高高兴兴生成这样一个
+    TB 并报 ok=True，用户拿到手才发现仿真挂死。
+
+    宁可显式失败并给出选项，也不产出注定死锁的 TB。
+    """
+    print("coverage: 多时钟 emit 明确拒绝")
+    rtl = (
+        "module multi_apb (\n"
+        "  input  logic pclk, presetn,\n"
+        "  input  logic aclk, aresetn,\n"
+        "  input  logic [31:0] paddr,\n"
+        "  input  logic        psel, penable, pwrite,\n"
+        "  input  logic [3:0]  pstrb,\n"
+        "  input  logic [31:0] pwdata,\n"
+        "  output logic [31:0] prdata,\n"
+        "  output logic        pready, pslverr\n"
+        ");\n"
+        "  assign prdata = pwdata; assign pready = 1'b1; assign pslverr = 1'b0;\n"
+        "endmodule\n")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "multi_apb.sv"
+        f.write_text(rtl, encoding="utf-8")
+        r = call_tool("emit_testbench", {
+            "rtl_file": str(f), "out_dir": str(root / "out"), "protocol": "apb"})
+        assert r["ok"] is False, "多时钟 DUT 不能静默生成单时钟 TB"
+        msg = r.get("error") or ""
+        assert "2 clock ports" in msg or "clock ports detected" in msg, msg
+        # 消息必须可操作：列出端口 + 给出选项
+        assert "pclk" in msg and "aclk" in msg, f"必须列出冲突的时钟; {msg!r}"
+        assert "Options" in msg, f"必须给出下一步选项; {msg!r}"
+        data = r.get("data") or {}
+        assert data.get("multi_clock") is True, data
+        assert sorted(data.get("clock_ports") or []) == ["aclk", "pclk"], data
+
+        # 反方向：单时钟 DUT 必须仍能正常生成
+        # 独立的单时钟 DUT（不要用 replace 从多时钟版本抠 —— 会留下空端口）
+        single = root / "single_apb.sv"
+        single.write_text(
+            "module single_apb (\n"
+            "  input  logic pclk, presetn,\n"
+            "  input  logic [31:0] paddr,\n"
+            "  input  logic        psel, penable, pwrite,\n"
+            "  input  logic [3:0]  pstrb,\n"
+            "  input  logic [31:0] pwdata,\n"
+            "  output logic [31:0] prdata,\n"
+            "  output logic        pready, pslverr\n"
+            ");\n"
+            "  assign prdata = pwdata; assign pready = 1'b1; assign pslverr = 1'b0;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("emit_testbench", {
+            "rtl_file": str(single), "out_dir": str(root / "out2"),
+            "protocol": "apb"})
+        assert r2["ok"] is True, (
+            f"单时钟 DUT 不该被多时钟守卫误伤: {r2.get('error')}")
+
+
 def main() -> int:
     test_all_11_protocol_classifiers_and_clean_pt_registry()
     test_iface_direction_prefix_and_ahb_ready_split()
@@ -853,6 +1014,9 @@ def main() -> int:
     test_bind_suffix_prefilter_preserves_semantics_and_cuts_match_calls()
     test_unresolvable_width_is_reported_not_silently_1bit()
     test_draft_yaml_exports_all_protocols_and_validates()
+    test_multi_clock_domains_are_all_reported_and_never_tied_off()
+    test_protocol_signals_win_over_clock_name_heuristic()
+    test_multi_clock_emit_is_refused_not_silently_broken()
     print("ALL test_iface_binding_coverage.py TESTS PASSED")
     return 0
 

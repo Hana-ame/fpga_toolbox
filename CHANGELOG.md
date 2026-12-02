@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **168** · [多时钟/多复位：全部报告 + 不再 tie 死 + emit 明确拒绝](changelog/168-multi-clock-domain-and-tieoff.md)
 - **167** · [真实工程编译上下文：filelist / -D 宏 / -I 顺序 / 同名 header](changelog/167-project-compile-context.md)
 - **166** · [模拟器日志变体矩阵：10 个日志的失败被静默丢弃](changelog/166-sim-log-variant-matrix.md)
 - **165** · [约束文件变体矩阵：一个漏报 + 一个误报](changelog/165-constraint-variant-matrix.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **159** · [补上「诊断码可达性」门禁：13 个码从未被任何测试触达](changelog/159-diag-code-reachability-gate.md)
 - **158** · [补上「Layer 4 分母完整性」检查：4 个纯函数被误标 `@_requires_tool`](changelog/158-layer4-denominator-integrity.md)
 - **157** · [代码审查 F-06 / F-11 / F-12：MCP 死锁面、诊断码表缺行、代码卫生](changelog/157-audit-f06-f11-f12.md)
-- **156** · [外部代码审查 12 项缺陷：4 项 P0 全部复现并修复](changelog/156-audit-12-defects-fixed.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

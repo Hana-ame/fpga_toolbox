@@ -229,6 +229,33 @@ def emit_protocol_testbench(
     # DUT 没有 reset 端口时（extract_interfaces 会报 W011 并给 reset=None），
     # 旧实现仍硬连 `.rst_n(rst_n)`，得到 `%Error-PINNOTFOUND: Pin not found:
     # 'rst_n'` —— 编译失败但工具报 ok=True。
+    # **多时钟域必须显式拒绝，不能只驱动第一个时钟。**
+    #
+    # 旧行为：`clock` 只给第一个检测到的时钟，其余时钟在 extract_interfaces
+    # 里被 tie 到 1'b0。多域模块生成的 TB 会**死锁**（被 tie 的时钟永不翻转），
+    # 而工具报 ok=True —— 用户拿到一个"能生成但永远跑不通"的 TB，且没有任何
+    # 提示（实测三时钟模块）。
+    #
+    # 现在收集了全部时钟（`clocks`），单协议模板只驱动一个时钟，所以多域必须
+    # 明确报错并说明怎么办。**宁可显式失败也不产出注定死锁的 TB。**
+    _clocks = [c.get("port") for c in (m.get("clocks") or []) if c.get("port")]
+    _resets = [r.get("port") for r in (m.get("resets") or []) if r.get("port")]
+    if len(_clocks) > 1:
+        return err_result(
+            "emit_testbench",
+            f"Cannot emit a single-clock '{protocol or 'auto'}' testbench for "
+            f"{mod_name}: {len(_clocks)} clock ports detected ({', '.join(_clocks)}). "
+            f"The native protocol templates drive exactly one clock, so the other "
+            f"clock domain(s) would be tied off and the DUT would hang in reset "
+            f"(a testbench that generates but never completes). "
+            f"Options: (a) constrain the module to a single clock domain, "
+            f"(b) drive the extra clocks yourself in a hand-written wrapper, or "
+            f"(c) use `extract_interfaces` + a multi-clock harness "
+            f"(`clocks`/`resets` are reported there).",
+            data={"clock_ports": _clocks,
+                  "reset_ports": _resets,
+                  "multi_clock": True},
+        )
     clk_port = (m.get("clock") or {}).get("port")
     rst_port = (m.get("reset") or {}).get("port")
     if not clk_port:

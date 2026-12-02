@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
@@ -21,6 +21,7 @@ from .canonical_iface import (
     bind_protocol,
     interface_score,
 )
+from .core.lexer import SVPortAST
 from .core.sv_parser import SVModuleAST, parse_sv_file
 from .core.types import REQUIRED_APB_SIGNALS, REQUIRED_AXIL_SIGNALS, err_result, ok_result
 
@@ -311,16 +312,53 @@ def _infer_sv_iface_protocol(iface_type: str, port_name: str) -> str:
 
 
 def classify_module(mod: SVModuleAST) -> Dict[str, Any]:
-    claimed, clk, rst = set(), None, None
+    # **多时钟/多复位（真实工程缺陷）**：旧实现只认**第一个** clk 和第一个 rst
+    # （`if clk is None`），其余时钟/复位落进 out_of_scope_ports 并被
+    # `tie_off=1'b0`。大型 FPGA 子系统（配置面 pclk + 数据面 aclk + PHY
+    # user_clk）接入后**直接死锁**：被 tie 的时钟永不翻转，依赖它的逻辑一直
+    # 停在复位态。实测三时钟模块：clock=pclk，aclk 与 user_clk 都 tie 到 1'b0。
+    #
+    # 现在收集**全部**时钟与复位。向后兼容：`clock` / `reset` 仍返回第一个
+    # （单域模块的既有消费者不受影响），另加 `clocks` / `resets` 列表。
+    claimed = set()
+    clocks: List[SVPortAST] = []
+    resets: List[SVPortAST] = []
+    # **协议候选信号优先**（实测回归）：SPI 的 `sclk`（serial clock）名字以
+    # `clk` 结尾，会被 `_is_clock` 认成时钟域并被 `claimed` 抢走，导致随后
+    # SPI 协议绑定失败 —— 真实 omnihub 参考设计里 `s_spi_sclk` 就是这样让
+    # SPI 从 protocols 里消失的（实测）。
+    #
+    # 判据：如果某个端口名能被**任一**标准协议的 canonical 信号匹配上，
+    # 就先不把它当时钟/复位（协议绑定用的是 token 后缀 + 方向 + 位宽多重
+    # 证据，比单纯名字后缀可靠）。若最终没有协议真正绑定成功，也不会丢端口
+    # —— 它仍在 `mod.ports` 里参与后续处理。
+    _proto_candidate: Set[str] = set()
+    for _proto, _ci in CANONICAL_INTERFACES.items():
+        try:
+            for _bi in bind_protocol(_ci, mod.ports, set()):
+                # `BoundSignal.port` 可能是 SVPortAST 也可能是 str（不同绑定
+                # 阶段），两种都要处理 —— 只取 str 会让候选集为空，排除逻辑
+                # 静默失效（实测：改了但 s_spi_sclk 仍在 clocks 里）。
+                for _v in _bi.signals.values():
+                    _p = _v.port
+                    _nm = _p if isinstance(_p, str) else getattr(_p, "name", "")
+                    if _nm:
+                        _proto_candidate.add(_nm)
+        except Exception:            # noqa: BLE001 - 分类器不该因单个协议崩
+            continue
     for p in mod.ports:
         if p.is_interface or p.direction != "input" or p.width != 1:
             continue
-        if clk is None and _is_clock(p.name):
-            clk = p
+        if p.name in _proto_candidate:
+            continue
+        if _is_clock(p.name):
+            clocks.append(p)
             claimed.add(p.name)
-        elif rst is None and _is_reset(p.name):
-            rst = p
+        elif _is_reset(p.name):
+            resets.append(p)
             claimed.add(p.name)
+    clk = clocks[0] if clocks else None
+    rst = resets[0] if resets else None
 
     ifaces: List[Dict[str, Any]] = []
     # First classify explicit SystemVerilog interface/modport ports so they are never misclassified as 1-bit tie-offs.
@@ -484,14 +522,45 @@ def classify_module(mod: SVModuleAST) -> Dict[str, Any]:
             oos.append({"port": p.name, "dir": p.direction, "width": p.width,
                         "observe_only": True,
                         "width_expr": getattr(p, "width_expr", "") or ""})
+    # **协议绑定优先于时钟/复位归类**（实测回归）。
+    #
+    # `_is_clock` 按名字猜，而 SPI 的 `sclk`（串行时钟）与时钟域是两个概念：
+    # 真实 omnihub 参考设计里 `s_spi_sclk` 是 **SPI 总线信号**，却因为名字以
+    # `clk` 结尾被收进 `clocks`，导致 SPI 接口分类失败（实测 protocols 少一个）。
+    #
+    # 判据：已经被某个协议接口 `port_map` 绑定的端口，**不再当独立时钟域**。
+    # 这是「更具体的证据优先」：协议绑定用了端口名 token 匹配 + 方向 + 位宽
+    # 多重证据，比单纯的名字后缀可靠。
+    _bound: Set[str] = set()
+    for _i in ifaces:
+        _bound.update((_i.get("port_map") or {}).values())
+        # SV interface 端口本身也不是时钟（它是打包总线）
+        _svp = (_i.get("sv_interface") or {}).get("port")
+        if _svp:
+            _bound.add(_svp)
+    if _bound:
+        clocks = [c for c in clocks if c.name not in _bound]
+        resets = [r for r in resets if r.name not in _bound]
+        clk = clocks[0] if clocks else None
+        rst = resets[0] if resets else None
+
     return {
         "module_name": mod.name,
         "rtl_file": mod.file_path,
         "parser_backend": mod.parser_backend,
         "parameters": mod.parameters,
         "total_ports": len(mod.ports),
+        # 向后兼容：单值字段仍给**第一个**时钟/复位（既有消费者依赖）。
         "clock": {"port": clk.name, "freq_mhz": 100.0} if clk else None,
         "reset": {"port": rst.name, "active_low": _reset_active_low(rst.name), "sync": True} if rst else None,
+        # **全部**时钟/复位。下游（TB 生成、CDC 校验、多域激励）必须用这两个
+        # 列表：只用单值字段会把多域模块当成单域，其余时钟被 tie 死。
+        "clocks": [{"port": c.name, "freq_mhz": 100.0} for c in clocks],
+        "clock_count": len(clocks),
+        "resets": [{"port": r.name, "active_low": _reset_active_low(r.name),
+                    "sync": True} for r in resets],
+        "reset_count": len(resets),
+        "multi_clock": len(clocks) > 1,
         "interfaces": ifaces,
         # interface 打包的总线端口（SV `interface` + modport）无法用扁平
         # port_map 表达：期望的 9/18 个信号在 interface 内部，DUT 顶层只有
