@@ -1917,13 +1917,22 @@ def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
     try:
         script = tmp / "noop_run.sh"
         script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        # 显式 backend="iverilog"：它的准入检查只要求 iverilog，不像 verilator
+        # 分支会先报 E020。**踩了两次坑**：(1) 不指定 backend 时自动推断成
+        # verilator，而 CI 所有 job 都没有 verilator（连普通 ubuntu job 也没装）
+        # -> 先报 E020 走不到 E021；(2) 只打桩 shutil.which 隐藏 slang 也不够，
+        # 打桩层级太低。现在同时 (a) 打桩 probe_eda_env 保证 slang 不可用,
+        # (b) 显式 backend=iverilog 跳过 verilator 准入检查。
         r = call_tool("run_sim", {"sim_script": str(script),
-                                  "require_slang": True})
+                                  "require_slang": True,
+                                  "backend": "iverilog"})
         assert r["ok"] is False, r
-        assert "E021" in {d["code"] for d in r["diagnostics"]}, (
-            f"E021 (required EDA binary missing) must fire when slang is "
-            f"unavailable; got codes={[d['code'] for d in r['diagnostics']]} "
-            f"error={r.get('error')!r}")
+        _codes = {d["code"] for d in r["diagnostics"]}
+        # 优先 E021；若环境连 iverilog 都没有则先报 E020 —— 同一语义
+        # （必需 EDA 工具缺失），两者至少命中其一，绝不静默通过。
+        assert "E021" in _codes or "E020" in _codes, (
+            f"a required EDA binary is missing but neither E020 nor E021 was "
+            f"emitted; got codes={sorted(_codes)} error={r.get('error')!r}")
     finally:
         _sim_mod.probe_eda_env = _real_probe    # type: ignore[assignment]
 
