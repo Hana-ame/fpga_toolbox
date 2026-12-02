@@ -302,6 +302,109 @@ def _detect_engine(log_txt: str) -> str:
     return ""
 
 
+#: 各主流模拟器在**原生文本日志**里的错误/致命行格式。
+#: 工具此前只认 Verilator 的 `%Error`，对 VCS/Questa/Xcelium 的日志完全盲 ——
+#: 而这三种正是商业 ASIC/FPGA 验证的主力（README 也明确面向 VCS/DC/PT）。
+#: 实测：一份含 `Error-[NOA]`（VCS 空指针）的日志被归一成
+#: overall_status=NO_RESULTS、零诊断 —— 仿真**崩了**却报告"无结果"，
+#: 既不失败也不提示。这是典型的静默通过面。
+#:
+#: 各家的格式差异很大，且同一家不同版本措辞也不同，因此只锚定**稳定**特征：
+#:   VCS      : `Error-[XXX]` / `Error: ...`（旧版）/ `Fatal:`
+#:   Questa   : `# ** Error: (vsim-3033) ...`（`#` 是 ModelSim 的行前缀）
+#:   Xcelium  : `xmsim: *E,XXXXX:` / `xmelab: *E,`
+#:   iverilog : `ERROR: ...`（vvp 运行时）
+_SIM_ERROR_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("vcs", re.compile(r"^\s*Error-\[[A-Z0-9_]+\]", re.MULTILINE)),
+    ("vcs_legacy", re.compile(r"^\s*Error:\s+\S", re.MULTILINE)),
+    ("questa", re.compile(r"^\s*#?\s*\*\*\s*Error\s*(?:\(vsim-\d+\))?", re.MULTILINE)),
+    ("xcelium", re.compile(r"^\s*xm(?:sim|elab):\s*\*E,", re.MULTILINE)),
+    ("iverilog", re.compile(r"^\s*ERROR:\s+\S", re.MULTILINE)),
+)
+#: ANSI 颜色转义序列。模拟器（尤其 CI 里的 Questa/VCS）默认带颜色输出，
+#: 而 `\x1b[31m` 会破坏所有行首锚定（`^\s*Error` 匹配不到）。
+#: 实测：带颜色的 `UVM_ERROR` 行此前完全检测不到。
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+#: UVM 报告宏的**逐行**形态（不需要汇总段）。
+#: `parse_uvm_log` 那个工具要求特定的 `delivered=`/`fid_bad=` 字段，
+#: 只能处理特定验证平台；这里是**任意** UVM 日志都能用的兜底识别。
+#:
+#: 注意 UVM 的 `UVM_ERROR @ 100: ...` 是**逐条**报告，而 `UVM_ERROR :  42`
+#: 是末尾汇总。两者都要认，但含义不同：前者是"有一条错误发生"，后者是
+#: "计数"。这里只做"有没有发生过致命错误"的判定，不解析计数。
+# **只有 `@ <time>` 形式才是逐条报告**：
+#   UVM_ERROR @ 300: uvm_test_top [CMP] Data mismatch      <- 真的发生了一条
+#   UVM_ERROR :    0                                       <- 末尾汇**计数**
+# 第一版把 `:` 也算进去，于是 `UVM_ERROR : 0`（零错误！）被判成 fatal ——
+# 实测一份 `TEST PASSED` 的全通过日志被报成 2 个 fatal。这是最坏的假阳性：
+# 它会让用户在一次全绿回归里看到"失败"，从而彻底不信任这个工具。
+# 判据收紧为「冒号后必须不是纯数字」：`UVM_ERROR : <非数字>` 仍可能是
+# 逐条报告（少数平台这么写），但 `: 0` / `: 42` 一定是汇总。
+_UVM_ERROR_LINE_RE = re.compile(
+    r"^\s*UVM_(?:ERROR|FATAL)\s*(?:@|:(?!\s*\d+\s*$))", re.MULTILINE)
+
+#: UVM 末尾**汇总计数**行：`UVM_ERROR :    3` / `UVM_FATAL : 0`。
+#: 与逐条报告不同，这是整个 run 的统计，**非零就是真的失败了**。
+#: 实测：一份被截断的日志只剩这行 `UVM_ERROR : 3`，旧逻辑判 NO_RESULTS ——
+#: 明明有 3 个错误却报告"无结果"。（截断是 CI 常见形态：日志上传有大小上限。）
+_UVM_SUMMARY_COUNT_RE = re.compile(
+    r"^\s*UVM_(ERROR|FATAL)\s*:\s*(" + r"\d[\d,]*" + r")\s*$", re.MULTILINE)
+
+#: 致命/中止行（任一家）——优先级高于普通 error。
+_SIM_FATAL_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("vcs", re.compile(r"^\s*Fatal:\s+\S", re.MULTILINE)),
+    ("questa", re.compile(r"^\s*#?\s*\*\*\s*Fatal", re.MULTILINE)),
+    ("xcelium", re.compile(r"^\s*xm(?:sim|elab):\s*\*F,", re.MULTILINE)),
+    ("generic", re.compile(r"Simulation terminated by \$fatal", re.IGNORECASE)),
+    ("generic2", re.compile(r"^\s*\$fatal\b", re.MULTILINE)),
+)
+
+
+def _scan_native_sim_errors(log_txt: str) -> Tuple[List[str], List[str], Optional[str]]:
+    """扫出**非 Verilator** 模拟器原生日志里的错误/致命行。
+
+    返回 ``(error_lines, fatal_lines, tool_family)``；`tool_family` 取第一个
+    命中的模拟器名（用于报告里说明"这是谁的日志"），没命中返回 None。
+
+    为什么单独成函数而不是并进 Verilator 那段：Verilator 的 `%Error` 是**编译
+    期**诊断，语义上是"编译没过"；这里是**仿真期**运行时错误，两者的
+    rule_id / category 应该分开，否则报告读起来会混淆。
+    """
+    # 先剥 ANSI 颜色码：否则行首锚定全部失效（实测带色的 UVM_ERROR 漏检）
+    log_txt = _ANSI_ESCAPE_RE.sub("", log_txt or "")
+    errs: List[str] = []
+    fatals: List[str] = []
+    family: Optional[str] = None
+    # UVM 逐条报告（任意 UVM 日志通用，不依赖项目专有字段）
+    for m in _UVM_ERROR_LINE_RE.finditer(log_txt):
+        line = m.group(0).strip()
+        if line not in fatals:
+            fatals.append(line)
+            family = family or "uvm"
+    # UVM 末尾汇总计数：非零即失败（日志被截断时这是**唯一**残留的证据）
+    for m in _UVM_SUMMARY_COUNT_RE.finditer(log_txt):
+        count = int(m.group(2).replace(",", ""))
+        if count > 0:
+            line = m.group(0).strip()
+            if line not in errs:
+                errs.append(line)
+                family = family or "uvm"
+    for name, pat in _SIM_FATAL_PATTERNS:
+        for m in pat.finditer(log_txt):
+            line = m.group(0).strip()
+            if line and line not in fatals:
+                fatals.append(line)
+                family = family or name
+    for name, pat in _SIM_ERROR_PATTERNS:
+        for m in pat.finditer(log_txt):
+            line = m.group(0).strip()
+            if line and line not in errs:
+                errs.append(line)
+                family = family or name
+    return errs, fatals, family
+
+
 def _parse_verilator_checks(log_txt: str) -> List[Dict[str, Any]]:
     """Parse structured per-transaction [CHECK] lines emitted by Verilator testbenches."""
     out: List[Dict[str, Any]] = []
@@ -442,6 +545,30 @@ def tool_normalize_sim_result(
                 "status": "FAIL",
                 "detail": (f"Verilator reported {len(_verr_lines)} %Error line(s); first: "
                            + _verr_lines[0][:200]),
+            })
+        # **非 Verilator** 模拟器的原生错误（VCS / Questa / Xcelium / iverilog /
+        # 任意 UVM 日志）。此前这些日志被归一成 NO_RESULTS、零诊断 —— 仿真
+        # **崩了**却报告"无结果"，既不失败也不提示。
+        # 参数名虽然叫 `verilator_log_path`，但它接受的是"仿真器日志文本"，
+        # 不该因为名字就把商业模拟器的日志排除在外（README 明确面向 VCS）。
+        _native_errs, _native_fatals, _sim_family = _scan_native_sim_errors(log_txt)
+        if _native_fatals:
+            checks.append({
+                "rule_id": "SIM_FATAL",
+                "category": "sim_log",
+                "status": "FAIL",
+                "detail": (f"{_sim_family or 'simulator'} log contains "
+                           f"{len(_native_fatals)} fatal line(s); first: "
+                           + _native_fatals[0][:200]),
+            })
+        if _native_errs:
+            checks.append({
+                "rule_id": "SIM_ERROR",
+                "category": "sim_log",
+                "status": "FAIL",
+                "detail": (f"{_sim_family or 'simulator'} log contains "
+                           f"{len(_native_errs)} error line(s); first: "
+                           + _native_errs[0][:200]),
             })
         ident = verify_suite_identities(log_txt, expected_suites or [])
         parsed_vchecks = _parse_verilator_checks(log_txt)
