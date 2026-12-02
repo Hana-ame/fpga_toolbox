@@ -54,9 +54,24 @@ from .parsers import _read_text_arg
 #   ... NAME : 1,234 / 41,910 ( 3 % )
 # 只取**已用量**（第二个捕获组），不取总量/百分比 —— 取错会把资源总量当已用，
 # 门禁形同虚设。
+# **P2-2 补充（实测）**：上一条修的是「单行 used/total」变体，但 Quartus
+# `.fit.summary` 的**默认**排版是多列表格，每行以分号分隔多个单元格：
+#   ; Logic utilization (in ALMs) ; 1,234 ; 41,910 ; 3 % ;
+#   ; Total registers ; 5,678 ; ; ;
+#   ; Total virtual pins ; 0 ; ; ;
+# 旧模式的尾部 `\s*;?\s*$` 要求「已用量」之后**紧接行尾**，而表格行在它之后
+# 还有 `; 总量 ; 百分比 ;` 甚至空单元格，于是**一行都匹配不上**（实测
+# resources={} + 仅 W060），真实 Quartus 报告直接失去资源数据。
+# 现在把尾部放宽为「任意剩余单元格（含空）」，仍然只捕获**第二个单元格**
+# (= 已用量) —— 这一点不能含糊：取成总量会让资源门禁形同虚设。
 _QR_RES_RE = re.compile(
     r"^[\s;]*([A-Za-z][A-Za-z0-9 ()/_.,'-]*?)\s*[;:]\s*([\d,]+)"
-    r"(?:\s*/\s*[\d,]+)?(?:\s*\(\s*[\d.]+\s*%\s*\))?\s*;?\s*$",
+    r"(?:\s*/\s*[\d,]+)?(?:\s*\(\s*[\d.]+\s*%\s*\))?"
+    # 表格剩余单元格：`; <cell> ; <cell> ; ... ;`，单元格可为空。
+    # **字符类里不能用 \s**：它包含 \n，MULTILINE 下 $ 匹配行尾，
+    # 但 `[\s...]` 会跨行吞掉后续所有资源行（实测：9 行资源只解析出第 1 行）。
+    # 用 `[ \t]` 显式表示「行内空白」。
+    r"(?:[ \t]*;[ \t\d,.%()/A-Za-z-]*)*[ \t]*;?[ \t]*$",
     re.MULTILINE)
 # Fmax 行：`; Slow 1100mV 100C Model Fmax ; 123.45 MHz ;`
 _QR_FMAX_RE = re.compile(
@@ -71,20 +86,47 @@ _QR_TIMING_OK_RE = re.compile(
 _QR_FIT_FAIL_RE = re.compile(
     r"(?:Error \(\d+\)|Fitter failed|@@\s*ERROR|fit failed)", re.IGNORECASE)
 # Quartus 的 M9K/M10K/M20K/ALM 资源名归一
+# **实测补齐**：真实 Quartus 报告用的是带 `Total` 前缀的**复数**写法
+# （`Total DSP Blocks` / `Total PLLs` / `M9K blocks`），而旧映射表里写的是
+# `dsp blocks` / `total pll` / `m9k` —— 这些键**永远匹配不上**，等于死映射：
+# 资源行解析出来了，键名却散落成 total_dsp_blocks / total_plls / m9k_blocks，
+# 调用方按 `dsp` / `pll` / `m9k` 取会全部 KeyError。
+# 这里把「真实写法的所有变体」都列进去（单复数、有无 Total 前缀）。
 _QR_RES_KEY_MAP = {
     "alms needed": "alm",
+    # 注意：**不要**把 "Total ALMs" 映射到 alm —— 那是器件总量（可用量），
+    # 与 `ALMs needed`（已用量）语义相反。二者都映射到 alm 时，报告里同时
+    # 出现两行会让后出现的总量覆盖已用量（实测 12345 -> 41910），资源门禁
+    # 读到的数字变成"整个器件有多少"，完全失去意义。
+    # Quartus 15+ 的主流行写法就是这句（括号里的单位）
+    "logic utilization (in alms)": "alm",
+    "logic utilization in alms": "alm",
     "aluts": "alut",
+    "total aluts": "alut",
     "total registers": "registers",
+    "registers": "registers",
     "total pins": "pins",
     "total block memory bits": "block_memory_bits",
     "total block memory implementation bits": "block_memory_bits",
     "m9k": "m9k",
+    "m9k blocks": "m9k",
     "m10k": "m10k",
+    "m10k blocks": "m10k",
     "m20k": "m20k",
+    "m20k blocks": "m20k",
     "dsp blocks": "dsp",
+    "total dsp blocks": "dsp",
+    "dsp": "dsp",
     "total pll": "pll",
+    "total plls": "pll",
+    "pll": "pll",
     "total dll": "dll",
+    "total dlls": "dll",
 }
+
+
+#: 白名单：_QR_RES_KEY_MAP 的**值**集合（归一后的合法资源键）。
+_QR_RES_KEYS = frozenset(_QR_RES_KEY_MAP.values())
 
 
 def _qr_key(name: str) -> str:
@@ -136,7 +178,15 @@ def parse_quartus_qor(
     resources: Dict[str, int] = {}
     for m in _QR_RES_RE.finditer(fit_summary_text or ""):
         key = _qr_key(m.group(1))
-        if not key or key in ("", "flow", "quartus"):
+        # **黑名单改成白名单**：旧实现只排除 ("", "flow", "quartus") 三个词，
+        # 于是报告头部的元数据行全被当成资源（实测）：
+        #   Quartus Prime Version : 21          -> quartus_prime_version: 21
+        #   Revision Name : 5                   -> revision_name: 5
+        # 后者尤其危险：`resources` 非空会让 parsed=True，**掩盖「一行资源都没
+        # 解析到」这件事** —— 而 parsed=True + 空资源正是我们想报警的形态。
+        # 白名单只认 _QR_RES_KEY_MAP 里登记过的真实资源名。宁可漏收未知资源，
+        # 也不能让元数据冒充资源（与「缺失证据≠通过」同一口径）。
+        if key not in _QR_RES_KEYS:
             continue
         try:
             resources[key] = int(m.group(2).replace(",", ""))
@@ -261,7 +311,42 @@ _OL_METRIC_ALIASES: Dict[str, tuple] = {
     "flow_errors": ("flow__errors", "flow_errors"),
     "flow_warnings": ("flow__warnings", "flow_warnings"),
     "synthesis_area": ("synthesis__cell_area", "synthesis_area"),
+    # **实测补齐（OpenLane 2.x）**：下面这些是真实 metrics.json 里的字段，
+    # 旧别名表完全没有，导致 raw 里有 8 项却只归一出 1 项。
+    # 面积是 ASIC 流片的核心 QoR 指标之一（决定成本），漏掉它是实质缺口。
+    "instance_area": ("design__instance__area", "instance_area"),
+    "stdcell_area": ("design__instance__area__stdcell", "stdcell_area"),
+    "stdcell_count": ("design__instance__count__stdcell", "stdcell_count"),
+    "macro_count": ("design__instance__count__macros", "macro_count"),
+    "die_width_um": ("design__die__width", "die_width"),
+    "die_height_um": ("design__die__height", "die_height"),
 }
+
+# OpenLane 2.x 会给时序指标加 **corner 后缀**：
+#   timing__setup__ws__corner:sig_corner / timing__hold__ws__corner:nom_tt_025C_1v80
+# 带后缀的字段名是**版本相关的可变部分**，不能进别名表（写不完）。
+# 用前缀匹配兜底：先精确匹配别名，失败再按前缀找。
+_OL_CORNER_SUFFIX_RE = re.compile(r"__corner:", re.IGNORECASE)
+
+
+def _ol_lookup(raw: Dict[str, Any], aliases: tuple) -> Any:
+    """按别名取指标，兼容 `<name>__corner:<corner>` 这类版本相关后缀。
+
+    精确匹配优先（多个 corner 同时存在时行为确定：用别名表里的裸名）；
+    都没有才退回后缀形态，且在多个 corner 中取**最差**值（保守）——
+    把最好的角当结论会让流片门禁漏掉真实违例。
+    """
+    for a in aliases:
+        if a in raw:
+            return raw[a]
+    for a in aliases:
+        cand = [v for k, v in raw.items()
+                if k.startswith(a + "__corner:") and isinstance(v, (int, float))
+                and not isinstance(v, bool)]
+        if cand:
+            # 负值更差（时序裕量），取最小；正值场景同样取最小即为保守
+            return min(cand)
+    return None
 
 # **代码审查 F-10（P2）**：旧模式 `(-?[0-9.]+)` 没有指数段，`1.5e-3` 会被
 # 截断成 `1.5`（放大 1000 倍，实测确认）。补上科学计数法指数部分。
@@ -342,10 +427,9 @@ def parse_openlane_qor(
     raw = _ol_extract_metrics(metrics_text)
     metrics: Dict[str, Any] = {}
     for canon, aliases in _OL_METRIC_ALIASES.items():
-        for a in aliases:
-            if a in raw:
-                metrics[canon] = raw[a]
-                break
+        val = _ol_lookup(raw, aliases)
+        if val is not None:
+            metrics[canon] = val
 
     data: Dict[str, Any] = {
         "tool_family": "openlane",

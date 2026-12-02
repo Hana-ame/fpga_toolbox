@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 import shutil
 import sys
@@ -2132,7 +2133,10 @@ def test_audit_f02_quartus_missing_fmax_and_standard_rows() -> None:
     res = r2["data"]["resources"]
     assert r2["data"]["parsed"] is True, (
         f"standard Quartus used/total rows must parse; got {res}")
-    assert res.get("logic_utilization_in_alms") == 1234, (
+    # 键名归一到 `alm`（`Logic utilization (in ALMs)` 是 Quartus 15+ 的主流行
+    # 写法，语义与 `ALMs needed` 相同）。这条断言的核心是**取已用值 1234**，
+    # 不是取总量 41910 —— 后者会让资源门禁读到"整个器件有多大"，失去意义。
+    assert res.get("alm") == 1234, (
         f"must take the USED value (1234), not the total (41910); got {res}")
     # 注意 key 名经过 `_QR_RES_KEY_MAP` 归一（total_registers -> registers）
     assert res.get("registers") == 5678, res
@@ -2590,6 +2594,161 @@ def test_check_requires_tool_script_flags_unjustified_markers() -> None:
         f"coverage denominator): "
         f"{[(f['file'], f['function']) for f in result['unjustified']]}")
 
+def test_quartus_table_format_and_key_normalization() -> None:
+    """Quartus `.fit.summary` 的**默认表格排版**必须解析出资源（三个真实缺陷）。
+
+    上一轮 F-02 修的是「单行 used/total」变体：
+        Logic utilization (in ALMs) : 1,234 / 41,910 ( 3 % )
+    但 Quartus `.fit.summary` 的**默认**输出是多列表格，一行里以分号分隔
+    多个单元格：
+        ; Logic utilization (in ALMs) ; 1,234 ; 41,910 ; 3 % ;
+        ; Total registers ; 5,678 ; ; ;
+    旧模式的尾部要求「已用量之后紧接行尾」，对着这种行**一行都匹配不上**
+    （实测 resources={} + 仅 W060 警告，真实 Quartus 报告直接失去资源数据）。
+
+    修的过程中又暴露两个缺陷：
+
+    B. 放宽尾部时用了含反斜杠 s 的字符类（该转义含换行符），正则在 MULTILINE 下跨行
+       吞掉后续所有资源行 —— 9 行资源只解析出第 1 行。改用 `[ \t]`。
+    C. 键名归一表里写的是 `dsp blocks` / `total pll` / `m9k`，而真实报告写
+       `Total DSP Blocks` / `Total PLLs` / `M9K blocks` —— **死映射**，
+       调用方按 `dsp`/`pll`/`m9k` 取会全部 KeyError。
+
+    另修一个语义错误：`Total ALMs`（器件**总量**）曾被映射到 `alm`，与
+    `ALMs needed`（**已用**）冲突。报告里同时出现两行时，后出现的总量覆盖
+    已用量（实测 12345 -> 41910），资源门禁读到的变成"器件有多大"。
+
+    以及黑名单改白名单：旧过滤只排除 ("", "flow", "quartus") 三词，于是
+    `Quartus Prime Version : 21` / `Revision Name : 5` 被当资源收录，
+    `resources` 非空使 `parsed=True`，**掩盖了「没解析到任何资源」**。
+    """
+    print("coverage: Quartus 表格排版 + 键名归一 + 白名单")
+    from fpga_toolbox.eda.vendor_qor import parse_quartus_qor
+
+    fit = (
+        "Fitter Summary\n"
+        "; Type ; Used ; Total ; Percent ;\n"
+        "; Logic utilization (in ALMs) ; 1,234 ; 41,910 ; 3 % ;\n"
+        "; Total registers ; 5,678 ; ; ;\n"
+        "; Total pins ; 42 ; 484 ; 9 % ;\n"
+        "; Total virtual pins ; 0 ; ; ;\n"
+        "; Total block memory bits ; 16,384 ; 5,662,720 ; 1 % ;\n"
+        "; Total DSP Blocks ; 4 ; 112 ; 4 % ;\n"
+        "; Total PLLs ; 2 ; 14 ; 14 % ;\n"
+        "; M9K blocks ; 12 ; 308 ; 4 % ;\n"
+    )
+    r = parse_quartus_qor(fit, "Slow 1100mV 100C Model Fmax : 123.45 MHz")
+    assert r["ok"] is True, r
+    res = r["data"]["resources"]
+
+    # C: 真实表格排版必须解析出全部 8 行，且键名归一为语义名
+    assert res["alm"] == 1234, f"ALM 取已用量; got {res}"
+    assert res["registers"] == 5678, res
+    assert res["pins"] == 42, res
+    assert res["block_memory_bits"] == 16384, res
+    assert res["dsp"] == 4, f"Total DSP Blocks 应归一为 dsp; got {res}"
+    assert res["pll"] == 2, f"Total PLLs 应归一为 pll; got {res}"
+    assert res["m9k"] == 12, f"M9K blocks 应归一为 m9k; got {res}"
+
+    # B: 不能跨行吞掉 —— 8 行表格必须产出 7 个资源键（virtual pins 是 0 也收）
+    assert len(res) >= 7, f"跨行吞并会让资源只剩 1 个键; got {res}"
+
+    # 总量绝不能覆盖已用量（C 的语义错误）
+    assert res["alm"] != 41910, "取成了器件总量（Total ALMs），门禁形同虚设"
+
+    # 白名单：元数据行不得冒充资源
+    meta = parse_quartus_qor(
+        "Quartus Prime Version : 21\nRevision Name : 5\nDevice : 5CSEMA5F31C6\n")
+    assert meta["data"]["resources"] == {}, (
+        f"版本号/修订名不能当成资源; got {meta['data']['resources']}")
+    assert meta["data"]["parsed"] is False, "无资源时必须 parsed=False"
+    assert "W060" in {d["code"] for d in meta["diagnostics"]}, (
+        "解析不出资源必须告警，不能静默通过")
+
+    # 只有 Total ALMs（无 ALMs needed）时不应误报成已用量
+    only_total = parse_quartus_qor("; Total ALMs ; 41,910 ;\n")
+    assert "alm" not in only_total["data"]["resources"], (
+        f"Total ALMs 是总量，不能当已用量; got {only_total['data']['resources']}")
+
+
+def test_openlane_real_metrics_fields_and_corner_suffix() -> None:
+    """OpenLane 2.x 真实 metrics 字段必须归一出语义指标（两处实测缺口）。
+
+    A. **别名表缺字段**：用一份真实形状的 metrics.json（8 个常见字段）实测，
+       旧别名表只归一出 1 项（`total_power_mw`）。缺的里面包括
+       `design__instance__area` —— 面积是 ASIC 流片的核心成本指标，漏掉是
+       实质缺口，而不是"多认几个字段"的优化。
+       `power__total` 也漏了（别名表里只有 `design__power__total`）。
+
+    B. **corner 后缀**：OpenLane 2.x 会给时序指标加版本相关的 corner 后缀：
+           timing__setup__ws__corner:sig_corner
+       后缀名（角名）是**可变部分**，写不进别名表。旧实现只做精确匹配，
+       于是真实报告里的时序指标全部丢弃，`timing_clean=None`。
+
+       注意 fail-closed 语义本身没坏（`require_timing_clean` 对 None 仍报
+       E061），所以这个缺陷不会造成假通过 —— 但它让 `data.metrics` 不完整，
+       调用方拿不到 WNS 数值去判断"差多少"。**能报错不等于数据完整。**
+
+    保守性：多 corner 并存时必须取**最差**（最小）裕量。把最好的角当结论会
+    让门禁漏掉真实违例。精确裸名优先于后缀形态（行为确定）。
+    """
+    print("coverage: OpenLane 真实字段 + corner 后缀")
+    from fpga_toolbox.eda.vendor_qor import parse_openlane_qor
+
+    real = {
+        "design__instance__area": 5678.9,
+        "design__instance__count__stdcell": 1200,
+        "design__instance__count__macros": 34,
+        "design__die__width": 400.0,
+        "design__die__height": 400.0,
+        "timing__setup__ws__corner:sig_corner": -0.35,
+        "timing__hold__ws__corner:nom_tt": 0.12,
+        "power__total": 1.5e-3,
+    }
+    r = parse_openlane_qor(json.dumps(real))
+    m = r["data"]["metrics"]
+
+    # A: 真实字段必须全部归一出语义键
+    assert m["instance_area"] == 5678.9, f"design__instance__area 未识别; got {sorted(m)}"
+    assert m["stdcell_count"] == 1200, m
+    assert m["macro_count"] == 34, m
+    assert m["die_width_um"] == 400.0, m
+    assert m["die_height_um"] == 400.0, m
+    assert m["total_power_mw"] == 0.0015, (
+        f"power__total 需识别且 1.5e-3 不能截断成 1.5; got {m.get('total_power_mw')}")
+
+    # B: corner 后缀的时序指标必须识别
+    assert m["wns_ns"] == -0.35, f"corner 后缀的 setup ws 未识别; got {sorted(m)}"
+    assert m["hold_ws_ns"] == 0.12, m
+
+    # 保守性：多 corner 取最差
+    multi = parse_openlane_qor(json.dumps({
+        "timing__setup__ws__corner:fast_tt": 0.5,
+        "timing__setup__ws__corner:slow_ss": -0.9,
+    }))
+    assert multi["data"]["metrics"]["wns_ns"] == -0.9, (
+        f"多 corner 必须取最差(slow) -0.9，不能取最好的 0.5; "
+        f"got {multi['data']['metrics'].get('wns_ns')}")
+    # 注意：负 WNS 本身**不**自动让 ok=False —— 门禁由显式参数控制
+    # （require_timing_clean / min_wns_ns），解析器只如实报告。这与 Quartus
+    # 侧一致（timing_clean=False 但 ok=True）。所以这里断言的是"取到最差值"
+    # 且**要求 clean 时**才失败，而不是"有任何违例就失败"。
+    strict = parse_openlane_qor(json.dumps({
+        "timing__setup__ws__corner:fast_tt": 0.5,
+        "timing__setup__ws__corner:slow_ss": -0.9,
+    }), require_timing_clean=True)
+    assert strict["ok"] is False, "最差角违例 + require_timing_clean 必须失败"
+    assert strict["data"]["timing_clean"] is False, strict["data"]
+
+    # 精确裸名优先于后缀（行为确定，不被 corner 数量影响）
+    exact = parse_openlane_qor(json.dumps({
+        "timing__setup__ws": -0.1,
+        "timing__setup__ws__corner:slow": -0.9,
+    }))
+    assert exact["data"]["metrics"]["wns_ns"] == -0.1, (
+        f"精确裸名应优先; got {exact['data']['metrics'].get('wns_ns')}")
+
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -2597,6 +2756,8 @@ def main() -> int:
     test_suggest_mutations_old_matches_raw_bytes_on_crlf()
     test_doc_tool_count_gate_catches_drift()
     test_parse_uvm_log_fixtures()
+    test_quartus_table_format_and_key_normalization()
+    test_openlane_real_metrics_fields_and_corner_suffix()
     test_parse_dc_pt_qor_trap_detection()
     test_aggregate_seed_medians_tool()
     test_generate_remote_run_script_tool()
