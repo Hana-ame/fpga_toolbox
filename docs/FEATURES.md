@@ -1,6 +1,6 @@
 # fpga_toolbox 功能手册
 
-面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。27 个原子工具，统一信封、
+面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。29 个原子工具，统一信封、
 统一错误码、可直接从 MCP / CLI / Python 三处调用。
 
 ---
@@ -35,7 +35,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
-                    │  27 个原子工具（纯函数）      │
+                    │  29 个原子工具（纯函数）      │
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，27 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，29 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -740,6 +740,20 @@ python3 -m fpga_toolbox audit_harness
 | `E090` | 覆盖率报告无法解析（不是 `# SystemC::Coverage` 报告且 `verilator_coverage` 不可用）；fail-closed，绝不隐式通过 |
 | `E091` | 覆盖率门禁失败：line/toggle/branch 覆盖率低于配置下限（`min_line`/`min_toggle`/`min_branch`） |
 
+### `parse_quartus_qor` / `parse_openlane_qor` 专用（厂商与开源 QoR 失败面）
+
+这两个工具的重点**不是解析数字，是识别失败的构建**。Quartus 在 fit 失败时、
+OpenLane 在 DRC/LVS 失败时，都会写出一份字段齐全的报告；只看「能解析出资源」
+会把失败的构建当成成功。
+
+| 码 | 含义 |
+|---|---|
+| `E106` | Quartus Fitter 报错/失败（`Error (N)`、`Fitter failed`）；fit_summary 仍完整，资源数字不可当作成功证据 |
+| `E107` | OpenLane 流程失败：`flow_errors > 0` 或 `lvs_errors > 0`（版图与网表不一致） |
+| `E108` | OpenLane DRC 不干净，或在 `--require-drc-clean` 下找不到 DRC 字段（缺失证据 ≠ 通过） |
+
+`E060`（Fmax/WNS 低于门限）/ `E061`（时序不干净）与 Vivado 侧共用语义。
+
 ### `lint_constraints` 专用（XDC/SDC 约束防静默通过）
 
 约束文件是「静默通过」重灾区：端口名拼错时 Vivado/DC 只报
@@ -837,7 +851,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 27 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 29 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

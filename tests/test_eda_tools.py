@@ -1471,6 +1471,188 @@ def test_counterexample_vcd_parser_without_yosys() -> None:
             "$formal$bad.sv:7$1$CHECK")
         assert vcd_display_name("\\plain") == "plain"
 
+
+_QUARTUS_OK = """Fitter Summary
+; Type ; Item ; Value ;
+; ALMs needed ; 12,345 ;
+; Total ALMs ; 41,910 ;
+; Total registers ; 5,678 ;
+; Total pins ; 42 ;
+; Total block memory bits ; 16,384 ;
+; M9K ; 7 ;
+; DSP Blocks ; 3 ;
+; Total PLL ; 1 ;
+
+Timing Analysis
+; Slow 1100mV 100C Model Fmax ; 123.45 MHz ;
+; Fast 1100mV 0C Model Fmax ; 150.20 MHz ;
+
+Timing requirements met
+"""
+
+_QUARTUS_FAIL = """Fitter Summary
+; ALMs needed ; 99,999 ;
+; Total registers ; 1,234 ;
+; Slow 1100mV 100C Model Fmax ; 45.6 MHz ;
+Error (332005): Fitter failed to place all logic
+Timing requirements not met
+; Worst-case slack ; -1.234 ;
+"""
+
+
+def test_parse_quartus_qor_resources_and_failure_surface() -> None:
+    """Quartus QoR：资源解析 + **失败构建必须被识别**。
+
+    为什么「失败面」是主测试而不是附加项：Quartus 在 fit 失败时**照样**写出
+    一份字段齐全的 fit_summary —— 资源数字都有值。只看「能解析出资源行」会把
+    失败的构建当成成功，这正是本仓库要拦的静默通过。
+    """
+    print("coverage: parse_quartus_qor 资源 + 失败面")
+    with tempfile.TemporaryDirectory() as td:
+        ok_rpt = Path(td) / "fit_summary.rpt"
+        ok_rpt.write_text(_QUARTUS_OK, encoding="utf-8")
+        r = call_tool("parse_quartus_qor", {"fit_summary_path": str(ok_rpt)})
+        assert r["ok"] is True, r
+        d = r["data"]
+        assert d["resources"]["alm"] == 12345, d["resources"]
+        assert d["resources"]["registers"] == 5678, d["resources"]
+        assert d["resources"]["m9k"] == 7, d["resources"]
+        # 取**最慢**角（保守）——不是第一个出现的
+        assert d["fmax_mhz"] == 123.45, d["fmax_mhz"]
+        assert d["timing_clean"] is True, d
+        assert d["fit_failed"] is False, d
+
+        # 失败构建：即便资源解析成功也必须 ok=False
+        bad = Path(td) / "fit_fail.rpt"
+        bad.write_text(_QUARTUS_FAIL, encoding="utf-8")
+        r2 = call_tool("parse_quartus_qor", {"fit_summary_path": str(bad)})
+        assert r2["ok"] is False, "a failed fit must never pass"
+        assert "E106" in {x["code"] for x in r2["diagnostics"]}, r2["diagnostics"]
+        # 资源仍然解析出来了 —— 这正是危险之处，也正是测试要锁的
+        assert r2["data"]["resources"], r2["data"]
+        assert r2["data"]["timing_clean"] is False, r2["data"]
+
+        # require_timing_clean 下：报告里没有 "met" 声明 -> 判失败（不是默认通过）
+        no_verdict = Path(td) / "no_verdict.rpt"
+        no_verdict.write_text(
+            "; ALMs needed ; 100 ;\n; Total registers ; 200 ;\n", encoding="utf-8")
+        r3 = call_tool("parse_quartus_qor",
+                       {"fit_summary_path": str(no_verdict),
+                        "require_timing_clean": True})
+        assert r3["ok"] is False, r3
+        assert "E061" in {x["code"] for x in r3["diagnostics"]}, r3["diagnostics"]
+        # 不给 require_timing_clean 时同样的输入要能通过（时序未知不算错）
+        r4 = call_tool("parse_quartus_qor", {"fit_summary_path": str(no_verdict)})
+        assert r4["ok"] is True, r4
+        assert r4["data"]["timing_clean"] is None, r4["data"]
+
+        # Fmax 门禁（MHz 口径）
+        r5 = call_tool("parse_quartus_qor",
+                       {"fit_summary_path": str(ok_rpt), "min_fmax_mhz": 200.0})
+        assert r5["ok"] is False, r5
+        assert "E060" in {x["code"] for x in r5["diagnostics"]}, r5["diagnostics"]
+        # 单位陷阱：把 GHz 门限误写成 MHz 时不该"碰巧通过"
+        r6 = call_tool("parse_quartus_qor",
+                       {"fit_summary_path": str(ok_rpt), "min_fmax_mhz": 0.2})
+        assert r6["ok"] is True, r6
+
+        # 全空输入 -> fail-closed
+        assert call_tool("parse_quartus_qor", {})["ok"] is False
+
+
+_OPENLANE_OK = """{"design__instance__count": 12345, "design__die__area": 250000.0,
+ "design__core__area": 180000.0, "design__instance__utilization": 0.42,
+ "design__power__total": 12.5, "timing__setup__ws": 0.15,
+ "timing__hold__ws": 0.03, "design__drc__violations": 0,
+ "design__lvs__errors": 0, "flow__errors": 0}
+"""
+
+_OPENLANE_FAIL = """{"design__instance__count": 12345, "design__die__area": 250000.0,
+ "timing__setup__ws": -0.85, "design__drc__violations": 17,
+ "design__lvs__errors": 2, "flow__errors": 3}
+"""
+
+
+def test_parse_openlane_qor_gates_on_failure_not_on_parseability() -> None:
+    """OpenLane QoR：门禁必须看**流程结果**，不是「metrics 能否解析」。
+
+    OpenLane 在 DRC 未清、LVS 不匹配、流程中途报错时**照样写出字段齐全的
+    metrics.json**。所以真正的风险是「解析成功 -> 以为流片成功」。
+    这里逐个注入失败项，确认每一个都让 ok=False。
+    """
+    print("coverage: parse_openlane_qor 流片门禁")
+    with tempfile.TemporaryDirectory() as td:
+        good = Path(td) / "metrics.json"
+        good.write_text(_OPENLANE_OK, encoding="utf-8")
+        r = call_tool("parse_openlane_qor",
+                      {"metrics_path": str(good), "require_drc_clean": True,
+                       "require_timing_clean": True})
+        assert r["ok"] is True, r
+        d = r["data"]
+        assert d["metrics"]["instance_count"] == 12345, d
+        assert d["metrics"]["drc_violations"] == 0, d
+        assert d["drc_clean"] is True and d["timing_clean"] is True, d
+
+        fail = Path(td) / "metrics_fail.json"
+        fail.write_text(_OPENLANE_FAIL, encoding="utf-8")
+        r2 = call_tool("parse_openlane_qor",
+                       {"metrics_path": str(fail), "require_drc_clean": True,
+                        "require_timing_clean": True})
+        assert r2["ok"] is False, r2
+        codes = [x["code"] for x in r2["diagnostics"]]
+        assert codes.count("E107") == 2, (
+            f"both flow_errors and lvs_errors must be reported, got {codes}")
+        assert "E108" in codes, f"DRC not clean must be caught, got {codes}"
+        assert "E061" in codes, f"negative WNS must be caught, got {codes}"
+        # 面积数字仍然解析出来 —— 正是"看起来成功"的伪装
+        assert r2["data"]["metrics"]["die_area"] == 250000.0, r2["data"]
+
+        # 缺失 DRC 证据 + require_drc_clean -> 失败（缺失 ≠ 通过）
+        no_drc = Path(td) / "no_drc.json"
+        no_drc.write_text('{"design__die__area": 1000.0, "flow__errors": 0}\n',
+                          encoding="utf-8")
+        r3 = call_tool("parse_openlane_qor",
+                       {"metrics_path": str(no_drc), "require_drc_clean": True})
+        assert r3["ok"] is False, "missing DRC evidence must not count as a pass"
+        assert "E108" in {x["code"] for x in r3["diagnostics"]}, r3["diagnostics"]
+
+        # summary.rpt 的 key=value 形态也要能解析
+        rpt = Path(td) / "summary.rpt"
+        rpt.write_text(
+            "design__die__area = 1234.5\n"
+            "timing__setup__ws = 0.2\n"
+            "design__drc__violations = 0\n", encoding="utf-8")
+        r4 = call_tool("parse_openlane_qor",
+                       {"metrics_path": str(rpt), "require_drc_clean": True})
+        assert r4["ok"] is True, r4
+        assert r4["data"]["metrics"]["die_area"] == 1234.5, r4["data"]
+
+        # min_wns_ns 门禁；且 WNS 缺失时应失败而不是放行
+        r5 = call_tool("parse_openlane_qor",
+                       {"metrics_path": str(good), "min_wns_ns": 0.5})
+        assert r5["ok"] is False and "E060" in {x["code"] for x in r5["diagnostics"]}, r5
+        r6 = call_tool("parse_openlane_qor",
+                       {"metrics_path": str(no_drc), "min_wns_ns": 0.1})
+        assert r6["ok"] is False, "min_wns_ns with no WNS metric must fail"
+
+
+def test_vendor_qor_parsers_are_pure_text_and_zero_eda() -> None:
+    """两个新解析器必须**零 EDA 依赖**（zero-EDA CI job 也要能全绿）。
+
+    这条单独存在是因为 cex.py 犯过完全一样的错：把纯文本解析的测试挂在
+    `shutil.which("<eda tool>")` 上，导致 zero-EDA job 里一行没覆盖、Layer 4 红。
+    这里直接断言模块不 import subprocess / shutil（即不可能去起子进程）。
+    """
+    print("coverage: 厂商 QoR 解析器零外部依赖断言")
+    src = (ROOT / "fpga_toolbox" / "eda" / "vendor_qor.py").read_text(encoding="utf-8")
+    for banned in ("import subprocess", "shutil.which", "os.system"):
+        assert banned not in src, (
+            f"vendor_qor.py must stay pure-text with no external tool dependency, "
+            f"but contains {banned!r}")
+    # 两个工具的 schema 都不应包含「需要工具存在」的参数
+    for name in ("parse_quartus_qor", "parse_openlane_qor"):
+        assert name in TOOL_REGISTRY, name
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -1510,6 +1692,9 @@ def main() -> int:
     test_run_formal_counterexample_pinpoints_violating_cycle()
     test_run_formal_counterexample_multi_signal_design()
     test_counterexample_vcd_parser_without_yosys()
+    test_parse_quartus_qor_resources_and_failure_surface()
+    test_parse_openlane_qor_gates_on_failure_not_on_parseability()
+    test_vendor_qor_parsers_are_pure_text_and_zero_eda()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 

@@ -1,12 +1,12 @@
-# fpga_toolbox v0.18.0 — 融合版 AI Agent FPGA 验证工具箱
+# fpga_toolbox v0.19.0 — 融合版 AI Agent FPGA 验证工具箱
 
 将 **`fpga_toolbox`** 的 AI Agent / MCP 控制面与 **`agent/verilog`** 沉淀出的硬件验证与反静默通过护栏融为一体：
 
-- **控制面（零 EDA 强依赖，仅 PyYAML）**：27 个原子工具统一走 `ToolResult(ok / tool / data / diagnostics / error)` 信封，自动导出 MCP JSON Schema 与 CLI 子命令。
+- **控制面（零 EDA 强依赖，仅 PyYAML）**：29 个原子工具统一走 `ToolResult(ok / tool / data / diagnostics / error)` 信封，自动导出 MCP JSON Schema 与 CLI 子命令。
 - **验证与防假通过护栏**：支持 APB 协议分类、SV `interface/modport` 识别与可选 `slang` AST 后端、位域契约校验（兼容 `apb-regfile-spec/v2`）、三套静态反踩坑 Lint（时钟竞争 / AXI 握手 / 静默通过）、参数化变异测试（`try/finally` 强还原 + 残留拦截）、Verilator ≥ 5.040 封装与故障注入自审计。
 - **参考靶场（`examples/axi_apb_ref/`）**：完整保留原 `agent/verilog` 的 AXI4-Lite ↔ APB 串行/并发桥、25 个 Verilator 测试套件、VIP/UVM-lite 与 `regfile_spec.json` 作为跨库集成回归基准。
 
-## 27 个原子工具一览
+## 29 个原子工具一览
 
 | # | 工具 | 职责 |
 |---|---|---|
@@ -75,6 +75,20 @@ WNS/TNS 全为 0，看起来完美。本工具只查**语法合法但语义空�
 | `W114` | RTL 里的时钟端口未被任何 `create_clock` 覆盖 |
 | `W115` | `set_input_delay`/`set_output_delay` 缺 `-clock`（延迟不挂任何时钟域，无效） |
 
+**`parse_quartus_qor` / `parse_openlane_qor`（厂商与开源综合/流片 QoR）专用码 `E106–E108`**：
+
+这两个工具的核心不是「解析出数字」，而是**识别失败的构建** —— 因为 Quartus
+在 fit 失败时、OpenLane 在 DRC/LVS 失败时，**都会写出一份字段齐全的报告**。
+只看「能解析出资源」会把失败的构建当成成功。
+
+| 码 | 含义 |
+|---|---|
+| `E106` | Quartus Fitter 报错/失败（`Error (N)`、`Fitter failed`）；此时 fit_summary 仍然完整，资源数字不可当作成功证据 |
+| `E107` | OpenLane 流片流程失败：`flow_errors > 0` 或 `lvs_errors > 0`（版图与网表不一致） |
+| `E108` | OpenLane DRC 不干净（`drc_violations != 0`），或在 `--require-drc-clean` 下**找不到 DRC 字段**（缺失证据 ≠ 通过） |
+
+`E060`（Fmax/WNS 低于门限）与 `E061`（时序不干净）与 Vivado 侧共用同一语义。
+
 **`eda_campaign`（Synopsys VCS/DC/PT 论文复跑集成）专用码 `E046–E050`**：
 
 | 码 | 含义 |
@@ -92,7 +106,7 @@ WNS/TNS 全为 0，看起来完美。本工具只查**语法合法但语义空�
 ## 作为 MCP 服务接入 Agent 客户端
 
 `serve-mcp` 在 **stdio** 上提供 MCP（JSON-RPC 2.0）服务，让 Claude Desktop / Cursor
-等客户端直接调用这 27 个原子工具。**零外部依赖** —— 只用标准库，不需要装任何
+等客户端直接调用这 29 个原子工具。**零外部依赖** —— 只用标准库，不需要装任何
 MCP SDK，与「仅 PyYAML」的部署口径一致。
 
 ### Claude Desktop
@@ -141,7 +155,7 @@ printf '%s\n' \
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商（支持 2025-06-18 / 2025-03-26 / 2024-11-05 / 2024-10-07，未知版本回落最新） |
-| `tools/list` / `tools/call` | 27 个工具；结果同时给出 `content[0].text` 与 **`structuredContent`**（强类型客户端可直读） |
+| `tools/list` / `tools/call` | 29 个工具；结果同时给出 `content[0].text` 与 **`structuredContent`**（强类型客户端可直读） |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `diagnose_waveform` | **波形诊断工具**：把 VCD 压缩成文本结论 —— 首个 X/Z 传播点（信号+时刻）、握手死锁窗口（VALID 拉高后 READY 从未拉高）、恒定信号；零外部依赖 |
 | `prompts/list` / `prompts/get` | 标准流程：`rtl-to-mutation-audit`、`debug-failing-simulation`、`analyze-eda-campaign` |
@@ -200,7 +214,7 @@ Markdown 是唯一事实源，HTML 由它派生（带侧栏目录 + 页内搜索
 
 | Markdown | HTML | 内容 |
 |---|---|---|
-| [`docs/FEATURES.md`](docs/FEATURES.md) | [`docs/FEATURES.html`](docs/FEATURES.html) | **功能手册**：27 个工具的用途、参数与真实输出，诊断码总表，三种调用方式，边界与已知限制 |
+| [`docs/FEATURES.md`](docs/FEATURES.md) | [`docs/FEATURES.html`](docs/FEATURES.html) | **功能手册**：29 个工具的用途、参数与真实输出，诊断码总表，三种调用方式，边界与已知限制 |
 | [`docs/EXAMPLES.md`](docs/EXAMPLES.md) | [`docs/EXAMPLES.html`](docs/EXAMPLES.html) | **示例集**：10 个可直接运行的端到端示例（契约生成链、多协议 TB、静默通过检测、变异测试、三源日志归一化、PT 网表清理、自审计、沙箱逃逸） |
 
 重新生成 HTML（改了 md 之后必须执行，CI 会校验同步）：

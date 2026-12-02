@@ -1,0 +1,3 @@
+{"design__instance__count": 12345, "design__die__area": 250000.0,
+ "timing__setup__ws": -0.85, "design__drc__violations": 17,
+ "design__lvs__errors": 2, "flow__errors": 3}

@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .constraint_lint import tool_lint_constraints
 from .core.types import err_result
 from .coverage_gate import tool_coverage_gate
+from .eda.vendor_qor import tool_parse_openlane_qor, tool_parse_quartus_qor
 from .eda_campaign import (
     tool_aggregate_seed_medians,
     tool_clean_pt_netlist,
@@ -249,6 +250,39 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "timing_path": {"type": "string", "description": "Path to the Vivado timing summary file."},
                 "min_fmax_ghz": {"type": "number", "description": "Optional regression gate: reject (E060) if derived Fmax is below this value (GHz). Omit to skip."},
                 "require_timing_clean": {"type": "boolean", "description": "Optional regression gate: reject (E061) if timing is not clean (WNS<0 or failing endpoints present). Default false."},
+            },
+            "required": [],
+            "additionalProperties": False
+        },
+    },
+    "parse_quartus_qor": {
+        "fn": tool_parse_quartus_qor,
+        "description": "Parse an Intel Quartus Fitter Summary (+ optional timing report) into resource counts (ALM/registers/block memory/M9K/DSP) and Fmax gates. Complements parse_vivado_qor (Xilinx) and parse_yosys_stat (open source). IMPORTANT failure surface: Quartus still writes a complete-looking fit_summary when the fit FAILS, so this tool explicitly checks for 'Error (N)' / 'Fitter failed' (E106) and, when require_timing_clean=true, treats a missing 'Timing requirements met' statement as a failure. min_fmax_mhz is in MHz (Quartus native unit), deliberately different from the Vivado-side min_fmax_ghz to prevent a 1000x unit mistake.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "fit_summary_text": {"type": "string", "description": "Raw text of the Quartus Fitter Summary report."},
+                "fit_summary_path": {"type": "string", "description": "Path to the Fitter Summary file (used when fit_summary_text is omitted)."},
+                "timing_text": {"type": "string", "description": "Raw text of a Quartus timing report (optional; carries the 'Timing requirements met/not met' verdict)."},
+                "timing_path": {"type": "string", "description": "Path to the Quartus timing report (used when timing_text is omitted)."},
+                "min_fmax_mhz": {"type": "number", "description": "Fail (E060) when the slowest-corner Fmax is below this value, in MHz."},
+                "require_timing_clean": {"type": "boolean", "description": "Fail (E061) unless the report explicitly states timing requirements are met and no negative slack is present."},
+            },
+            "required": [],
+            "additionalProperties": False
+        },
+    },
+    "parse_openlane_qor": {
+        "fn": tool_parse_openlane_qor,
+        "description": "Parse an OpenLane/OpenROAD metrics.json or summary.rpt into signoff gates (die/core area, utilization, power, setup/hold WNS/TNS, DRC, antenna, LVS, flow errors). IMPORTANT failure surface: OpenLane writes a complete-looking metrics.json even when the flow FAILED (DRC open, LVS mismatch, mid-flow error), so this tool gates on flow_errors (E107), lvs_errors (E107), drc_violations (E108) and negative WNS/TNS (E061) rather than merely parsing numbers. Missing DRC evidence is NOT treated as a pass.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "metrics_text": {"type": "string", "description": "Raw text/JSON of metrics.json or summary.rpt."},
+                "metrics_path": {"type": "string", "description": "Path to metrics.json or summary.rpt (used when metrics_text is omitted)."},
+                "min_wns_ns": {"type": "number", "description": "Fail (E060) when setup WNS is below this value, in ns. Also fails if no WNS metric was found."},
+                "require_drc_clean": {"type": "boolean", "description": "Fail (E108) unless drc_violations is present AND zero. Missing DRC evidence counts as a failure."},
+                "require_timing_clean": {"type": "boolean", "description": "Fail (E061) unless setup and hold slack are both non-negative; missing timing metrics count as a failure."},
             },
             "required": [],
             "additionalProperties": False

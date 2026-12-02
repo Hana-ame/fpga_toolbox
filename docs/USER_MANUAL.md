@@ -1,6 +1,6 @@
 # `fpga_toolbox` 完整使用说明书、设计原理与实战示例
 
-> 版本：`v0.18.0`（27 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
+> 版本：`v0.19.0`（29 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
 
 ---
 
@@ -56,7 +56,7 @@ python3 -m fpga_toolbox serve-mcp
 ### MCP 服务入口（`serve-mcp`）
 
 `serve-mcp` 在 **stdio** 上提供 MCP（Model Context Protocol，JSON-RPC 2.0）
-服务，让 Agent 客户端直接调用这 27 个原子工具。**零外部依赖** —— 只用标准库，
+服务，让 Agent 客户端直接调用这 29 个原子工具。**零外部依赖** —— 只用标准库，
 不需要安装 `mcp` 包，与「仅 PyYAML」的部署口径一致。
 
 Claude Desktop 配置示例（`claude_desktop_config.json`）：
@@ -92,7 +92,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 
 ---
 
-## 3. 27 个注册原子工具使用说明
+## 3. 29 个注册原子工具使用说明
 
 支持三种调用方式：
 - **统一 CLI**：`python3 -m fpga_toolbox <tool_name> --param value`（object/array 参数支持 `@file.json` 或行内 JSON）
@@ -128,6 +128,8 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 | 25 | `detect_cdc` | `--rtl-file [--top]` | 检测跨时钟域（CDC）采样隐患：用 Yosys write_rtlil 归属每个寄存器的驱动时钟，标出「D 来自另一时钟域寄存器」的交叉。**启发式**（不代表必然亚稳态，需人工确认同步器）；需本机装 Yosys |
 | 26 | `run_formal` | `--rtl-file [--top] [--timeout] [--depth] [--dump-cex]` | 用 Yosys 内建 `sat -prove-asserts` 做形式验证，**不需要 SymbiYosys/sby**。断言被推翻报 E080、无法判定/零断言（空洞真）报 E081，均 fail-closed。**关键**：Yosys 证伪时退出码仍为 0，故本工具从日志文本判定而非退出码。证伪时自动导出 SAT 反例并解成**结构化的首个违规拍 + 前一拍寄存器快照**（`data.counterexample`），无需再手工跑一遍 Yosys 找波形；需本机装 Yosys |
 | 27 | `lint_constraints` | `--constraint-path [--rtl-file] [--strict]` | XDC/SDC 时序约束**防静默通过** lint：`create_clock` 指向拼错的端口（`E100`）、`-period` 缺失/非正（`E101`）、引用从未创建的时钟（`E102`）、重复 `create_clock`（`E103`）、`create_generated_clock` 缺 `-source`（`E104`）、`all_clocks` 全放过false path（`W111`）、RTL 时钟端口未被任何约束覆盖（`W114`）。Vivado/DC 对这些只报 warning 并照常出「干净」时序报告，本工具在综合前拦下 |
+| 28 | `parse_quartus_qor` | `[--fit-summary-text\|--fit-summary-path] [--timing-text\|--timing-path] [--min-fmax-mhz] [--require-timing-clean]` | 解析 Intel Quartus Fitter Summary 为 ALM/寄存器/RAM/DSP 资源与 Fmax 门禁。**关键失败面**：Quartus fit 失败时照样写出字段齐全的 summary，故显式查 `Error (N)`/`Fitter failed`（`E106`），且 `require_timing_clean` 下「找不到 Timing requirements met」即判失败。`--min-fmax-mhz` 是 **MHz**（与 Vivado 侧的 GHz 刻意不同名） |
+| 29 | `parse_openlane_qor` | `[--metrics-text\|--metrics-path] [--min-wns-ns] [--require-drc-clean] [--require-timing-clean]` | 解析 OpenLane/OpenROAD `metrics.json` 或 `summary.rpt` 为流片门禁（die/core 面积、利用率、功耗、setup/hold WNS/TNS、DRC、LVS、flow errors）。**关键失败面**：OpenLane 流程失败时也写出完整 metrics，故以 `flow_errors`/`lvs_errors`（`E107`）、`drc_violations`（`E108`）、负 WNS（`E061`）判定，**缺失 DRC 证据不算通过** |
 
 ---
 
