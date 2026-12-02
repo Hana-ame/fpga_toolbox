@@ -1040,6 +1040,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **144** · [P0 路线图落地：slang CST 接通 / eda_campaign 拆分 / 文档漂移门禁](changelog/144-p0-roadmap.md)
 - **143** · [CI 首次真实运行暴露的问题全集（12 个）](changelog/143-ci-first-real-run-issues.md)
 - **142** · [缺陷修复 · 波形诊断的跨通道误配与 READY 前缀漏配](changelog/142-waveform-cross-channel-pairing.md)
 - **141** · [功能增强 · 波形诊断新增 APB 握手死锁检测](changelog/141-apb-handshake-deadlock.md)
@@ -1051,6 +1052,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **135** · [重构 + 功能增强 · 拆分 `protocol_tb_emitter.py` 并支持桥接 DUT 联合 TB](changelog/135-emitter-split-and-bridge-tb.md)
 - **134** · [功能增强 · Agent 控制面打通 + MCP 生产化 + v0.6.0](changelog/134-agent-control-plane-and-v0.6.0.md)
 - **133** · [功能增强 · 补齐 ddr5 / spi / ethernet 原生 TB 模板（8 → 11 协议）](changelog/133-ddr5-spi-ethernet-tb-templates.md)
-- **132** · [功能增强 · 零依赖 MCP stdio server（`serve-mcp`）](changelog/132-mcp-stdio-server.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
