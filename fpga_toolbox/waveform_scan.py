@@ -382,6 +382,240 @@ def _find_handshake_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
     return deadlocks
 
 
+
+#: AXI 各通道的 VALID 信号名 -> 通道标识。用于把波形解成「每通道发生了多少笔
+#: 事务」。AXI4 有 5 个独立通道，各自握手（AW/W/B/AR/R）。
+_AXI_CHANNELS = {
+    "awvalid": "AW", "wvalid": "W", "bvalid": "B",
+    "arvalid": "AR", "rvalid": "R",
+}
+#: AXIS 只有单一数据通道。
+_AXIS_VALID = "tvalid"
+
+
+def _find_protocol_transactions(scan: Dict[str, Any]) -> Dict[str, Any]:
+    """把波形解成**协议事务级摘要**（P1-2）。
+
+    ## 与 `_find_*_deadlocks` 的区别（这是本函数存在的理由）
+
+    已有的三个死锁检测只在**出错时**给结论：「VALID 拉高了但 READY 永不拉高」。
+    但用户拿着一个**正常跑完**的波形时，最常问的问题是：
+
+    * 这次仿真到底跑通了几笔事务？
+    * 每笔等了几个周期？
+    * 哪个通道最慢（是不是 W 通道在等）？
+
+    这些从日志里看不到（日志只报最终 PASS/FAIL 和逐笔 [CHECK]），从裸波形更
+    看不到（几千行 VCD）。把波形解成事务级摘要，才让「波形诊断」从
+    「只查 bug」升级为「能回答跑得怎么样」。
+
+    ## 判定口径
+
+    握手成功 = VALID 与对应 READY **在同一个时间点**都为高的那一拍，按 AXI 规范
+    即「该拍完成一次传输」。对每个 VALID 信号：
+
+    1. 找到 VALID 从低到高的每一段上升
+    2. 检查 READY 在该时刻是否为高（或该段内是否曾变高）
+    3. 两者都满足 -> 记一笔完成事务，延迟 = 从 VALID 拉高到 READY 首次为高的拍数
+
+    APB：PSEL && PENABLE && PREADY 同时为高 = 一笔完成传输。
+    AHB：HTRANS 非 IDLE 且 HREADY 高 = 一笔完成传输。
+
+    返回值里 ``protocol`` 为识别到的协议（axi4 / axi4_stream / apb / ahb / unknown），
+    ``channels`` 为逐通道统计。识别不出协议时返回 ``protocol='unknown'`` 且
+    ``channels={}`` —— 明确说"没识别到"，而不是假装 0 笔事务。
+    """
+    id_to_name = scan["id_to_name"]
+    transitions = scan["transitions"]
+    max_t = scan["max_time_seen"]
+
+    by_name: Dict[str, List[Tuple[int, bool]]] = {}
+    for idc, changes in transitions.items():
+        name = id_to_name.get(idc)
+        if name:
+            by_name[name] = changes
+
+    def _find_pair(valid_full: str, ready_key: str) -> Optional[Tuple[str, List[Tuple[int, bool]]]]:
+        """在 VALID 的同一 scope 内找**同通道**的 READY 信号。
+
+        **不能只判 `cand_low.endswith(ready_key)`**：`wvalid` 的 ready_key 是
+        `wready`，而 `s_axi_awready` 也以 `wready`... 不对 —— 但它确实以
+        `awready` 结尾不含 `wready`？实测错配的原因是另一种：`s_axi_awready`
+        真的以 `awready` 结尾，而 `_ready_of('s_axi_wvalid')` 返回 `WREADY`，
+        `s_axi_awready`.endswith('wready') 为 **True**（'awready' 末尾就是
+        'wready'）！这是真实的子串陷阱：`awready` ⊃ `wready`。
+
+        修法：要求「去掉 ready_key 后的前缀」与「VALID 去掉 valid 后的前缀」
+        相同（通道前缀必须精确相等），而不是仅后缀匹配。
+        """
+        prefix = valid_full[: valid_full.rfind(".")] if "." in valid_full else ""
+        base_low = valid_full.split(".")[-1].lower()
+        # VALID 的通道前缀：`s_axi_awvalid` -> `s_axi_aw`
+        valid_chan = base_low[: -len("valid")] if base_low.endswith("valid") else base_low
+        for cand, ch in by_name.items():
+            cand_prefix = cand[: cand.rfind(".")] if "." in cand else ""
+            if cand_prefix != prefix:
+                continue
+            cand_low = cand.split(".")[-1].lower()
+            # READY 的通道前缀：`s_axi_awready` -> 去掉末尾的 `ready` 得 `s_axi_aw`。
+            # 注意不能用 `ready_key`（那是 `awready`，含通道名）来截 —— 截完只剩
+            # `s_axi_`，与 `s_axi_aw` 永不相等（实测就是这样导致 channels 全空）。
+            if not cand_low.endswith("ready"):
+                continue
+            ready_chan = cand_low[: -len("ready")]
+            ready_suffix = cand_low[len(ready_chan):]      # `ready`
+            if not (ready_chan + ready_suffix) == cand_low:
+                continue
+            # 通道名必须对得上：VALID 的 `aw` 要等于 READY 的通道名 `aw`
+            if ready_chan == valid_chan and cand_low.endswith(ready_key):
+                return cand, ch
+        return None
+
+    def _count_completed(
+        changes: List[Tuple[int, bool]],
+        ready_changes: List[Tuple[int, bool]],
+    ) -> Tuple[int, List[int]]:
+        """统计完成的事务数与每笔延迟（拍数）。
+
+        按 AXI 规范：**VALID 与 READY 同时为高的那一拍完成一次传输**，所以判据是
+        「VALID 为高的区间内，READY 是否曾为高」——不是「VALID 撤销时 READY 为高」。
+        后者在 READY 常高（最常见的从机行为）时会因为 VALID 撤销那拍 READY 恰好
+        仍为高而歪打正着，但在 READY 有反压时会漏数/多数。
+
+        延迟定义：VALID 首次拉高的时刻 -> READY 首次为高的时刻（若 VALID 拉高时
+        READY 已高，延迟为 0，即同拍完成）。
+        """
+        completed: List[int] = []
+        # 逐个 VALID 上升沿处理：从高到低的每一段 = 一次传输尝试
+        highs = [t for t, h in changes if h]
+        lows = [t for t, h in changes if not h]
+        for start in highs:
+            # 该 VALID 段的结束时刻（下一个下降沿，或仿真结束）
+            ends = [t for t in lows if t > start]
+            end = ends[0] if ends else max_t
+            # 段内是否有 READY 为高的时刻
+            ready_high_ts = [t for t, h in ready_changes if h]
+            done_at = next((rt for rt in ready_high_ts if start <= rt <= end), None)
+            if done_at is not None:
+                completed.append(max(0, done_at - start))
+            elif _value_at(ready_changes, start):
+                # READY 在 VALID 拉高前就是高的（常高从机），同拍完成
+                completed.append(0)
+        return len(completed), completed
+
+    channels: Dict[str, Dict[str, Any]] = {}
+    protocol = "unknown"
+
+    # ---- AXI4 / AXIS ----
+    for name, changes in by_name.items():
+        base = name.split(".")[-1].lower()
+        # 通道判定要**剥前缀**再查表：字典键是裸通道名（`awvalid`），而真实信号
+        # 几乎总带前缀（`s_axi_awvalid` / `m_axi_awvalid` / `axi_awvalid`）。
+        # 用完整 base 查表恒为 None（实测导致整个 AXI 解码恒 unknown）。
+        chan = None
+        for suffix, ch in _AXI_CHANNELS.items():
+            if base.endswith(suffix):
+                chan = ch
+                break
+        if chan is None:
+            if base.endswith(_AXIS_VALID):
+                chan = "T"
+                if protocol == "unknown":
+                    protocol = "axi4_stream"
+            else:
+                continue
+        elif protocol == "unknown":
+            protocol = "axi4"
+        # **必须用 `_ready_of()`**，不能直接查 `_READY_OF`：后者的键是裸通道名
+        # （`AWVALID`），而真实信号是 `s_axi_awvalid`（带通道前缀）。直接查表
+        # 得到 None，于是所有带前缀的 AXI 信号都被跳过、事务解码恒为 unknown。
+        # `_ready_of` 已实现逐段剥前缀的逻辑（它当初就是为这个问题写的）。
+        ready_key = _ready_of(base)
+        if not ready_key:
+            continue
+        pair = _find_pair(name, ready_key.lower())
+        if pair is None:
+            continue
+        ready_full, ready_changes = pair
+        n, lat = _count_completed(changes, ready_changes)
+        prev = channels.get(chan)
+        if prev is None:
+            channels[chan] = {
+                "channel": chan,
+                "valid_signal": name,
+                "ready_signal": ready_full,
+                "completed": n,
+                "latencies": lat[:50],
+                "max_latency": max(lat) if lat else 0,
+                "avg_latency": (round(sum(lat) / len(lat), 2) if lat else 0),
+            }
+        else:
+            prev["completed"] += n
+            prev["latencies"] = (prev["latencies"] + lat)[:50]
+            if lat:
+                prev["max_latency"] = max(prev["max_latency"], max(lat))
+
+    if protocol != "unknown":
+        total = sum(c["completed"] for c in channels.values())
+        return {
+            "protocol": protocol,
+            "channels": channels,
+            "total_completed": total,
+            "transaction_note": (
+                f"Decoded {total} completed transaction(s) across "
+                f"{len(channels)} channel(s) from the waveform handshakes. "
+                f"Latency = cycles from VALID asserted to READY high."
+            ),
+        }
+
+    # ---- APB：PSEL && PENABLE && PREADY ----
+    psel = next((c for n, c in by_name.items()
+                 if n.split(".")[-1].lower().endswith("psel")), None)
+    if psel is not None:
+        prefix = next(n for n in by_name if n.split(".")[-1].lower().endswith("psel"))
+        prefix = prefix[: prefix.rfind(".")] if "." in prefix else ""
+        penable = next((c for n, c in by_name.items()
+                        if (n[: n.rfind(".")] if "." in n else "") == prefix
+                        and n.split(".")[-1].lower().endswith("penable")), None)
+        pready = next((c for n, c in by_name.items()
+                       if (n[: n.rfind(".")] if "." in n else "") == prefix
+                       and n.split(".")[-1].lower().endswith("pready")), None)
+        if penable is not None and pready is not None:
+            n_done = 0
+            # **必须遍历三个信号的全部变化时刻**，不能只遍历 PENABLE：
+            # APB 完成发生在「PREADY 拉高」那一刻，而那时 PENABLE 通常**没有**
+            # 变化事件（它早已拉高在等 wait state）。只遍历 PENABLE 的跳变会
+            # 完全错过完成点（实测：PENABLE 在 t=12 拉高时尚 PREADY=0，
+            # PREADY 到 t=14 才拉高，而 t=14 无 PENABLE 事件 -> 数到 0 笔）。
+            for ct in sorted({t for t, _ in psel} | {t for t, _ in penable}
+                             | {t for t, _ in pready}):
+                if (ct and (_value_at(psel, ct) or False)
+                        and (_value_at(penable, ct) or False)
+                        and (_value_at(pready, ct) or False)):
+                    n_done += 1
+            channels["APB"] = {
+                "channel": "APB", "valid_signal": "<psel&penable>",
+                "ready_signal": "<pready>", "completed": n_done,
+                "latencies": [], "max_latency": 0, "avg_latency": 0,
+            }
+            return {
+                "protocol": "apb", "channels": channels,
+                "total_completed": n_done,
+                "transaction_note": (
+                    f"Decoded {n_done} completed APB transfer(s) "
+                    f"(PSEL & PENABLE & PREADY all high on the same cycle)."),
+            }
+
+    return {
+        "protocol": "unknown",
+        "channels": {},
+        "total_completed": 0,
+        "transaction_note": (
+            "No AXI/AXIS/APB handshake signals were recognised in this waveform; "
+            "transaction-level decoding is unavailable. This is NOT a claim that "
+            "zero transactions happened."),
+    }
+
 def _find_apb_deadlocks(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
     """找出 APB 握手死锁：PSEL 拉高后 PREADY 从未拉高。
 

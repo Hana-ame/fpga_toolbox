@@ -8,6 +8,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,6 +21,7 @@ from .waveform_scan import (
     _find_ahb_deadlocks,
     _find_apb_deadlocks,
     _find_handshake_deadlocks,
+    _find_protocol_transactions,
     # 刻意的再导出：tests/test_waveform_diag.py 按
     # `from fpga_toolbox.waveform_diag import _ready_of` 取它。
     # ruff F401 会删掉（已实测打断测试），故 noqa 保留。
@@ -81,6 +86,92 @@ def _render_signal_slice(
     }
 
 
+
+#: 环境变量：允许用户指定 FST/LXT2 -> VCD 转换器（便于非 Verilator 发行版）。
+_ENV_CONVERTER = "FPGA_TOOLBOX_FST2VCD"
+
+
+def _find_converter() -> Optional[str]:
+    """定位 ``fst2vcd``（FST -> VCD 转换器）。
+
+    查找顺序：
+
+    1. 环境变量 ``FPGA_TOOLBOX_FST2VCD``（用户显式指定，最高优先级）
+    2. ``PATH`` 上的 ``fst2vcd``
+    3. **Verilator 安装目录**下的 ``fst2vcd``
+
+    第 3 条是必要的：实测本机两个 Verilator 安装（``/usr/share/verilator``
+    与 ``~/.local/verilator``）**都没有**把 ``fst2vcd`` 装进 PATH ——
+    它随发行版 tarball 提供但不一定被安装脚本复制。只查 PATH 会得出
+    「没有转换器」的错误结论，而文件其实就在旁边。
+    """
+    env = os.environ.get(_ENV_CONVERTER, "").strip()
+    if env and Path(env).is_file():
+        return env
+    found = shutil.which("fst2vcd")
+    if found:
+        return found
+    # 从 verilator 可执行文件反推安装根目录，再找同级的 fst2vcd
+    verilator = shutil.which("verilator")
+    candidates: List[Path] = []
+    if verilator:
+        vp = Path(verilator).resolve()
+        for base in (vp.parent, vp.parent.parent / "share" / "verilator" / "bin",
+                     vp.parent.parent / "bin"):
+            candidates.append(base / "fst2vcd")
+    # 常见的发行版布局
+    candidates += [
+        Path("/usr/share/verilator/bin/fst2vcd"),
+        Path("/usr/local/share/verilator/bin/fst2vcd"),
+        Path.home() / ".local" / "verilator" / "bin" / "fst2vcd",
+        Path.home() / ".local" / "verilator" / "share" / "verilator" / "bin" / "fst2vcd",
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return None
+
+
+def _convert_to_vcd(path: Path, converter: str) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+    """把二进制波形转成临时 VCD 文件。
+
+    返回 ``(vcd_path, error)``：成功时 ``error`` 为 None，临时文件由调用方负责
+    清理（本工具用 ``try/finally`` 保证）。失败时给出结构化错误而不是抛异常。
+    """
+    tmpdir = tempfile.mkdtemp(prefix="fpga_wave_")
+    out = Path(tmpdir) / (path.stem + ".converted.vcd")
+    try:
+        # fst2vcd 的用法是 `fst2vcd -o out.vcd in.fst`（也支持写 stdout，
+        # 但显式 -o 更稳，避免与日志混流）。
+        proc = subprocess.run(
+            [converter, "-o", str(out), str(path)],
+            capture_output=True, text=True, timeout=300, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, err_result(
+            "diagnose_waveform",
+            f"Failed to run waveform converter {converter!r}: {exc}",
+            data={"format": _detect_format(path), "path": str(path.resolve()),
+                  "converter": converter},
+        )
+    if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-3:]
+        return None, err_result(
+            "diagnose_waveform",
+            f"Waveform converter {converter!r} failed "
+            f"(exit {proc.returncode}, output "
+            f"{'missing' if not out.is_file() else 'empty'}).",
+            diagnostics=[{
+                "severity": "ERROR", "code": "E095", "path": "waveform.convert",
+                "message": ("Converting the binary waveform to VCD failed: "
+                            + (" / ".join(detail) if detail else "no diagnostic output")),
+            }],
+            data={"format": _detect_format(path), "path": str(path.resolve()),
+                  "converter": converter},
+        )
+    return out, None
+
+
 def diagnose_waveform(
     waveform_path: str = "",
     signals: Optional[List[str]] = None,
@@ -97,19 +188,54 @@ def diagnose_waveform(
     if not p.is_file():
         return err_result("diagnose_waveform", f"Waveform file not found: {waveform_path}")
 
+    original = p
     fmt = _detect_format(p)
+    converted: Optional[Path] = None
+    converted_from = fmt
     if fmt != "vcd":
-        # FST/LXT2/WLF 是二进制压缩格式；本工具不做二进制解码，而是给出
-        # 可操作的指引（改用 VCD 或用工具自带转换），而不是抛解码异常。
-        return err_result(
-            "diagnose_waveform",
-            f"Unsupported waveform format '{fmt}' (only VCD is supported). "
-            f"Re-run the simulation with waveform_format='vcd', or convert with "
-            f"`vcd2fst`/`fst2vcd` from the Verilator distribution.",
-            data={"format": fmt, "path": str(p.resolve())},
-        )
+        # **P1-2 FST 透明回退**：过去这里直接 err_result 拒绝，让用户自己去
+        # 找 fst2vcd —— 但 FST 是 Verilator `--trace-fst` 的**默认推荐格式**
+        # （比 VCD 小一个数量级），用户手里大量波形是 FST。要求他们先手工转换
+        # 才能用诊断工具，等于把「波形诊断」这一核心能力挡在门外。
+        #
+        # 现在自动查找转换器并在临时目录转换。找不到时才给出**可操作**的
+        # 指引（含具体路径与环境变量），而不是一句「Unsupported」。
+        converter = _find_converter() if fmt == "fst" else None
+        if converter:
+            converted, conv_err = _convert_to_vcd(p, converter)
+            if conv_err is not None:
+                return conv_err
+            p = converted  # 后续全部按 VCD 处理
+        else:
+            hint = (
+                f"Unsupported waveform format '{fmt}' and no FST converter found. "
+                f"Install Verilator's `fst2vcd` (it ships in the tarball's bin/ "
+                f"directory) or point {_ENV_CONVERTER} at a converter "
+                f"binary. Alternative: re-run the simulation with --trace-vcd / "
+                f"waveform_format='vcd'."
+            )
+            return err_result(
+                "diagnose_waveform", hint,
+                diagnostics=[{
+                    "severity": "ERROR", "code": "E095",
+                    "path": "waveform.format",
+                    "message": (f"{fmt!r} is a binary waveform format that cannot be "
+                                f"parsed directly, and no fst2vcd converter was "
+                                f"found on PATH, next to the verilator binary, or in "
+                                f"the usual Verilator install locations. Set "
+                                f"{_ENV_CONVERTER}=/path/to/fst2vcd to enable "
+                                f"transparent conversion."),
+                }],
+                data={"format": fmt, "path": str(p.resolve()),
+                      "converter_found": False},
+            )
 
-    scan = _scan(p, max_time, signals)
+    try:
+        scan = _scan(p, max_time, signals)
+    finally:
+        if converted is not None:
+            # 临时目录用完即删（转换后的 VCD 可能很大）
+            shutil.rmtree(converted.parent, ignore_errors=True)
     n_signals = len(scan["id_to_name"])
 
     # ---- 结论 1：X/Z 传播点（按时间升序）----
@@ -150,12 +276,24 @@ def diagnose_waveform(
                  + _find_ahb_deadlocks(scan))
 
 
+    # ---- 结论 4：协议事务级摘要（P1-2）----
+    # 死锁检测只在**出错**时给结论；正常跑完的波形最有价值的问题是
+    # 「跑通了几笔、每笔多慢、哪个通道最慢」。这部分从日志和裸波形都看不出。
+    transactions = _find_protocol_transactions(scan)
+
     # ---- 可选：信号切片（Markdown + ASCII），让文本 Agent 真正「看」局部时序 ----
     signal_slice = _render_signal_slice(scan, signals or [], scan.get("max_time_seen", 0))
 
     summary = {
-        "waveform": str(p.resolve()),
+        # `waveform` 指向**原始**文件（转换前），否则临时 VCD 被删后这个路径
+        # 就是失效的，用户无从知道诊断的是哪个波形。
+        "waveform": str(original.resolve()),
         "format": "vcd",
+        "converted_from": (converted_from if converted_from != "vcd" else None),
+        "conversion_note": (
+            f"input was {converted_from!r}; it was transparently converted to VCD "
+            f"for analysis, and the temporary file has been removed."
+            if converted_from != "vcd" else None),
         "signal_count": n_signals,
         "time_range": {"start": 0, "end": scan["max_time_seen"]},
         "x_propagation": {
@@ -177,6 +315,7 @@ def diagnose_waveform(
                 "卡在了别的状态）。从 valid_high_since 那一拍往后查 DUT 状态机。"
                 if deadlocks else "未检测到握手死锁。"),
         },
+        "protocol_transactions": transactions,
         "stuck_signals": {
             "count": len(stuck),
             "signals": stuck[:20],

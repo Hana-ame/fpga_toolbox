@@ -720,6 +720,7 @@ python3 -m fpga_toolbox audit_harness
 | `E093` | `detect_cdc`：**多 bit 总线被逐 bit 并行同步**。同一源向量的多个 bit 各自由独立触发器同步到目标域 —— 结构上与安全的两级同步器**完全一样**（`synchronized=True`、`unsynchronized_count=0`，故 `E092` 不会报），但语义不安全：各位在同一目标沿由各自触发器采样，源向量在传输中变化时接收端可能锁到**从未存在过**的中间值（典型：二进制计数器回绕）。静态判定依据是 RTLIL 里的 `WIDTH`/位选：向量整体同步为 `WIDTH N` + `D <向量名>`，逐 bit 同步为多个 `WIDTH 1` + `D <向量名> [i]`。修法：握手 / 异步 FIFO / 格雷码 |
 | `E094` | `detect_cdc`：**异步复位跨时钟域**（复位由另一时钟域的寄存器驱动，却直接作用于本域触发器的 `ARST`/`RST`/`SET` 端）。D 通路可能完全正常，故 `E092`/`E093` 都看不见它。复位撤销相对目标时钟异步 -> 触发器可能在不同拍退出复位并进入亚稳态。修法：在目标域加两级复位同步器 |
 | `W116` | `detect_cdc`：异步复位未经本域同步（多为**直接来自输入端口**的电源/按键复位）。这是标准 `async assert / sync deassert` 写法本身正常，但若该端口实际由**另一时钟域**驱动，撤销就是异步的，必须先同步 |
+| `E095` | 波形格式无法处理：输入是二进制格式（FST/LXT2/WLF）且**找不到** `fst2vcd` 转换器，或转换器执行失败。设 `FPGA_TOOLBOX_FST2VCD=/path/to/fst2vcd` 可启用透明转换；FST 是 Verilator `--trace-fst` 的推荐格式 |
 | `E082` | `aggregate_seed_medians`：`runs` 为空列表。对 0 个 run 求种子中位数不构成结论，返回 ok=False（避免把「没有运行数据」当成「聚合成功」） |
 | `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
 | `E061` | `parse_vivado_qor` | 时序门禁失败：`require_timing_clean=true` 但 WNS<0 或有 failing endpoints；fail-closed |

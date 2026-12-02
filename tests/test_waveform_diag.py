@@ -293,6 +293,212 @@ def test_ready_of_strips_common_channel_prefixes() -> None:
     assert _ready_of("pready") is None
 
 
+
+# --- P1-2 协议事务级摘要 ---
+
+_AXI_TXN_VCD = """$scope module tb $end
+$var wire 1 ! s_axi_awvalid $end
+$var wire 1 " s_axi_awready $end
+$var wire 1 # s_axi_wvalid $end
+$var wire 1 $ s_axi_wready $end
+$var wire 1 % s_axi_bvalid $end
+$var wire 1 & s_axi_bready $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+#0
+0!
+1"
+0#
+1$
+0%
+1&
+$end
+#10
+1!
+#12
+0!
+#20
+1!
+#30
+0!
+#40
+1!
+#50
+0!
+#60
+1#
+#62
+0#
+#70
+1%
+#72
+0%
+"""
+
+
+def test_protocol_transactions_axi4_without_eda(tmp_path) -> None:
+    """P1-2：把 AXI 波形解成事务级摘要（纯文本，零 EDA 依赖）。
+
+    已有三个 ``_find_*_deadlocks`` 只在**出错**时给结论。但用户拿着正常跑完的
+    波形最常问的是「跑通了几笔、每笔多慢、哪个通道最慢」—— 这从日志和裸波形
+    都看不出。本测试锁住事务解码的三个核心点。
+
+    实现过程中抓到两个真 bug（都不写测试就发现不了）：
+
+    1. **通道查表用了完整 base**：`_AXI_CHANNELS.get('s_axi_awvalid')` 恒为
+       None（键是裸名 `awvalid`），导致整个 AXI 解码恒为 `unknown`。
+    2. **READY 通道前缀剥离错误**：用 `ready_key`（`awready`）去截
+       `s_axi_awready` 只剩 `s_axi_`，与 VALID 的 `s_axi_aw` 永不相等，
+       `channels` 全空。
+    3. 还有一个**子串陷阱**：`s_axi_awready`.endswith('wready') 为 **True**
+       （`awready` 末尾就是 `wready`），所以 W 通道会错配到 AW 的 ready。
+    """
+    from fpga_toolbox.waveform_scan import _find_protocol_transactions, _scan
+
+    vcd = tmp_path / "axi.vcd"
+    vcd.write_text(_AXI_TXN_VCD, encoding="utf-8")
+    scan = _scan(vcd, None, None)
+    txn = _find_protocol_transactions(scan)
+
+    assert txn["protocol"] == "axi4", txn
+    assert set(txn["channels"]) == {"AW", "W", "B"}, txn["channels"]
+    # AW 有 3 次 VALID 上升沿，READY 常高 -> 3 笔完成
+    assert txn["channels"]["AW"]["completed"] == 3, txn["channels"]["AW"]
+    assert txn["channels"]["W"]["completed"] == 1, txn["channels"]["W"]
+    assert txn["channels"]["B"]["completed"] == 1, txn["channels"]["B"]
+    assert txn["total_completed"] == 5, txn
+
+    # **通道配对必须精确**：W 的 ready 绝不能是 awready（子串陷阱）
+    assert txn["channels"]["AW"]["ready_signal"].endswith("awready"), txn["channels"]
+    assert txn["channels"]["W"]["ready_signal"].endswith("wready"), (
+        f"W channel must pair with wready, got {txn['channels']['W']['ready_signal']} "
+        f"('awready' also ends with 'wready' -- a real substring trap)")
+    assert txn["channels"]["B"]["ready_signal"].endswith("bready"), txn["channels"]
+    # 每笔事务都要有延迟数据（这里 READY 常高，同拍完成 -> 全 0）
+    for ch in txn["channels"].values():
+        assert len(ch["latencies"]) == ch["completed"], ch
+
+    # 反证：没有握手信号的波形 -> unknown，且明确说明「不是零事务」
+    plain = tmp_path / "plain.vcd"
+    plain.write_text(
+        "$scope module tb $end\n$var wire 1 ! clk $end\n$upscope $end\n"
+        "$enddefinitions $end\n$dumpvars\n#0\n0!\n$end\n#5\n1!\n",
+        encoding="utf-8")
+    txn2 = _find_protocol_transactions(_scan(plain, None, None))
+    assert txn2["protocol"] == "unknown", txn2
+    assert txn2["channels"] == {} and txn2["total_completed"] == 0, txn2
+    assert "NOT a claim that zero" in txn2["transaction_note"], txn2["transaction_note"]
+
+
+def test_protocol_transactions_apb_without_eda(tmp_path) -> None:
+    """P1-2：APB 事务解码（PSEL & PENABLE & PREADY 同拍高 = 一笔完成）。"""
+    from fpga_toolbox.waveform_scan import _find_protocol_transactions, _scan
+
+    vcd = tmp_path / "apb.vcd"
+    vcd.write_text(
+        "$scope module tb $end\n"
+        "$var wire 1 ! psel $end\n"
+        "$var wire 1 \" penable $end\n"
+        "$var wire 1 # pready $end\n"
+        "$upscope $end\n$enddefinitions $end\n$dumpvars\n"
+        "#0\n0!\n0\"\n0#\n$end\n"
+        "#10\n1!\n"        # PSEL high
+        "#12\n1\"\n"        # PENABLE high (ready still low -> wait state)
+        "#14\n1#\n"        # PREADY high -> one completed transfer
+        "#16\n0!\n0\"\n0#\n",
+        encoding="utf-8")
+    txn = _find_protocol_transactions(_scan(vcd, None, None))
+    assert txn["protocol"] == "apb", txn
+    assert txn["total_completed"] == 1, txn
+    assert txn["channels"]["APB"]["completed"] == 1, txn["channels"]
+
+
+def test_diagnose_waveform_includes_transactions(tmp_path) -> None:
+    """事务摘要必须出现在 diagnose_waveform 的输出里（否则等于没接）。"""
+    from fpga_toolbox.registry import call_tool
+
+    vcd = tmp_path / "axi.vcd"
+    vcd.write_text(_AXI_TXN_VCD, encoding="utf-8")
+    r = call_tool("diagnose_waveform", {"waveform_path": str(vcd)})
+    assert r["ok"] is True, r
+    assert "protocol_transactions" in r["data"], sorted(r["data"])
+    t = r["data"]["protocol_transactions"]
+    assert t["protocol"] == "axi4" and t["total_completed"] == 5, t
+
+
+def test_fst_transparent_conversion_via_env_converter(tmp_path) -> None:
+    """P1-2 FST 透明回退：给了转换器就自动转换并诊断，结果标注来源。
+
+    为什么必须做这个回退：FST 是 Verilator ``--trace-fst`` 的推荐格式（比 VCD
+    小一个数量级），用户手里大量波形是 FST。过去工具直接 err_result 拒绝、
+    让用户自己找 fst2vcd —— 等于把波形诊断挡在门外。
+
+    本机两个 Verilator 安装**都没装** fst2vcd（只用发行版 tarball 提供），
+    所以这里用桩脚本模拟，验证链路本身而非依赖环境。
+    """
+    import os
+    import stat
+
+    from fpga_toolbox.registry import call_tool
+
+    converter = tmp_path / "fake_fst2vcd.py"
+    converter.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "out = args[args.index('-o') + 1]\n"
+        "open(out, 'w').write(%r)\n" % _AXI_TXN_VCD,
+        encoding="utf-8")
+    converter.chmod(converter.stat().st_mode | stat.S_IXUSR)
+
+    fst = tmp_path / "wave.fst"
+    fst.write_bytes(b"fake fst binary")
+
+    old = os.environ.get("FPGA_TOOLBOX_FST2VCD")
+    os.environ["FPGA_TOOLBOX_FST2VCD"] = str(converter)
+    try:
+        r = call_tool("diagnose_waveform", {"waveform_path": str(fst)})
+    finally:
+        if old is None:
+            os.environ.pop("FPGA_TOOLBOX_FST2VCD", None)
+        else:
+            os.environ["FPGA_TOOLBOX_FST2VCD"] = old
+
+    assert r["ok"] is True, r
+    d = r["data"]
+    assert d["converted_from"] == "fst", d
+    # `waveform` 必须指向**原始**文件（临时 VCD 已删除，指向它就是失效路径）
+    assert d["waveform"].endswith("wave.fst"), d["waveform"]
+    assert "transparently converted" in (d["conversion_note"] or ""), d
+    assert d["protocol_transactions"]["total_completed"] == 5, d["protocol_transactions"]
+
+
+def test_fst_without_converter_is_actionable_error(tmp_path) -> None:
+    """找不到转换器时必须给**可操作**错误（含环境变量名），不是一句 Unsupported。"""
+    import os
+    import shutil
+
+    from fpga_toolbox.registry import call_tool
+
+    fst = tmp_path / "wave.fst"
+    fst.write_bytes(b"fake fst binary")
+    old_env = os.environ.pop("FPGA_TOOLBOX_FST2VCD", None)
+    real_which = shutil.which
+    shutil.which = lambda c, *a, **k: (None if c in ("fst2vcd", "verilator")
+                                       else real_which(c, *a, **k))
+    try:
+        r = call_tool("diagnose_waveform", {"waveform_path": str(fst)})
+    finally:
+        shutil.which = real_which
+        if old_env is not None:
+            os.environ["FPGA_TOOLBOX_FST2VCD"] = old_env
+    assert r["ok"] is False, r
+    assert "E095" in {x["code"] for x in r["diagnostics"]}, r["diagnostics"]
+    assert "FPGA_TOOLBOX_FST2VCD" in r["error"], (
+        f"the error must name the env var that enables conversion, got {r['error']!r}")
+    assert r["data"]["converter_found"] is False, r["data"]
+
 def main() -> int:
     test_waveform_tool_registered()
     test_x_propagation_detection()
@@ -318,6 +524,11 @@ def main() -> int:
         test_reset_window_detected(_tdp)
         test_vcd_gz_streaming(_tdp)
         test_signal_slice_markdown_ascii(_tdp)
+        test_protocol_transactions_axi4_without_eda(_tdp)
+        test_protocol_transactions_apb_without_eda(_tdp)
+        test_diagnose_waveform_includes_transactions(_tdp)
+        test_fst_transparent_conversion_via_env_converter(_tdp)
+        test_fst_without_converter_is_actionable_error(_tdp)
 
         # 以下 8 个测试被定义但**从未登记进 main()** —— 意味着从未在 CI 或本地
         # 执行过。由 scripts/check_zero_eda.py 的「定义数 vs 登记数」对账发现。

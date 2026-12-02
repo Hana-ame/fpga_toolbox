@@ -118,7 +118,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 | 15 | `parse_dc_pt_qor` | `[--report-text\|--report-path] [--raw-log-text\|--raw-log-path]` | 解析 DC/PT QoR 报告，标记 K-2015.06 假成功陷阱（`E046` UID-423、`No paths.` 迷你报告） |
 | 16 | `aggregate_seed_medians` | `--runs <JSON>` | 多 seed 运行聚合为中位数，并标出偏离中位数带的 seed（< 3 seed 无统计意义） |
 | 17 | `generate_remote_run_script` | `--host --tag --local-script-name [--remote-work-dir]` | 生成 csh 安全的远端 SSH/SCP 启动脚本（`/dev/shm` 暂存 + 安全清理），拒绝 shell 注入 |
-| 18 | `diagnose_waveform` | `--waveform-path [--signals] [--max-time]` | 把 VCD 波形压缩成文本结论：首个 X/Z 传播点（信号+时刻）、恒定信号、AXI/AXIS 握手死锁窗口；零外部依赖 |
+| 18 | `diagnose_waveform` | `--waveform-path [--signals] [--max-time]` | 把波形压缩成文本结论：首个 X/Z 传播点（信号+时刻）、恒定信号、AXI/AXIS/APB/AHB 握手死锁窗口；**协议事务级摘要**（各通道完成笔数、每笔延迟、最慢通道）；**FST 透明回退**（自动找 `fst2vcd` 转换，可用 `FPGA_TOOLBOX_FST2VCD` 指定）；零外部依赖 |
 | 19 | `suggest_mutations` | `--rtl-file [--seed] [--max-per-op] [--ops] [--out-spec] [--coverage-path]` | 自动生成 `run_mutation` 可消费的变异 spec（比较/边界/逻辑/位运算符）；给 `--coverage-path` 时进入覆盖率驱动模式：只对已覆盖行产变异，未覆盖热点反馈补用例 |
 | 20 | `coverage_gate` | `--coverage-path [--min-line] [--min-toggle] [--min-branch]` | 解析 Verilator 覆盖率报告并强制最低覆盖率门禁；解析不出即失败（fail-closed，绝不隐式通过） |
 | 21 | `parse_vivado_qor` | `--utilization-text|--utilization-path [--timing-text|--timing-path]` | 解析 Vivado utilization + timing 报告为资源计数（LUT/Registers/BRAM/DSP）与时序指标（WNS/TNS/Failing Endpoints/Fmax，由 clock period+WNS 推）；至少给一份，都空则 fail-closed 拒绝（绝不隐式通过） |
