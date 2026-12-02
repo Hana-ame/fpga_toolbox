@@ -1345,6 +1345,132 @@ def test_run_formal_counterexample_multi_signal_design() -> None:
             f"b={snap['b']}. A snapshot that satisfies the invariant is useless "
             f"for debugging.")
 
+
+_YOSYS_CEX_VCD = """$comment
+    Generated from SAT problem in module \\bad (declared at bad.sv:1.1-9.10)
+$end
+$scope module \\bad $end
+$var wire 1 v0 _formal_bad.sv_7_1_CHECK $end
+$var wire 1 v1 _formal_bad.sv_7_1_EN $end
+$var wire 4 v2 \\cnt $end
+$var wire 1 v3 _0_formal_bad.sv_7_1_CHECK[0_0]_6 $end
+$var wire 1 v4 _0_formal_bad.sv_7_1_EN[0_0]_7 $end
+$var wire 4 v5 _0\\cnt[3_0] $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+#0
+0v0
+0v1
+b0000 v2
+$end
+1v3
+1v4
+b0001 v5
+#2
+1v0
+1v1
+b0001 v2
+1v3
+1v4
+b0010 v5
+#3
+1v0
+1v1
+b0010 v2
+1v3
+1v4
+b0011 v5
+#4
+1v0
+1v1
+b0011 v2
+1v3
+1v4
+b0100 v5
+#5
+1v0
+1v1
+b0100 v2
+1v3
+1v4
+b0101 v5
+#6
+0v0
+1v1
+b0101 v2
+1v3
+1v4
+b0110 v5
+#7
+0v0
+1v1
+b0110 v2
+0v3
+0v4
+b0111 v5
+"""
+
+
+def test_counterexample_vcd_parser_without_yosys() -> None:
+    """反例 VCD 解析器必须**不依赖 yosys** 就能被测到（zero-EDA 覆盖率门禁）。
+
+    真实 CI 抓到：`cex.py` 的 8 个函数在 zero-EDA job 里全未覆盖 —— 因为所有
+    反例测试都先 `shutil.which("yosys")` 提前 return，解析器一行都没跑。而
+    Layer 4 要求 100% 函数覆盖，于是 6 个 test job 全红。
+
+    根因是**测试分层不清**：`cex.py` 是纯文本解析，本身不需要 yosys；
+    需要 yosys 的只是"生成 VCD"这一步。这里用一段真实格式的 VCD 夹具直接喂
+    解析器，既覆盖了 zero-EDA 环境，也能测真实 Yosys 产不出来的边界。
+    """
+    print("coverage: cex.py 反例 VCD 解析（零 EDA 依赖）")
+    from fpga_toolbox.eda.cex import parse_counterexample_vcd
+
+    with tempfile.TemporaryDirectory() as td:
+        vcd = Path(td) / "cex.vcd"
+        vcd.write_text(_YOSYS_CEX_VCD, encoding="utf-8")
+        r = parse_counterexample_vcd(vcd)
+        assert "parse_error" not in r, r
+        # EN=1 且 CHECK=0 的首拍在 t=6（cnt 已变 5，即 assert(cnt!=5) 的违规态）
+        assert r["violation_time"] == 6, r["violation_time"]
+        assert r["snapshot_time"] == 5, (
+            f"snapshot must be the cycle BEFORE the violation; "
+            f"got {r['snapshot_time']} for violation {r['violation_time']}")
+        snap = {x["signal"]: x.get("decimal") for x in r["snapshot"]}
+        assert snap.get("cnt") == 4, (
+            f"snapshot at t=5 must show cnt=4; got {snap}")
+        # 断言名要带源码行号（Yosys 内部名尽力还原）
+        assert r["asserts"], r
+        assert any(":7" in a["name"] for a in r["asserts"]), (
+            [a["name"] for a in r["asserts"]])
+        # 常量信号不该出现在 trace 里（SAT 模型里 clk 恒为 0）
+        assert all(t["signal"] != "clk" for t in r["trace"]), (
+            [t["signal"] for t in r["trace"]])
+        assert r["interpretation"], "必须给出可读结论"
+
+        # 坏输入：不存在的路径 / 无 $var 的文本 都要返回 parse_error 而非抛异常
+        assert "parse_error" in parse_counterexample_vcd(Path(td) / "nope.vcd")
+        junk = Path(td) / "junk.vcd"
+        junk.write_text("#0\n0a\n", encoding="utf-8")
+        assert "parse_error" in parse_counterexample_vcd(junk)
+
+        # 没有 assert 信号时：violation_time 为 None，且结论文本要说清
+        noassert = Path(td) / "noassert.vcd"
+        noassert.write_text(
+            "$var wire 1 a \\x $end\n"
+            "$enddefinitions $end\n$dumpvars\n#0\n0a\n$end\n", encoding="utf-8")
+        r2 = parse_counterexample_vcd(noassert)
+        assert "parse_error" not in r2, r2
+        assert r2["violation_time"] is None, r2
+        assert "no assert" in r2["interpretation"].lower(), r2["interpretation"]
+
+        # 名字归约：三种写法都要能对上同一个基名（本次实现踩了最久的坑）
+        from fpga_toolbox.eda.cex import vcd_display_name
+        assert vcd_display_name("\\bad.\\cnt") == "cnt"
+        assert vcd_display_name("_formal_bad.sv_7_1_CHECK") == (
+            "$formal$bad.sv:7$1$CHECK")
+        assert vcd_display_name("\\plain") == "plain"
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -1383,6 +1509,7 @@ def main() -> int:
     test_lint_constraints_handles_continuations_and_comments()
     test_run_formal_counterexample_pinpoints_violating_cycle()
     test_run_formal_counterexample_multi_signal_design()
+    test_counterexample_vcd_parser_without_yosys()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
