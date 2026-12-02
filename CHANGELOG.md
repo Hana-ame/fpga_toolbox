@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **165** · [约束文件变体矩阵：一个漏报 + 一个误报](changelog/165-constraint-variant-matrix.md)
 - **164** · [RTL 变体库固化 + Yosys 错误消息可操作化](changelog/164-rtl-variant-library-and-actionable-errors.md)
 - **163** · [用 20 个 Verilog 变体探测：CDC 两个静默漏检](changelog/163-verilog-variants-cdc-blindspots.md)
 - **162** · [P2-2 深化：Quartus 默认表格排版 + OpenLane 真实字段](changelog/162-quartus-table-and-openlane-fields.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **156** · [外部代码审查 12 项缺陷：4 项 P0 全部复现并修复](changelog/156-audit-12-defects-fixed.md)
 - **155** · [P3-1：真实开源 IP 压测 —— 当场抓到 `rst_ni` 复位命名识别缺失](changelog/155-real-ip-stress-p3-1.md)
 - **154** · [CI 真实失败（仅 windows-latest）：`.py` 转换器无法直接执行（WinError 193）](changelog/154-win-py-converter-exec.md)
-- **153** · [P1-2：协议事务级摘要 + FST 透明回退](changelog/153-p1-2-protocol-txn-and-fst.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

@@ -191,6 +191,9 @@ jobs:
       - name: RTL variant matrix smoke (20 design styles x structural tools)
         run: python tests/test_rtl_variants.py
 
+      - name: XDC/SDC constraint variant matrix (21 constraint files)
+        run: python tests/test_constraint_variants.py
+
       - name: Six-layer invariant gate
         run: python scripts/verify_invariants.py --fast
 
@@ -280,6 +283,7 @@ jobs:
           python tests/test_waveform_diag.py
           python tests/test_eda_tools.py
           python tests/test_rtl_variants.py
+          python tests/test_constraint_variants.py
 
       # 零 EDA 下 Layer 3 应自动降级为 compileall，Layer 4 应把「必须 fork
       # slang 才能执行」的函数显式排除（并在输出里说明），而不是判失败。

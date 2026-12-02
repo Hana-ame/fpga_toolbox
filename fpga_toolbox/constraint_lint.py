@@ -250,16 +250,53 @@ def scan_constraint_file(
                                "and every path through it stays unconstrained.",
                 })
             else:
+                # **实测误报（约束变体探测）**：真实工程的 `-period` 极少是字面量，
+                # 几乎都写成 Tcl 变量或表达式：
+                #   set PERIOD 10.0
+                #   create_clock -period $PERIOD -name c [get_ports clk]
+                #   create_clock -period [expr 1e9/$FREQ] ...
+                # 旧实现直接 `float(period)`，对这类写法抛 ValueError -> 报
+                # E101「不是正数」。**这是误报**：Tcl 求值后它是合法正数，
+                # 工具却把一份完全正确的约束判成错误。误报比漏报更伤 ——
+                # 它会让用户学会忽略这个工具的 E101。
+                #
+                # 修法：只在能**确定**是非法数值时报错。
+                #   * 字面量能转 float   -> 按数值判定（<=0 报）
+                #   * 看起来是 Tcl 求值  -> 无法静态判定，跳过（不是「通过」，
+                #     是「不在本工具的判定范围内」）
+                #   * 其它（如 "abc"）   -> 仍报错（那是真的写错了）
+                _p_raw = period.strip("{}").strip()
+                # `$name` / `[expr ...]` 这类**明显**的 Tcl 求值：无需额外证据。
+                _is_tcl_expr = (
+                    _p_raw.startswith("$") or _p_raw.startswith("[")
+                    or _p_raw.startswith("(") or "[" in _p_raw
+                )
+                # 裸标识符（如 `-period PERIOD`）只有在**本文件确实用 set 声明过**
+                # 时才当变量。否则 `-period abc` 会被误当成变量放过 —— 那是真的
+                # 写错了，必须继续报 E101。判据收窄到有证据，而不是「长得像标识
+                # 符就放行」。
+                if not _is_tcl_expr and re.match(
+                        r"^[A-Za-z_][A-Za-z0-9_]*$", _p_raw):
+                    if re.search(r"(?m)^\s*set\s+" + re.escape(_p_raw) + r"\s",
+                                 text):
+                        _is_tcl_expr = True
                 try:
-                    pv = float(period.strip("{}"))
+                    pv = float(_p_raw)
                     if pv <= 0:
                         raise ValueError
                 except ValueError:
-                    findings.append({
-                        "severity": "ERROR", "code": "E101", "path": str(path),
-                        "message": f"create_clock -period {period!r} is not a positive "
-                                   f"number; the clock is ignored.",
-                    })
+                    if _is_tcl_expr:
+                        # Tcl 变量/表达式：静态不可判定，不计入错误（也记录统计
+                        # 供调用方知道「有 n 个周期未被静态验证」）。
+                        stats["periods_not_statically_checked"] = (
+                            stats.get("periods_not_statically_checked", 0) + 1)
+                        period = None
+                    else:
+                        findings.append({
+                            "severity": "ERROR", "code": "E101", "path": str(path),
+                            "message": (f"create_clock -period {period!r} is not a "
+                                        f"positive number; the clock is ignored."),
+                        })
             ports = _objects_of(cmd, "port")
             pins = _objects_of(cmd, "pin")
             targets = ports + pins
@@ -281,6 +318,31 @@ def scan_constraint_file(
                     "severity": "ERROR", "code": "E103", "path": str(path),
                     "message": (f"duplicate create_clock for {clk_name!r}; the later "
                                 f"definition silently overrides the earlier one."),
+                })
+            # **实测缺陷（约束变体探测）**：E103 旧实现只查「时钟**名**是否重复」，
+            # 漏掉了更常见的一类：**同一端口被两个不同名时钟约束**
+            #
+            #   create_clock -period 10 -name sys_clk  [get_ports clk]
+            #   create_clock -period 20 -name sys_clk2 [get_ports clk]   <- 静默覆盖
+            #
+            # Vivado/DC 对这种写法只警告，后一条覆盖前一条 —— 设计实际跑在 20ns
+            # 而不是工程师以为的 10ns，时序报告却"干净"。实测旧实现
+            # `x07_dup_clock` 得到 codes=[]（完全静默）。
+            #
+            # 判据用「目标对象」而非「时钟名」：同端口重复才是 VMware 意义上的
+            # 覆盖；不同端口用同名时钟（少见但合法）由上面的 name 分支管。
+            _dup_targets = [t for t in targets if t in created_objects]
+            if _dup_targets and clk_name not in created:
+                _prev_names = [n for n, v in created.items()
+                               if any(t in (v.get("targets") or []) for t in _dup_targets)]
+                findings.append({
+                    "severity": "ERROR", "code": "E103", "path": str(path),
+                    "message": (f"duplicate create_clock on target(s) {_dup_targets}; "
+                                f"already constrained by "
+                                f"{_prev_names or '(an earlier create_clock)'}. "
+                                f"The later definition silently overrides the earlier "
+                                f"one, so the design runs at a different frequency than "
+                                f"intended while the timing report still looks clean."),
                 })
             created[clk_name] = {"period": period, "targets": targets}
             for t in targets:
