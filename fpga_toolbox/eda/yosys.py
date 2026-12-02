@@ -12,7 +12,7 @@ from shlex import quote as shlex_quote
 from typing import Any, Dict, Optional
 
 from ..core.types import err_result
-from .parsers import parse_yosys_lint
+from .parsers import parse_yosys_lint, yosys_frontend_error_hint
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
 # `delivered=10,000` 会被截成 10，导致**静默错判通过**。
@@ -113,12 +113,16 @@ def tool_run_yosys_lint(
     data["yosys_returncode"] = proc.returncode
     # 合成前端报错（语法错等）也要 fail-closed —— 那是「没综合成」，不能算通过。
     if proc.returncode != 0 and res.get("ok"):
+        # 错误消息可操作性：从 log 里提取确切的 Yosys 报错行（见 parsers 的
+        # yosys_frontend_error_hint）。"see log" 对调用方没有信息量 —— 它拿不到
+        # 当时的 stderr。
+        _hint = yosys_frontend_error_hint(proc.stderr or "")
         return err_result(
             "run_yosys_lint",
-            f"Yosys exited {proc.returncode} (synthesis front-end error); see log.",
+            f"Yosys exited {proc.returncode} (synthesis front-end error).{_hint}",
             diagnostics=list(res.get("diagnostics") or []) + [{
                 "severity": "ERROR", "code": "E072", "path": "yosys.lint",
-                "message": f"Yosys exited non-zero ({proc.returncode}).",
+                "message": (f"Yosys exited non-zero ({proc.returncode})." + _hint),
             }],
             data=data,
         )

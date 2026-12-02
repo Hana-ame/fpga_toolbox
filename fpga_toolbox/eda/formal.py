@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from ..core.types import err_result, ok_result
 from .cex import parse_counterexample_vcd
+from .parsers import yosys_frontend_error_hint
 from .yosys import _safe_yosys_top
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
@@ -291,11 +292,15 @@ def tool_run_formal(
     out["data"] = data
     # 前端错误（语法/找不到 assert 模块）即便解析出 SUCCESS 也要 fail-closed
     if proc.returncode != 0 and res.get("ok"):
+        # 错误消息可操作性：把 Yosys stderr 里的确切原因（行号 + 原因）带出来，
+        # 而不是只回 "see log"（调用方拿不到 log）。三处工具共用提取逻辑。
+        _hint = yosys_frontend_error_hint(getattr(proc, "stderr", "") or "")
         return err_result(
             "run_formal",
-            f"Yosys exited {proc.returncode} (front-end error); see log.",
+            f"Yosys exited {proc.returncode} (front-end error).{_hint}",
             diagnostics=[{"severity": "ERROR", "code": "E072", "path": "formal.assert",
-                          "message": f"Yosys exited non-zero ({proc.returncode})."}],
+                          "message": (f"Yosys exited non-zero ({proc.returncode})."
+                                      + _hint)}],
             data=data,
         )
     # 通过时补一条 W064：避免「跑通了形式验证」被读成「设计已被完整证明」。

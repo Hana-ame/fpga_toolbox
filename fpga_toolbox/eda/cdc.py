@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.slang_backend import _requires_tool
 from ..core.types import err_result, ok_result
+from .parsers import yosys_frontend_error_hint
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
 # `delivered=10,000` 会被截成 10，导致**静默错判通过**。
@@ -739,11 +740,19 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
                           diagnostics=[{"severity": "ERROR", "code": "E052",
                                         "path": "cdc", "message": "yosys run timed out"}])
     if proc.returncode != 0 and "Number of cells" not in (proc.stdout or ""):
+        # **错误消息可操作性（实测缺陷）**：旧实现只回
+        # "Yosys exited 1 (front-end error)." —— 而 Yosys 的 stderr 里其实有
+        # 精确的行号和原因（`v15_func_struct.sv:3: ERROR: syntax error, ...`）。
+        # 丢弃它等于让调用方自己猜。提取逻辑三处工具共用，见
+        # `parsers.yosys_frontend_error_hint`。
+        _hint = yosys_frontend_error_hint(proc.stderr or "")
         return err_result("detect_cdc",
-                          f"Yosys exited {proc.returncode} (front-end error).",
+                          f"Yosys exited {proc.returncode} (front-end error).{_hint}",
                           diagnostics=[{"severity": "ERROR", "code": "E072",
                                         "path": "cdc",
-                                        "message": f"Yosys exited non-zero ({proc.returncode})."}])
+                                        "message": (f"Yosys exited non-zero "
+                                                    f"({proc.returncode})."
+                                                    + _hint)}])
     rtlil = (proc.stdout or "")
     domain = _parse_rtlil_dff_domains(rtlil)
     # 组合单元驱动关系：D 信号不是寄存器 Q 时用它回溯真正的跨域来源

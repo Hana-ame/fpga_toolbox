@@ -19,6 +19,46 @@ from ..core.types import err_result, ok_result
 _NUM = r"\d[\d,]*"
 
 
+def yosys_frontend_error_hint(stderr: str) -> str:
+    """从 Yosys 的 stderr 里提取**可操作**的前端错误说明。
+
+    动机（实测缺陷）：三个工具（``detect_cdc`` / ``run_formal`` /
+    ``run_yosys_lint``）在前端失败时都只回一句
+    ``"Yosys exited 1 (front-end error)."`` —— 而 Yosys 的 stderr 里其实有
+    精确的行号与原因：
+
+        v15_func_struct.sv:3: ERROR: syntax error, unexpected '{'
+
+    丢弃它等于让调用方自己去猜（重跑 yosys？看哪一行？）。实测
+    ``struct packed`` 不被 Yosys 前端支持时，用户只能看到一句无信息量的
+    "front-end error"，完全不知道是 RTL 写法问题还是文件损坏。
+
+    返回可直接拼在 error 后面的一段文字（以空格开头）；无可用信息时返回 ""。
+
+    设计取舍：
+      * 只取**第一行**错误 —— 语法错误会连锁产生一串，第一行才是根因。
+      * 路径只保留 basename：绝对路径回显既噪音大，也不利于日志聚合。
+      * 只有确认为 ``syntax error`` 时才附「该写法可能不被支持」的提示 ——
+        其它错误（如找不到模块）附这个提示反而是误导。
+    """
+    lines = [ln.strip() for ln in (stderr or "").splitlines()
+             if "ERROR" in ln or "error:" in ln]
+    if not lines:
+        return ""
+    first = lines[0]
+    if ": " in first:
+        head, rest = first.split(": ", 1)
+        first = f"{head.rsplit('/', 1)[-1]}: {rest}"
+    detail = f" Yosys said: {first}"
+    if "syntax error" in first.lower():
+        detail += (" This usually means the RTL uses a construct Yosys' Verilog "
+                   "front-end does not support (e.g. `struct packed`, some "
+                   "`interface` usages, `package` imports in older Yosys). "
+                   "Try simplifying the module or use a different tool for "
+                   "that file.")
+    return detail
+
+
 def _to_int(s: str) -> int:
     """把可能带千分位逗号的数字串转 int。"""
     return int(s.replace(",", ""))
