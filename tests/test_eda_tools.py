@@ -1754,6 +1754,146 @@ def test_detect_cdc_multibit_bus_bit_by_bit_sync() -> None:
             f"bits going to DIFFERENT destination clocks are not one bus; got "
             f"{r4['data']['multibit_bus_crossings']}")
 
+
+# 真实 Yosys 0.33 输出片段（从 .tmp_cdc/indivbit.sv 实测复制）：
+# 逐 bit 同步的多 bit 总线 —— 4 个 WIDTH 1 的 $dff，D 带 [0..3] 位选。
+_RTLIL_MULTIBIT = """module \\perbit_bus
+  wire width 4 \\src
+  wire \\s1_0
+  wire \\s1_1
+  wire \\s2_0
+  wire \\s2_1
+  cell $dff $procdff$3
+    parameter \\WIDTH 1
+    connect \\CLK \\clk_b
+    connect \\D \\src [0]
+    connect \\Q \\s1_0
+  end
+  cell $dff $procdff$4
+    parameter \\WIDTH 1
+    connect \\CLK \\clk_b
+    connect \\D \\src [1]
+    connect \\Q \\s1_1
+  end
+  cell $dff $procdff$7
+    parameter \\WIDTH 1
+    connect \\CLK \\clk_b
+    connect \\D \\s1_0
+    connect \\Q \\s2_0
+  end
+  cell $dff $procdff$8
+    parameter \\WIDTH 1
+    connect \\CLK \\clk_b
+    connect \\D \\s1_1
+    connect \\Q \\s2_1
+  end
+end
+"""
+
+# 向量整体同步：单个 WIDTH 2 的 $dff，D 指向整个向量名（安全形态）
+_RTLIL_VECTOR = """module \\vector_bus
+  wire width 2 \\src
+  wire width 2 \\s1
+  wire width 2 \\s2
+  cell $dff $procdff$5
+    parameter \\WIDTH 2
+    connect \\CLK \\clk_b
+    connect \\D \\src
+    connect \\Q \\s1
+  end
+  cell $dff $procdff$6
+    parameter \\WIDTH 2
+    connect \\CLK \\clk_b
+    connect \\D \\s1
+    connect \\Q \\s2
+  end
+end
+"""
+
+
+def test_cdc_multibit_helpers_without_yosys() -> None:
+    """P2-3 的两个辅助函数必须**不依赖 yosys** 就能被测到（zero-EDA 覆盖率门禁）。
+
+    **这条测试的由来（第二次踩同一个坑）**：`_parse_rtlil_ff_widths` 与
+    `_analyze_multibit_bus` 都是**纯文本/纯数据**函数 —— 输入是 RTLIL 字符串与
+    字典，压根不碰外部工具。但我的功能测试把整条链路挂在 `shutil.which("yosys")`
+    上，于是 zero-EDA job 里两个函数一行没跑到，Layer 4 直接红，6 个 test job 全挂。
+
+    上一轮 `cex.py` 犯过一模一样的错（changelog/147），当时我以为「把零依赖断言
+    写进测试」就够了 —— 但那条断言只检查了新模块 `vendor_qor.py`，没有检查
+    「这个模块的测试是否真的不依赖外部工具」。所以这次不只是加测试，而是**直接
+    用 RTLIL 文本夹具测辅助函数本身**。
+
+    规则应该记住：**被测函数依赖什么，测试就只需要提供什么**。RTLIL 文本是
+    字符串，不需要 yosys 来生成它 —— 从实测输出里复制一段即可。
+    """
+    print("coverage: cdc 多 bit 总线辅助函数（零 EDA 依赖）")
+    from fpga_toolbox.eda.cdc import _analyze_multibit_bus, _parse_rtlil_ff_widths
+
+    # --- 1) 解析器：位宽与位选都要正确提取 ---
+    ff = _parse_rtlil_ff_widths(_RTLIL_MULTIBIT)
+    assert "s1_0" in ff and "s1_1" in ff, sorted(ff)
+    assert ff["s1_0"]["width"] == 1, ff["s1_0"]
+    assert ff["s1_0"]["d"] == "src", (
+        f"the bit-select must be stripped from the D name so bits of the same "
+        f"vector group together; got {ff['s1_0']['d']!r}")
+    assert ff["s1_0"]["d_bit"] == 0, ff["s1_0"]
+    assert ff["s1_1"]["d_bit"] == 1, ff["s1_1"]
+    assert ff["s2_0"]["d"] == "s1_0" and ff["s2_0"]["d_bit"] is None, ff["s2_0"]
+
+    # 向量整体同步：WIDTH 2、D 无位选
+    vec = _parse_rtlil_ff_widths(_RTLIL_VECTOR)
+    assert vec["s1"]["width"] == 2, vec["s1"]
+    assert vec["s1"]["d_bit"] is None, vec["s1"]
+
+    # --- 2) 分析器：逐 bit -> 检出；向量整体 -> 不检出 ---
+    # 构造 crossing（与 tool_detect_cdc 内部结构一致：dff/source_clk/dest_clk/depth）
+    multibit_crossings = [
+        {"dff": "s1_0", "source_reg": "src", "source_clk": "clk_a",
+         "dest_clk": "clk_b", "sync_chain_depth": 1},
+        {"dff": "s1_1", "source_reg": "src", "source_clk": "clk_a",
+         "dest_clk": "clk_b", "sync_chain_depth": 1},
+        {"dff": "s2_0", "source_reg": "s1_0", "source_clk": "clk_b",
+         "dest_clk": "clk_b", "sync_chain_depth": 2},
+        {"dff": "s2_1", "source_reg": "s1_1", "source_clk": "clk_b",
+         "dest_clk": "clk_b", "sync_chain_depth": 2},
+    ]
+    buses = _analyze_multibit_bus(ff, {"src": "clk_a"}, multibit_crossings)
+    assert len(buses) == 1, buses
+    b = buses[0]
+    assert b["source_vector"] == "src", b
+    assert b["dest_clk"] == "clk_b", b
+    assert b["bits_synchronized"] == [0, 1], b
+    assert b["bit_count"] == 2, b
+    assert b["safe"] is False and b["risk"] == "HIGH", b
+    assert "gray" in b["note"].lower(), (
+        f"the note must tell the user what to do instead; got {b['note']!r}")
+
+    # 向量整体同步：width==2 且 d_bit 为 None -> 不属于逐 bit 分组 -> 不检出
+    vec_crossings = [
+        {"dff": "s1", "source_reg": "src", "source_clk": "clk_a",
+         "dest_clk": "clk_b", "sync_chain_depth": 1},
+    ]
+    assert _analyze_multibit_bus(vec, {"src": "clk_a"}, vec_crossings) == [], (
+        "a vector-wide synchronizer is the correct design and must not be flagged")
+
+    # 单个 bit 的跨域采样不是总线（>=2 才构成总线）
+    one_bit = dict(ff)
+    one_bit.pop("s1_1", None)
+    single_cross = [c for c in multibit_crossings if c["dff"] != "s1_1"]
+    assert _analyze_multibit_bus(one_bit, {"src": "clk_a"}, single_cross) == [], (
+        "a single-bit crossing is a normal synchronizer, not a bus")
+
+    # 同源向量的 bit 去往**不同**目标时钟 -> 不是同一条总线
+    split_crossings = [
+        {"dff": "s1_0", "source_reg": "src", "source_clk": "clk_a",
+         "dest_clk": "clk_b", "sync_chain_depth": 1},
+        {"dff": "s1_1", "source_reg": "src", "source_clk": "clk_a",
+         "dest_clk": "clk_c", "sync_chain_depth": 1},
+    ]
+    assert _analyze_multibit_bus(ff, {"src": "clk_a"}, split_crossings) == [], (
+        "bits going to different destination clocks are not one bus")
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -1797,6 +1937,7 @@ def main() -> int:
     test_parse_openlane_qor_gates_on_failure_not_on_parseability()
     test_vendor_qor_parsers_are_pure_text_and_zero_eda()
     test_detect_cdc_multibit_bus_bit_by_bit_sync()
+    test_cdc_multibit_helpers_without_yosys()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
