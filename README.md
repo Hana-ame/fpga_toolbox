@@ -6,6 +6,38 @@
 - **验证与防假通过护栏**：支持 APB 协议分类、SV `interface/modport` 识别与可选 `slang` AST 后端、位域契约校验（兼容 `apb-regfile-spec/v2`）、三套静态反踩坑 Lint（时钟竞争 / AXI 握手 / 静默通过）、参数化变异测试（`try/finally` 强还原 + 残留拦截）、Verilator ≥ 5.040 封装与故障注入自审计。
 - **参考靶场（`examples/axi_apb_ref/`）**：完整保留原 `agent/verilog` 的 AXI4-Lite ↔ APB 串行/并发桥、25 个 Verilator 测试套件、VIP/UVM-lite 与 `regfile_spec.json` 作为跨库集成回归基准。
 
+## 安装
+
+**运行时依赖只有 PyYAML**（EDA 工具如 yosys / verilator / slang 都是可选的，
+缺失时对应工具会透明降级并给出说明，不会静默返回空结果）。
+
+### 从 Git 仓库安装（当前推荐）
+
+包尚未发布到 PyPI，直接从仓库装：
+
+```bash
+pip install "fpga-toolbox @ git+https://github.com/Hana-ame/fpga_toolbox.git"
+```
+
+或者克隆后本地装（可编辑模式，适合要改代码的场景）：
+
+```bash
+git clone https://github.com/Hana-ame/fpga_toolbox.git
+cd fpga_toolbox
+pip install -e .
+```
+
+装好后两个入口都可用：
+
+```bash
+fpga-toolbox list              # 控制台脚本
+python3 -m fpga_toolbox list   # 等价的模块入口
+```
+
+> **不需要安装**也能用：仓库根目录下 `python3 -m fpga_toolbox <工具名>` 直接可用。
+> `pip install` 主要解决「在别的目录 / 别的项目里调用」以及 MCP 客户端配置
+> （客户端要一个稳定的 `command`，不能依赖当前工作目录）。
+
 ## 29 个原子工具一览
 
 | # | 工具 | 职责 |
@@ -133,11 +165,17 @@ Windows: `%APPDATA%\Claude\`）：
   "mcpServers": {
     "fpga-toolbox": {
       "command": "python3",
-      "args": ["-m", "fpga_toolbox", "serve-mcp"]
+      "args": ["-m", "fpga_toolbox", "serve-mcp"],
+      "cwd": "/absolute/path/to/fpga_toolbox"
     }
   }
 }
 ```
+
+> `cwd` 指向仓库根目录（或 `pip install` 的 `site-packages` 上一层已无关紧要时
+> 可省略）。MCP 客户端启动子进程时**不继承你终端的当前目录**，缺 `cwd` 且包未
+> 安装时服务会以 `No module named 'fpga_toolbox'` 立即退出，客户端侧表现为
+> 「工具列表为空」——没有任何报错提示，很容易误判成配置没生效。
 
 ### Cursor
 
@@ -148,7 +186,8 @@ Windows: `%APPDATA%\Claude\`）：
   "mcpServers": {
     "fpga-toolbox": {
       "command": "python3",
-      "args": ["-m", "fpga_toolbox", "serve-mcp"]
+      "args": ["-m", "fpga_toolbox", "serve-mcp"],
+      "cwd": "/absolute/path/to/fpga_toolbox"
     }
   }
 }

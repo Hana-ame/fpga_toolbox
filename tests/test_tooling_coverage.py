@@ -434,6 +434,136 @@ def test_visual_renderer_consistency_and_shape_validation() -> None:
         # 错误必须点名是哪个字段
         assert label.split(" ")[0] in err, (label, err[:160])
 
+def _pyproject_reduced_checks(text: str) -> None:
+    """py3.10 无 TOML 解析器时的降级校验（只覆盖两个真实踩过的 PEP 违规）。
+
+    刻意只做**全文行扫描**：这是降级路径，宁可少覆盖也不要引入会误报的
+    半吊子解析器。断言方向是「发现违规就必须报」，不会产生假绿以外的问题。
+    """
+    lines = text.splitlines()
+
+    # PEP 621: authors / contributors 条目里出现 url = 违规
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(("authors", "contributors")):
+            # 可能是单行 `authors = [{ name = "...", url = "..." }]`，
+            # 也可能是 `authors = [` 后跟多行
+            block = [stripped]
+            if stripped.endswith("["):
+                for nxt in lines[i + 1:]:
+                    block.append(nxt.strip())
+                    if nxt.strip().startswith("]"):
+                        break
+            joined = " ".join(block)
+            assert "url" not in joined, (
+                "project.authors/contributors must not contain 'url'; PEP 621 "
+                "allows only name/email. Put homepage URLs in [project.urls]."
+            )
+
+    # PEP 639: license 表达式 + License:: classifier 互斥
+    has_license_expr = any(
+        ln.strip().startswith("license =") and '"' in ln and "file" not in ln
+        for ln in lines
+    )
+    bad = [ln.strip() for ln in lines if '"License ::' in ln]
+    assert not (has_license_expr and bad), (
+        "project.license is a PEP 639 expression but classifiers still contain "
+        f"{bad}; new setuptools raises InvalidConfigError. Remove the License:: classifier."
+    )
+
+
+def test_pyproject_metadata_is_pypi_and_setuptools_valid() -> None:
+    """pyproject.toml 的元数据必须同时通过 PEP 621 与 PEP 639 校验。
+
+    这条测试来自两个**只有 CI 的 build job 才会暴露**的真实失败。
+    它们都是在补 PyPI 元数据（为 P3-2 分发做准备）时踩到的：
+
+    1. `authors = [{ name = "...", url = "..." }]`
+       -> `configuration error: project.authors[0] must not contain {'url'}`
+       PEP 621 的 authors/contributors 只允许 {name, email}；作者主页属于
+       [project.urls]。注意 setuptools 的报错发生在 `build` 的
+       `get_requires_for_build_sdist` 阶段，连 sdist 都产不出来。
+
+    2. `license = "MIT"`（PEP 639 表达式）与
+       `classifiers = ["License :: OSI Approved :: MIT License"]` 并存
+       -> `InvalidConfigError: License classifiers have been superseded by
+          license expressions ... Please remove: License :: OSI Approved :: MIT License`
+       新版 setuptools 直接**拒绝**两者共存，不是警告。
+
+    这两类都没有任何既有测试覆盖 —— 测试只 import 模块，不构建发行包。
+    本测试用标准库解析 TOML 做静态校验（不依赖 setuptools 版本，py3.10
+    没有 tomllib 时优雅跳过），把这层校验搬到所有矩阵节点上。
+    """
+    pyproject = ROOT / "pyproject.toml"
+    assert pyproject.is_file(), f"missing {pyproject}"
+    text = pyproject.read_text(encoding="utf-8")
+
+    try:
+        import tomllib  # py3.11+
+    except ImportError:  # py3.10
+        try:
+            import tomli as tomllib  # type: ignore[no-redef]
+        except ImportError:
+            # py3.10 没有 TOML 解析器。**不静默跳过** —— 「看起来通过」
+            # 正是本仓库反复在防的东西（见 check_zero_eda / check_diag_coverage）。
+            # 用一个极小的行扫描覆盖那两个真实踩过的 PEP 违规（其余字段由
+            # 5 个 py3.11+ 节点和 build job 覆盖）。
+            print("note: py3.10 without tomli — running reduced line-based subset "
+                  "(PEP 621 authors / PEP 639 license)")
+            _pyproject_reduced_checks(text)
+            return
+
+    data = tomllib.loads(text)
+    project = data["project"]
+
+    # --- 1) PEP 621: authors/contributors 只能有 name / email ---
+    for field in ("authors", "contributors"):
+        for i, entry in enumerate(project.get(field, [])):
+            extra = set(entry) - {"name", "email"}
+            assert not extra, (
+                f"project.{field}[{i}] contains unsupported keys {sorted(extra)}; "
+                f"PEP 621 allows only name/email. Put homepage-like URLs in "
+                f"[project.urls] instead (setuptools raises "
+                f"InvalidConfigError during build)."
+            )
+
+    # --- 2) PEP 639: license 表达式 与 License:: classifier 互斥 ---
+    license_expr = project.get("license")
+    if isinstance(license_expr, str):
+        bad = [c for c in project.get("classifiers", []) if c.startswith("License ::")]
+        assert not bad, (
+            f"project.license is a PEP 639 expression ({license_expr!r}) but "
+            f"classifiers still contain {bad}; new setuptools raises "
+            f"InvalidConfigError ('License classifiers have been superseded by "
+            f"license expressions'). Remove the License:: classifier."
+        )
+
+    # --- 3) 其余字段的基本形状（缺失会让 PyPI 页面空白）---
+    for key in ("name", "version", "description", "readme", "requires-python"):
+        assert project.get(key), f"project.{key} must be a non-empty string"
+    assert project.get("urls"), "project.urls must declare at least Homepage/Repository"
+
+    # --- 4) 声明的 classifier 必须真实反映包内容 ---
+    # `Typing :: Typed` 会告诉 mypy/pyright 「本包类型标注完整」。若没有
+    # py.typed 标记文件，这属于**虚假声明**（本仓库注解密度低，曾差点加上）。
+    if any(c == "Typing :: Typed" for c in project.get("classifiers", [])):
+        assert (ROOT / "fpga_toolbox" / "py.typed").is_file(), (
+            "classifier 'Typing :: Typed' requires fpga_toolbox/py.typed to be "
+            "shipped; otherwise type checkers are misled into expecting complete "
+            "annotations."
+        )
+
+    # --- 5) package-data 必须真的覆盖 _data/FEATURES.md ---
+    # mcp_resources.diagnostic_codes() 在安装态只依赖这份随包快照；
+    # 漏打包会让 MCP resource 静默返回空表（历史上踩过）。
+    pkg_data = data.get("tool", {}).get("setuptools", {}).get("package-data", {})
+    flat = [v for vals in pkg_data.values() for v in vals]
+    assert any("_data/FEATURES.md" in v for v in flat), (
+        "pyproject package-data must ship fpga_toolbox/_data/FEATURES.md, else "
+        "diagnostic_codes() returns an empty table after pip install"
+    )
+
+
 def test_verify_invariants_layer3_tolerates_missing_ruff() -> None:
     """verify_invariants Layer 3 在无 ruff 环境必须降级，而不是崩溃。
 
@@ -709,6 +839,7 @@ def main() -> int:
     test_tool_schema_descriptions_match_signature_defaults()
     test_visual_renderer_rich_project_pages_and_highlight()
     test_visual_renderer_consistency_and_shape_validation()
+    test_pyproject_metadata_is_pypi_and_setuptools_valid()
     test_verify_invariants_layer3_tolerates_missing_ruff()
     test_install_git_hook_uses_git_toplevel()
     test_bug_hunt_regressions()

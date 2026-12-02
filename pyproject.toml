@@ -11,6 +11,38 @@ requires-python = ">=3.10"
 license = "MIT"
 dependencies = ["pyyaml>=6.0"]
 
+# PyPI 元数据：缺这些字段时 pip/PyPI 页面会显示为空白，
+# 且 `uvx`/`pip install` 的搜索结果里看不出这是什么项目。
+authors = [{ name = "Hana-ame" }]
+keywords = [
+    "fpga", "verilog", "systemverilog", "verification", "eda",
+    "lint", "cdc", "formal-verification", "mutation-testing",
+    "altera", "quartus", "yosys", "verilator", "openlane",
+    "mcp", "ai-agent", "llm-tooling",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/Hana-ame/fpga_toolbox"
+Documentation = "https://github.com/Hana-ame/fpga_toolbox/blob/main/docs/USER_MANUAL.md"
+Repository = "https://github.com/Hana-ame/fpga_toolbox"
+Issues = "https://github.com/Hana-ame/fpga_toolbox/issues"
+Changelog = "https://github.com/Hana-ame/fpga_toolbox/blob/main/CHANGELOG.md"
+Author = "https://github.com/Hana-ame"
+
 [project.optional-dependencies]
 # pytest 是测试的**实际**运行器：tests/ 下全是顶层 `def test_*()` 函数（配合
 # `python tests/x.py` 自己调 main()），不是 unittest.TestCase —— 因此
