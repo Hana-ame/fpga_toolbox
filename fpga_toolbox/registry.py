@@ -306,6 +306,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "top": {"type": "string", "description": "Optional top module name; if omitted Yosys auto-infers it."},
                 "timeout": {"type": "integer", "description": "Seconds before the formal run is treated as timed out (default 180)."},
                 "depth": {"type": "integer", "description": "Number of cycles to unroll (bounded model check depth, default 20). Guards against false negatives: a property that first fails after this many cycles is NOT detected. Increase it to cover a full counter rollover or long handshake sequences."},
+                "dump_cex": {"type": "boolean", "description": "When an assertion is falsified, dump the SAT counterexample model as a VCD and parse it into data.counterexample: the first violating cycle, the register snapshot one cycle BEFORE that edge (the state that actually produced the failure), per-assertion timelines, and a trace of non-constant signals. Default true; set false to skip the extra work."},
             },
             "required": ["rtl_file"],
             "additionalProperties": False

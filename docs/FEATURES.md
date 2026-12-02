@@ -773,6 +773,21 @@ unconstrained、WNS/TNS 全为 0，看起来完美。本工具只查**语法合�
 | `E080` | `run_formal`：断言被证伪（Yosys 日志 `model found: FAIL`）。**注意 Yosys 此时退出码仍为 0**，所以必须从日志判定，不能看 returncode |
 | `E081` | `run_formal`：无法判定证明结果（日志既无 SUCCESS 也无 FAIL），或 RTL 里**没有任何 assert**（Yosys 对零断言也打印 SUCCESS = 空洞真）。验证了 0 条性质不是通过 |
 
+**反例闭环（P1-1）**：断言被证伪时，`run_formal` 用 `sat -dump_vcd` 导出 SAT
+模型并解析成 `data.counterexample`：
+
+| 字段 | 含义 |
+|---|---|
+| `violation_time` | assert 首次求值为假的那一拍（`EN=1` 且 `CHECK=0`） |
+| `snapshot_time` | 违规拍的**前一拍** —— 时钟沿断言采样沿之前的值，取违规拍本身会看到更新后的值 |
+| `snapshot` | 该拍的全体寄存器取值，向量附 `decimal` |
+| `asserts` | 每条断言的 `$formal$<file>:<line>$<col>` 名与首个违规时刻 |
+| `trace` | 翻转过（非常量）的信号时间线，常量信号已过滤 |
+
+实现细节（含踩过的坑）：`-dump_vcd` 必须配 `-show-all`，否则 VCD 里只有 `#0`
+和 `#1` 两拍、时间线被截断。信号极性是 `CHECK=1 表示断言成立`（0 才违规），
+最初按相反理解写，把每个通过的拍都报成违规。
+
 ---
 
 ## 5. 三种调用方式

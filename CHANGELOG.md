@@ -1040,6 +1040,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **146** · [P1-1 反例闭环：`run_formal` 证伪时给出「首个违规拍 + 前一拍寄存器快照」](changelog/146-formal-counterexample-loop.md)
 - **145** · [新增第 27 个工具 `lint_constraints`：XDC/SDC 约束防静默通过 lint（P1-3）](changelog/145-lint-constraints.md)
 - **144** · [P0 路线图落地：slang CST 接通 / eda_campaign 拆分 / 文档漂移门禁](changelog/144-p0-roadmap.md)
 - **143** · [CI 首次真实运行暴露的问题全集（12 个）](changelog/143-ci-first-real-run-issues.md)
@@ -1051,6 +1052,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **137** · [功能增强 · 桥接组合全覆盖（SUPPORTED_BRIDGES 声明 = 实现）](changelog/137-bridge-combos-complete.md)
 - **136** · [功能增强 · Agent 友好的波形诊断工具 `diagnose_waveform`（工具 17 → 18）](changelog/136-waveform-diagnostic-tool.md)
 - **135** · [重构 + 功能增强 · 拆分 `protocol_tb_emitter.py` 并支持桥接 DUT 联合 TB](changelog/135-emitter-split-and-bridge-tb.md)
-- **134** · [功能增强 · Agent 控制面打通 + MCP 生产化 + v0.6.0](changelog/134-agent-control-plane-and-v0.6.0.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

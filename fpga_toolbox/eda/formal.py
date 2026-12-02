@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import re
 from shlex import quote as shlex_quote
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..core.slang_backend import _requires_tool
 from ..core.types import err_result, ok_result
+from .cex import parse_counterexample_vcd
 from .yosys import _safe_yosys_top
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
@@ -109,6 +110,7 @@ def tool_run_formal(
     top: str = "",
     timeout: int = 180,
     depth: int = 20,
+    dump_cex: bool = True,
 ) -> Dict[str, Any]:
     """对含 SVA ``assert`` 的 RTL 跑 Yosys **有界**形式验证（bounded model check）。
 
@@ -146,6 +148,7 @@ def tool_run_formal(
     「没有断言可证」不等于「设计正确」。
     """
     import shutil as _sh
+    import tempfile as _tempfile
     from pathlib import Path as _P
 
     if _sh.which("yosys") is None:
@@ -224,9 +227,16 @@ def tool_run_formal(
         top_arg = f"hierarchy -top {safe_top}; prep; flatten;"
     else:
         top_arg = "hierarchy -auto-top; prep; flatten;"
+    # 反例导出（P1-1）：`-dump_vcd <path>` 让 Yosys 在证伪时把 SAT 模型写成 VCD。
+    # **`-show-all` 不能省** —— 实测不加它时 VCD 里只有 #0 和 #1 两拍，整条反例
+    # 时间线被截断（信息量还不如不给）。这是实现本功能时实际踩到的坑。
+    _cex_dir = _tempfile.mkdtemp(prefix="fpga_cex_")
+    _cex_path = _P(_cex_dir) / "counterexample.vcd"
+    _sat_cmd = f"sat -seq {depth} -set-init-zero -prove-asserts"
+    if dump_cex:
+        _sat_cmd += f" -dump_vcd {shlex_quote(str(_cex_path))} -show-all"
     script = (f"read_verilog -formal -sv {shlex_quote(str(p))}; "
-              f"{top_arg} async2sync; "
-              f"sat -seq {depth} -set-init-zero -prove-asserts")
+              f"{top_arg} async2sync; {_sat_cmd}")
 
     import subprocess
     try:
@@ -235,6 +245,7 @@ def tool_run_formal(
             capture_output=True, text=True, timeout=timeout, check=False,
         )
     except subprocess.TimeoutExpired:
+        _sh.rmtree(_cex_dir, ignore_errors=True)
         return err_result(
             "run_formal",
             f"Formal proof timed out after {timeout}s.",
@@ -247,6 +258,27 @@ def tool_run_formal(
     data = res.get("data") or {}
     data["yosys_returncode"] = proc.returncode
     data["rtl_file"] = str(p.resolve())
+
+    # ---- 反例闭环（P1-1）：证伪时把 SAT 模型解成「首个违规拍」快照 ----
+    # 这是 run_formal 与 diagnose_waveform 之间的桥：过去用户拿到 E080 只知
+    # 「有反例」却要自己再跑一遍 Yosys 找波形；现在直接把违规拍和进入该拍前的
+    # 信号取值给出，可读性从「一行 ERROR」变成「哪一拍、哪些信号是什么值」。
+    _cex: Optional[Dict[str, Any]] = None
+    if dump_cex and _cex_path.is_file() and _cex_path.stat().st_size > 0:
+        _cex = parse_counterexample_vcd(_cex_path)
+        _cex["vcd_path"] = None  # 临时目录已删，不返回失效路径
+        data["counterexample"] = _cex
+        _vt = _cex.get("violation_time")
+        if _vt is not None and res.get("ok") is False:
+            # 把违规拍写进 E080 的消息里，让「只看 diagnostics 的调用方」
+            # 也能立刻知道是哪一拍炸的。
+            for _d in res.get("diagnostics") or []:
+                if _d.get("code") == "E080":
+                    _d["message"] += (f" First violation at cycle t={_vt}; "
+                                      f"counterexample snapshot attached under "
+                                      f"data.counterexample.")
+    # 反例是辅助信息，用完即删（临时 VCD 可能很大，且路径随后失效）
+    _sh.rmtree(_cex_dir, ignore_errors=True)
     if top:
         data["top"] = top
     # 明确标注「有界」：结论只在最初 depth 个周期内成立，不是全时序证明。

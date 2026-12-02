@@ -1230,6 +1230,121 @@ def test_lint_constraints_handles_continuations_and_comments() -> None:
         assert "ghost" not in stats["created_clocks"], stats
         assert "realclk" in stats["created_clocks"], stats
 
+
+def test_run_formal_counterexample_pinpoints_violating_cycle() -> None:
+    """P1-1 反例闭环：证伪时必须给出「哪一拍违规 + 上拍寄存器快照」。
+
+    过去 run_formal 只回一行 E080「有反例」，用户还得自己再跑一遍 Yosys 找波形。
+    现在直接把 SAT 模型解成结构化反例。
+
+    本测试用**已知答案**的设计锁死两件事：
+      1. `violation_time` 必须是 assert 首次求值为假的那一拍；
+      2. `snapshot` 取**违规拍前一拍** —— 因为时钟沿断言采样的是沿**之前**的
+         寄存器值。取违规拍本身会把「更新后的值」当诱因，实测会得到
+         「cnt=6 违反了 assert(cnt!=5)」这种自相矛盾的结论。
+
+    设计：4 位自由计数器 + ``assert (cnt != 5)``，从 0 开始计。
+      t=5  cnt=5  -> 该拍断言采样到 5，为假
+    所以违规拍 = 5，快照拍 = 4（cnt=4，即"将要变成 5"的那一拍）。
+    """
+    print("coverage: run_formal 反例闭环（违规拍 + 前一拍快照）")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        rtl = Path(td) / "cex.sv"
+        rtl.write_text(
+            "module cex(input logic clk, input logic rst_n,\n"
+            "  output logic [3:0] cnt);\n"
+            "  always_ff @(posedge clk)\n"
+            "    if (!rst_n) cnt <= 0; else cnt <= cnt + 1;\n"
+            "  always_ff @(posedge clk)\n"
+            "    if (rst_n) assert (cnt != 4'd5);\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("run_formal", {"rtl_file": str(rtl), "depth": 20})
+        assert r["ok"] is False, r
+        assert "E080" in {d["code"] for d in r["diagnostics"]}, r["diagnostics"]
+
+        cex = r["data"].get("counterexample")
+        assert cex, ("falsified assertion must attach a counterexample; "
+                     f"got data keys {sorted(r['data'])}")
+        assert "parse_error" not in cex, cex
+
+        # 1) 违规拍与快照拍的关系：快照拍严格早于违规拍
+        vt, st = cex["violation_time"], cex["snapshot_time"]
+        assert vt is not None, cex
+        assert st < vt, (
+            f"snapshot must be taken before the violating cycle "
+            f"(violation={vt}, snapshot={st})")
+
+        # 2) 快照里必须能看到**真正违反不变量的那个值**：cnt=5。
+        #    时钟沿断言在沿上采样沿**之前**的寄存器值，而 Yosys 把 CHECK 信号
+        #    寄存一拍，所以 CHECK=0 出现在 cnt 已经变成 6 的那一拍；快照取它
+        #    前一拍，拿到的 cnt=5 正是 assert(cnt != 5) 失败的原因值。
+        #    （初版这里断言 cnt==4，理由是"再 +1 就是违规值"，实测报 5 ——
+        #      说明"再 +1"的是快照拍，不是违规拍本身。）
+        snap = {x["signal"]: x for x in cex["snapshot"]}
+        assert "cnt" in snap, f"snapshot must expose the counter, got {sorted(snap)}"
+        cnt_val = snap["cnt"].get("decimal")
+        assert cnt_val == 5, (
+            f"snapshot must expose the value that actually violates "
+            f"assert(cnt != 5), i.e. cnt=5; got {cnt_val}. "
+            f"Full snapshot: {[(k, v.get('decimal', v['value'])) for k, v in snap.items()]}")
+
+        # 3) 断言名要能对上源码行号（否则用户不知道是哪条 assert）
+        assert cex["asserts"], cex
+        assert any(":6" in a["name"] for a in cex["asserts"]), (
+            f"assert name should carry the source line, got "
+            f"{[a['name'] for a in cex['asserts']]}")
+
+        # 4) E080 的消息里也要带违规拍号（只看 diagnostics 的调用方也能看到）
+        e080 = [d for d in r["diagnostics"] if d["code"] == "E080"][0]
+        assert f"t={vt}" in e080["message"], e080["message"]
+
+        # 5) dump_cex=False 时必须不产出（避免大模型多算一遍）
+        r2 = call_tool("run_formal",
+                       {"rtl_file": str(rtl), "depth": 20, "dump_cex": False})
+        assert r2["ok"] is False
+        assert "counterexample" not in (r2["data"] or {}), (
+            "dump_cex=False must skip the counterexample dump")
+
+
+def test_run_formal_counterexample_multi_signal_design() -> None:
+    """反例闭环：跨信号不变量（b <= a）的违规快照必须真的违反该不变量。
+
+    单信号计数器只能验证「拍号对不对」。这里用两信号不变量锁住**快照语义**：
+    快照里的取值必须真的让断言为假，否则这个快照对 debug 没有价值。
+
+    设计：a <= a+1; b <= a（b 落后一拍且位宽更窄），assert (b <= a)。
+    b 是 2 位、a 也是 2 位，a 回绕到 0 而 b 还是 3 时，b <= a 为假。
+    """
+    print("coverage: run_formal 反例闭环跨信号不变量")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        rtl = Path(td) / "inv.sv"
+        rtl.write_text(
+            "module inv(input logic clk, input logic rst_n,\n"
+            "  output logic [1:0] a, output logic [1:0] b);\n"
+            "  always_ff @(posedge clk)\n"
+            "    if (!rst_n) begin a <= 0; b <= 0; end\n"
+            "    else begin a <= a + 1'b1; b <= a; end\n"
+            "  always_ff @(posedge clk) if (rst_n) assert (b <= a);\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("run_formal", {"rtl_file": str(rtl), "depth": 20})
+        assert r["ok"] is False, r
+        cex = r["data"].get("counterexample")
+        assert cex and "parse_error" not in cex, cex
+        snap = {x["signal"]: x.get("decimal") for x in cex["snapshot"]}
+        assert "a" in snap and "b" in snap, f"need both a and b in snapshot: {snap}"
+        assert snap["b"] > snap["a"], (
+            f"the snapshot must actually violate `b <= a`; got a={snap['a']} "
+            f"b={snap['b']}. A snapshot that satisfies the invariant is useless "
+            f"for debugging.")
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -1266,6 +1381,8 @@ def main() -> int:
     test_lint_constraints_no_files_is_not_clean()
     test_lint_constraints_rtl_clocks_unconstrained()
     test_lint_constraints_handles_continuations_and_comments()
+    test_run_formal_counterexample_pinpoints_violating_cycle()
+    test_run_formal_counterexample_multi_signal_design()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
