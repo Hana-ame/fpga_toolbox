@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **161** · [MCP P2：协作式取消 + progressToken 归属修正](changelog/161-mcp-cancel-and-progress-token.md)
 - **160** · [PyPI 元数据补齐 + 打包配置门禁（P3-2 可逆部分）](changelog/160-pypi-metadata-and-packaging-gate.md)
 - **159** · [补上「诊断码可达性」门禁：13 个码从未被任何测试触达](changelog/159-diag-code-reachability-gate.md)
 - **158** · [补上「Layer 4 分母完整性」检查：4 个纯函数被误标 `@_requires_tool`](changelog/158-layer4-denominator-integrity.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **152** · [P2-3 收尾：`detect_cdc` 识别异步复位跨时钟域（E094 / W116）](changelog/152-cdc-reset-synchronizer.md)
 - **151** · [把「隐藏 EDA 工具跑测试」做成门禁：`scripts/check_zero_eda.py`](changelog/151-zero-eda-preflight-gate.md)
 - **150** · [CI 真实失败（第二次同类）：P2-3 的辅助函数在 zero-EDA job 打红 Layer 4](changelog/150-again-tests-depended-on-yosys.md)
-- **149** · [P2-3：`detect_cdc` 识别逐 bit 同步的多 bit 总线（E093）](changelog/149-cdc-multibit-bus.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

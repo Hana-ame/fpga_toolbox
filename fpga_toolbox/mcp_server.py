@@ -34,13 +34,13 @@ MCP 是 Agent 客户端（Claude Desktop / IDE 插件 / 自研 agent）连接工
 from __future__ import annotations
 
 import io
-import itertools
 import json
 import sys
 import threading
-from typing import Any, Callable, Dict, List, Optional, TextIO
+from typing import Any, Callable, Dict, List, Optional, TextIO, Union
 
 from . import __version__ as _pkg_version
+from .core.types import err_result
 from .mcp_resources import (
     get_prompt,
     list_prompts,
@@ -86,6 +86,18 @@ def _error(msg_id: Any, code: int, message: str, data: Any = None) -> Dict[str, 
     return {"jsonrpc": "2.0", "id": msg_id, "error": err}
 
 
+class _Cancelled(BaseException):
+    """协作式取消信号。
+
+    刻意继承 **BaseException 而不是 Exception**：`run_mutation` 的进度回调用
+    ``except Exception: pass`` 包着（"回调失败不能杀死变异测试" 是合理设计），
+    若取消信号是 Exception 子类就会被那个裸 `pass` **静默吞掉** —— 取消请求
+    发出去、工具继续跑完，用户看到的是「点了取消但没用」。
+    BaseException 让 `except Exception` 接不住，只有我们自己的 handler 处理。
+    （与 KeyboardInterrupt 同理，这类「必须向上传播」的信号不该被业务兜底吃掉。）
+    """
+
+
 class McpServer:
     """JSON-RPC 2.0 请求处理器（与传输方式解耦，便于单测直接喂字典）。"""
 
@@ -103,14 +115,88 @@ class McpServer:
         # 成 real_stdout 存下，finally 再写回 —— 跨请求串流甚至永久破坏
         # sys.stdout（实测两线程并发时后线程看到的是前者的 StringIO）。
         self._stdout_lock = threading.Lock()
-        # 每个 tools/call 分配一个唯一 progressToken（MCP 规范：客户端据此关联进度帧）。
-        self._call_seq = itertools.count(1)
+        # MCP 取消：`notifications/cancelled{requestId}` 与**另一次传输层写入**
+        # 竞争 —— HTTP 下每个 POST 一个线程，cancel 可能在工具执行中任意时刻到达。
+        # 用 requestId -> Event 的登记表，工具侧在每个可中断点轮询。
+        #
+        # 为什么用 Event 而不是直接杀线程：Python 没有安全的线程终止（`_thread.
+        # _interrupt_main` 只作用于主线程）。协作式取消是唯一不破坏 finally
+        # 还原逻辑的方式 —— 而 run_mutation/run_sim 的 finally 恰好是「必须执行
+        # 完」的关键路径（漏执行会留下被改写的 RTL）。
+        self._cancelled: Dict[Any, threading.Event] = {}
+        self._cancel_lock = threading.Lock()
 
-    def _make_progress_cb(self, token: str) -> Callable[[int, int, str], None]:
+    # -- 取消 -----------------------------------------------------------
+    def _begin_call(self, request_id: Any) -> Optional[threading.Event]:
+        """为一次 tools/call 登记取消标志。requestId 缺失时返回 None（不可取消）。"""
+        if request_id is None:
+            return None
+        ev = threading.Event()
+        with self._cancel_lock:
+            self._cancelled[request_id] = ev
+        return ev
+
+    def _end_call(self, request_id: Any) -> None:
+        """注销取消标志。
+
+        **必须**在工具结束时调用，否则登记表会随会话无限增长（HTTP 长跑场景下
+        是内存泄漏），且同名 requestId 复用时旧标志会立刻让新请求「已被取消」。
+        """
+        if request_id is None:
+            return
+        with self._cancel_lock:
+            self._cancelled.pop(request_id, None)
+
+    def _cancel(self, request_id: Any) -> bool:
+        """处理 `notifications/cancelled`。返回是否命中一个正在执行的请求。"""
+        with self._cancel_lock:
+            ev = self._cancelled.get(request_id)
+        if ev is None:
+            # 规范允许 cancel 送达时请求已完成 —— 这不是错误，静默忽略。
+            return False
+        ev.set()
+        return True
+
+    @staticmethod
+    def _check_cancel(ev: Optional[threading.Event]) -> None:
+        """可中断点：已取消就抛 ``_Cancelled``（由 registry 转成错误结果）。"""
+        if ev is not None and ev.is_set():
+            raise _Cancelled()
+
+    @staticmethod
+    def _client_progress_token(params: Dict[str, Any]) -> Optional[Union[str, int]]:
+        """取客户端在 ``params._meta.progressToken`` 声明的进度令牌。
+
+        MCP 规范把 progressToken 定义为**客户端提供**的关联值（可以是 string
+        或 integer），server 必须在通知里原样回显。规范同时允许客户端不提供，
+        此时 server 不需要（也不应该）发进度帧。
+
+        返回 None 表示客户端没有登记进度 —— 调用方据此**跳过**进度回调，
+        而不是自己编一个 token 发出去（那会让通知被客户端静默丢弃）。
+        """
+        meta = params.get("_meta")
+        if not isinstance(meta, dict):
+            return None
+        tok = meta.get("progressToken")
+        # 规范允许 string 或 integer；其它类型视为客户端给了非法值，
+        # 按「未登记进度」处理（不阻断工具执行 —— 进度是可选能力）。
+        if isinstance(tok, bool):      # bool 是 int 子类，需先排除
+            return None
+        if isinstance(tok, (str, int)):
+            return tok
+        return None
+
+    def _make_progress_cb(self, token: Union[str, int]) -> Callable[[int, int, str], None]:
         """把 run_mutation/run_sim 的 ``_progress(done, total, current_id)`` 回调
         转成 MCP ``notifications/progress`` 帧，经 self.emit 直接下发。
 
         MCP 规范：进度帧是**通知**（无 id），带 progressToken + progress + total。
+
+        ``token`` 必须来自**客户端**的 ``params._meta.progressToken``，不能由
+        server 自己编造 —— 客户端按这个值把通知关联到自己发出的那个请求，收到
+        未知 token 的通知会**直接丢弃**（不报错）。旧实现用
+        ``f"{name}-{seq}"`` 自造 token，导致所有进度帧都静默无效：日志里看起来
+        一直在发，客户端一个也收不到。
         """
         def _cb(done: int, total: int, current: str) -> None:
             emit = self.emit
@@ -177,12 +263,19 @@ class McpServer:
         if not has_id:
             if method == "notifications/initialized":
                 self.initialized = True
+            elif method == "notifications/cancelled":
+                # MCP 规范定义的取消通知：params.requestId 指向要取消的请求，
+                # 可带 params.reason（仅供日志）。本 server **不回应**它（通知
+                # 无 id），只设置对应请求的取消标志；被取消的 tools/call 最终
+                # 返回一个 isError 结果（而不是消失 —— 客户端仍在等那次响应）。
+                rid = params.get("requestId")
+                self._cancel(rid)
             elif method == "exit":
                 self.should_exit = True
             return None
 
         try:
-            result = self._dispatch(method, params)
+            result = self._dispatch(method, params, msg.get("id"))
         except _RpcError as exc:
             return _error(msg.get("id"), exc.code, exc.message, exc.data)
         except Exception as exc:  # noqa: BLE001 - 兜底，绝不让一条请求杀死 server
@@ -192,7 +285,8 @@ class McpServer:
             return None
         return _result(msg.get("id"), result)
 
-    def _dispatch(self, method: str, params: Dict[str, Any]) -> Any:
+    def _dispatch(self, method: str, params: Dict[str, Any],
+                  request_id: Any = None) -> Any:
         if method == "initialize":
             req_ver = params.get("protocolVersion")
             ver = req_ver if req_ver in PROTOCOL_VERSIONS else LATEST_PROTOCOL
@@ -213,7 +307,7 @@ class McpServer:
         if method == "tools/list":
             return {"tools": list_tool_schemas()}
         if method == "tools/call":
-            return self._call_tool(params)
+            return self._call_tool(params, request_id)
         if method == "shutdown":
             self.should_exit = True
             return {}
@@ -256,7 +350,8 @@ class McpServer:
                     {"available": [p["name"] for p in list_prompts()]}) from None
         raise _RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
 
-    def _call_tool(self, params: Dict[str, Any]) -> Dict[str, Any]:
+    def _call_tool(self, params: Dict[str, Any],
+                   request_id: Any = None) -> Dict[str, Any]:
         name = params.get("name")
         if not isinstance(name, str) or not name:
             raise _RpcError(INVALID_PARAMS, "'tools/call' requires a string 'name'")
@@ -292,23 +387,58 @@ class McpServer:
         real_stdout = sys.stdout
         trap = io.StringIO()
         result: Dict[str, Any]
-        token = f"{name}-{next(self._call_seq)}"
-        cb = self._make_progress_cb(token) if self.emit is not None else None
+        # progressToken 的归属（MCP 规范）：**客户端**在 `params._meta.progressToken`
+        # 提供，server 原样回显在 notifications/progress 里。客户端没提供就不该发
+        # 进度帧 —— 规范里这些通知只有在客户端登记了 token 时才有意义。
+        token = self._client_progress_token(params)
+        # 取消登记：requestId 必须非空才能被 notifications/cancelled 指向。
+        cancel_ev = self._begin_call(request_id)
+        _progress_cb = (self._make_progress_cb(token)
+                        if self.emit is not None and token is not None else None)
+
+        def cb(done: int, total: int, current: str) -> None:
+            """进度回调兼**取消检查点**。
+
+            为什么挂在进度回调上：这是长任务里唯一由工具自己按变异/用例节奏
+            主动调用、且能安全抛出（工具侧有 finally 保证 RTL 还原）的钩子。
+            工具不保证每步都调它，但 run_mutation / run_sim 都是逐用例调用的，
+            粒度足够（一个用例结束后才取消，不会打断写完一半的文件）。
+            """
+            self._check_cancel(cancel_ev)
+            if _progress_cb is not None:
+                _progress_cb(done, total, current)
+
         call_args = dict(raw_args)
-        if cb is not None:
+        # 两种情况都需要把 cb 传下去：
+        #   * 客户端登记了 progressToken -> 发进度帧
+        #   * 已登记取消 -> 需要一个检查点（即使不发进度）
+        if _progress_cb is not None or cancel_ev is not None:
             call_args["_progress"] = cb
         # **代码审查 F-06（P1）**：旧实现手写 `acquire()` / `release()`，而
         # `acquire()` 与 `try:` 之间的 `real_stdout = sys.stdout` / `io.StringIO()`
         # 若抛异常，锁**永不释放** -> 整个 MCP server 永久死锁。
         # `with` 保证任何路径都释放（KeyboardInterrupt 也算）。
         # 注意 `with` 同样覆盖 stdout 的保存/恢复窗口，语义与旧实现一致。
+        cancelled = False
         with self._stdout_lock:
             try:
                 sys.stdout = trap
                 result = call_tool(name, call_args)
+            except _Cancelled:
+                # 工具在可中断点发现取消：回到协议层要**正常回一个结果**，
+                # 而不是让这次 tools/call 没有响应（客户端还在等）。
+                cancelled = True
+                result = err_result(
+                    name,
+                    "Cancelled: the request was cancelled by the client "
+                    "(notifications/cancelled). Any partially produced output "
+                    "was left in place; rerun with the same arguments to retry.",
+                )
             finally:
                 sys.stdout = real_stdout
                 leaked = trap.getvalue()
+                # 注销必须在 finally：异常路径漏注销会让登记表无限增长
+                self._end_call(request_id)
 
         ok = bool(result.get("ok"))
         # 把完整 ToolResult 信封序列化进 text content：agent 需要看到
@@ -322,6 +452,10 @@ class McpServer:
             # 两个出口内容必须一致 —— 只给一个会让部分客户端拿到空结构。
             "structuredContent": result,
         }
+        if cancelled:
+            # 顶层标记让客户端**结构化**地判断「这次是取消，不是工具失败」。
+            # 只放在 error 字符串里会迫使调用方做文本匹配（脆弱且易漏）。
+            out["_cancelled"] = True
         if leaked:
             out["_stdout_leak"] = leaked[:2000]
         return out

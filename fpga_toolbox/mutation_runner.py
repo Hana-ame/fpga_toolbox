@@ -507,85 +507,93 @@ def tool_run_mutation(
             journal_path.write_text('{"mutations": [' + ids + ']}', encoding="utf-8")
         except OSError:
             journal_path = None
-        for m in mutations:
-            # 越界防护：拒绝绝对路径 / ".." / 指向外部的符号链接（见 _resolve_mutation_target）
-            fp = _resolve_mutation_target(wd, m["file"])
-            if fp is None:
-                results.append({
-                    "id": m["id"], "status": "ERROR",
-                    "detail": (f"Refusing to mutate '{m['file']}': mutation target must be a "
-                               f"relative path inside the working directory ({wd_resolved})."),
-                })
-                continue
-            if not fp.is_file():
-                results.append({"id": m["id"], "status": "ERROR", "detail": f"Missing file {m['file']}"})
-                continue
-            # 变异目标按**字节**读写，而不是 text。
-            # 原因（实测）：RTL 可能是 GBK/Shift-JIS/latin-1 编码（注释里 0xE9 等字节）。
-            # 若用 read_text(utf-8)：非 UTF-8 文件直接抛 UnicodeDecodeError 冒泡。
-            # 若退而用 errors="replace"：非法字节变 U+FFFD，而下面 finally 的
-            # write_text(original, utf-8) 会把**含 U+FFFD 的文本写回**——实测 latin-1
-            # RTL 的 2 个 0xe9 全部丢失、字节不再一致，RTL 被 try/finally 强还原
-            # **永久破坏**（这正是变异测试最不能接受的：测完把被测代码改坏了）。
-            # 按字节读写则 old/new 编成 UTF-8 字节去匹配，非 ASCII 字节原样保留。
-            original_bytes = fp.read_bytes()
-            old_b = m["old"].encode("utf-8")
-            new_b = m["new"].encode("utf-8")
-            # 空 old 不是"匹配到所有位置"，而是 spec 本身写错了：b"" in bytes 恒真，
-            # replace(b"", new, 1) 把 new 插到文件**开头**（实测），变异于是"成功"，
-            # 看起来像一次合法变异。这种变异没有任何语义，却会进入分母影响得分。
-            # 明确拒绝，而不是静默按"插入到开头"执行。
-            if not old_b:
-                results.append({
-                    "id": m["id"], "status": "ERROR",
-                    "detail": "Mutation 'old' is empty: an empty search pattern matches "
-                              "anywhere and would insert 'new' at offset 0, which is not "
-                              "a meaningful mutation. Give the exact source text to replace.",
-                })
-                continue
-            if old_b not in original_bytes:
-                results.append({"id": m["id"], "status": "SKIP_UNMATCHED", "detail": "Pattern 'old' not found."})
-                continue
-            mutated_bytes = original_bytes.replace(old_b, new_b, 1)
-            try:
-                fp.write_bytes(mutated_bytes)
-                proc = subprocess.run(
-                    test_cmd, cwd=str(wd), capture_output=True, text=True,
-                    encoding="utf-8", errors="replace",
-                    timeout=timeout_sec, check=False)
-                if proc.returncode != 0:
-                    killed += 1
-                    results.append({"id": m["id"], "status": "KILLED", "returncode": proc.returncode, "desc": m["desc"]})
-                else:
-                    results.append({"id": m["id"], "status": "SURVIVED", "returncode": 0, "desc": m["desc"]})
-            except subprocess.TimeoutExpired:
-                killed += 1
-                results.append({"id": m["id"], "status": "KILLED_TIMEOUT", "desc": m["desc"]})
-            except OSError as exc:
-                # 命令在 baseline 时还在、到某个变异时消失（被删/权限变了）——
-                # 这不是 KILLED（没测到任何东西），标 ERROR 并排除出分母。
-                results.append({"id": m["id"], "status": "ERROR",
-                                "detail": f"test_cmd could not be executed: {exc}", "desc": m["desc"]})
-            finally:
-                fp.write_bytes(original_bytes)
-
-            # 进度汇报：每个变异跑完（无论 KILLED/SURVIVED/ERROR/SKIP）都回调一次，
-            # 让长任务（几十上百个变异、每个 subprocess timeout 可能到几十秒）能给
-            # MCP 客户端发 notifications/progress，避免误判超时。回调异常绝不影响主流程。
-            if _progress is not None:
-                done += 1
+        try:
+            for m in mutations:
+                # 越界防护：拒绝绝对路径 / ".." / 指向外部的符号链接（见 _resolve_mutation_target）
+                fp = _resolve_mutation_target(wd, m["file"])
+                if fp is None:
+                    results.append({
+                        "id": m["id"], "status": "ERROR",
+                        "detail": (f"Refusing to mutate '{m['file']}': mutation target must be a "
+                                   f"relative path inside the working directory ({wd_resolved})."),
+                    })
+                    continue
+                if not fp.is_file():
+                    results.append({"id": m["id"], "status": "ERROR", "detail": f"Missing file {m['file']}"})
+                    continue
+                # 变异目标按**字节**读写，而不是 text。
+                # 原因（实测）：RTL 可能是 GBK/Shift-JIS/latin-1 编码（注释里 0xE9 等字节）。
+                # 若用 read_text(utf-8)：非 UTF-8 文件直接抛 UnicodeDecodeError 冒泡。
+                # 若退而用 errors="replace"：非法字节变 U+FFFD，而下面 finally 的
+                # write_text(original, utf-8) 会把**含 U+FFFD 的文本写回**——实测 latin-1
+                # RTL 的 2 个 0xe9 全部丢失、字节不再一致，RTL 被 try/finally 强还原
+                # **永久破坏**（这正是变异测试最不能接受的：测完把被测代码改坏了）。
+                # 按字节读写则 old/new 编成 UTF-8 字节去匹配，非 ASCII 字节原样保留。
+                original_bytes = fp.read_bytes()
+                old_b = m["old"].encode("utf-8")
+                new_b = m["new"].encode("utf-8")
+                # 空 old 不是"匹配到所有位置"，而是 spec 本身写错了：b"" in bytes 恒真，
+                # replace(b"", new, 1) 把 new 插到文件**开头**（实测），变异于是"成功"，
+                # 看起来像一次合法变异。这种变异没有任何语义，却会进入分母影响得分。
+                # 明确拒绝，而不是静默按"插入到开头"执行。
+                if not old_b:
+                    results.append({
+                        "id": m["id"], "status": "ERROR",
+                        "detail": "Mutation 'old' is empty: an empty search pattern matches "
+                                  "anywhere and would insert 'new' at offset 0, which is not "
+                                  "a meaningful mutation. Give the exact source text to replace.",
+                    })
+                    continue
+                if old_b not in original_bytes:
+                    results.append({"id": m["id"], "status": "SKIP_UNMATCHED", "detail": "Pattern 'old' not found."})
+                    continue
+                mutated_bytes = original_bytes.replace(old_b, new_b, 1)
                 try:
-                    _progress(done, len(mutations), str(m["id"]))
-                except Exception:  # noqa: BLE001 - 进度回调失败不能杀死变异测试
-                    pass
+                    fp.write_bytes(mutated_bytes)
+                    proc = subprocess.run(
+                        test_cmd, cwd=str(wd), capture_output=True, text=True,
+                        encoding="utf-8", errors="replace",
+                        timeout=timeout_sec, check=False)
+                    if proc.returncode != 0:
+                        killed += 1
+                        results.append({"id": m["id"], "status": "KILLED", "returncode": proc.returncode, "desc": m["desc"]})
+                    else:
+                        results.append({"id": m["id"], "status": "SURVIVED", "returncode": 0, "desc": m["desc"]})
+                except subprocess.TimeoutExpired:
+                    killed += 1
+                    results.append({"id": m["id"], "status": "KILLED_TIMEOUT", "desc": m["desc"]})
+                except OSError as exc:
+                    # 命令在 baseline 时还在、到某个变异时消失（被删/权限变了）——
+                    # 这不是 KILLED（没测到任何东西），标 ERROR 并排除出分母。
+                    results.append({"id": m["id"], "status": "ERROR",
+                                    "detail": f"test_cmd could not be executed: {exc}", "desc": m["desc"]})
+                finally:
+                    fp.write_bytes(original_bytes)
 
-        # 变异全部跑完且文件已在 finally 里还原 —— 删除事务日志，表示「无未完成
-        # 变异」。若上面任何一步抛出未捕获异常，日志会留下，下次运行据此报残留。
-        if journal_path is not None:
-            try:
-                journal_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                # 进度汇报：每个变异跑完（无论 KILLED/SURVIVED/ERROR/SKIP）都回调一次，
+                # 让长任务（几十上百个变异、每个 subprocess timeout 可能到几十秒）能给
+                # MCP 客户端发 notifications/progress，避免误判超时。回调异常绝不影响主流程。
+                if _progress is not None:
+                    done += 1
+                    try:
+                        _progress(done, len(mutations), str(m["id"]))
+                    except Exception:  # noqa: BLE001 - 进度回调失败不能杀死变异测试
+                        pass
+
+        finally:
+            # journal 的语义是「日志还在 => 本次运行可能把 RTL 留在中间态」。
+            # 每个变异的 try/finally 各自还原了文件，所以**离开循环时 RTL 一定
+            # 是干净的** —— 无论正常跑完，还是被协作式取消打断（取消点在进度
+            # 回调，位于 `finally: fp.write_bytes(original_bytes)` 之后，
+            # 即当前变异的文件已经还原完毕）。
+            # 旧实现把这段删除写在循环之后的正常路径上：中途抛出（如 MCP
+            # `notifications/cancelled`）会跳过它，留下一条「可能残留」的假证据，
+            # 下一次运行据此报虚假残留告警。
+            if journal_path is not None:
+                try:
+                    journal_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         total = len(mutations)
         # ERROR / SKIP_UNMATCHED 不是「存活」——它们根本没被测到。旧实现用

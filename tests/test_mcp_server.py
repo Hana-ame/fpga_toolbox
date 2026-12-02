@@ -477,12 +477,17 @@ def test_mcp_progress_notifications() -> None:
 
     from fpga_toolbox.mcp_server import serve
 
-    def _count_progress_frames(tool: str, args: dict) -> int:
+    def _count_progress_frames(tool: str, args: dict, token=None) -> int:
+        call_params = {"name": tool, "arguments": args}
+        # MCP 规范：progressToken 由**客户端**在 params._meta 里登记，
+        # server 原样回显。不登记就没有进度通知（见下方“未登记”断言）。
+        if token is not None:
+            call_params["_meta"] = {"progressToken": token}
         stdin = io.StringIO("\n".join([
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                         "params": {"protocolVersion": "2025-06-18"}}),
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                        "params": {"name": tool, "arguments": args}}),
+                        "params": call_params}),
         ]) + "\n")
         stdout = io.StringIO()
         serve(stdin=stdin, stdout=stdout)
@@ -491,6 +496,9 @@ def test_mcp_progress_notifications() -> None:
         for f in prog:
             assert "progressToken" in f["params"], f
             assert "progress" in f["params"] and "total" in f["params"], f
+            if token is not None:
+                # 必须是客户端登记的那个值，不能是 server 自造的
+                assert f["params"]["progressToken"] == token, f
         # 普通响应帧仍然在（tools/call 的 result 不会被进度帧顶掉）
         assert any("id" in f and f["id"] == 2 for f in frames), frames
         return len(prog)
@@ -510,15 +518,22 @@ def test_mcp_progress_notifications() -> None:
     # 用解释器 -c 直接跑，跨平台且不依赖执行位。
     test_cmd = [sys.executable, "-c", "pass"]
 
-    # run_mutation（声明 _progress）-> 发 2 帧进度（2 个变异各一帧）
-    assert _count_progress_frames(
-        "run_mutation",
-        {"workdir": wd, "mutation_spec": str(Path(wd, "muts.json")),
-         "test_cmd": test_cmd, "min_score": 0, "timeout_sec": 30},
-    ) == 2, "run_mutation 应发 2 帧 notifications/progress"
+    _mut_args = {"workdir": wd, "mutation_spec": str(Path(wd, "muts.json")),
+                 "test_cmd": test_cmd, "min_score": 0, "timeout_sec": 30}
+
+    # 客户端登记了 progressToken -> 发 2 帧（2 个变异各一帧），且 token 原样回显
+    assert _count_progress_frames("run_mutation", _mut_args, token="tok-abc") == 2, (
+        "客户端登记 progressToken 时 run_mutation 应发 2 帧 notifications/progress")
+
+    # 客户端**没有**登记 progressToken -> 一帧都不发。
+    # 这是 MCP 规范要求：进度通知的意义在于客户端按 token 关联请求，没有 token
+    # 的通知会被客户端静默丢弃。旧实现自造 `f"{name}-{seq}"` token，看起来一直在
+    # 发，客户端一个也收不到（日志有、客户端无，最难查的一类缺陷）。
+    assert _count_progress_frames("run_mutation", _mut_args, token=None) == 0, (
+        "客户端未登记 progressToken 时不应发进度帧（自造 token 会被客户端丢弃）")
 
     # audit_harness（未声明 _progress）-> 不发进度帧，也不报错（回归护栏）
-    assert _count_progress_frames("audit_harness", {}) == 0, (
+    assert _count_progress_frames("audit_harness", {}, token="tok-abc") == 0, (
         "未声明 _progress 的工具不应发进度帧，也不能因多出的 _progress 形参报错")
 
 
@@ -769,6 +784,106 @@ def test_audit_f06_http_socket_has_read_timeout() -> None:
     assert "settimeout" in src, (
         "the HTTP handler must actually apply the timeout (settimeout)")
 
+def test_mcp_cancellation() -> None:
+    """P2: MCP `notifications/cancelled` 协作式取消。
+
+    规范允许客户端取消一个正在执行的请求。此前**完全没有实现**：cancel 通知
+    落到 `handle` 的通用通知分支被静默丢弃，长任务（run_mutation 几十个变异
+    各带 subprocess timeout，可跑几分钟）只能等它跑完。
+
+    四个必须成立的性质，逐条都对应一个容易写错的地方：
+
+    1. **真的提前中止**，而不是跑完再打个标记。用 `sleep 0.6` * 8 个变异
+       （约 5s），在 1.5s 时取消，断言总耗时明显小于不取消的耗时。
+    2. 被取消的 tools/call 仍然**回一个响应**（客户端还在等这个 id），
+       且 `_cancelled: True` + `isError: True`。不能让请求凭空消失。
+    3. **RTL 必须还原且不留 journal**。取消点刻意选在进度回调（每个变异的
+       `finally: fp.write_bytes(original)` 之后），所以文件是干净的；但 journal
+       的删除旧实现写在循环后的正常路径上，中途抛出会跳过 —— 留下「可能残留」
+       的假证据，下次运行报虚假残留。
+    4. 取消信号必须能穿过 `run_mutation` 进度回调上的 `except Exception: pass`。
+       所以 `_Cancelled` 继承 **BaseException** 而不是 Exception —— 否则被那个
+       业务兜底静默吞掉，表现为「点了取消但没用」。
+    """
+    import http.client
+    import socket
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path as _P
+
+    from fpga_toolbox.mcp_server import serve_http
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    threading.Thread(target=serve_http, kwargs={"host": "127.0.0.1", "port": port},
+                     daemon=True).start()
+    time.sleep(0.4)
+
+    def _post(obj, timeout=60):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        c.request("POST", "/mcp", body=json.dumps(obj),
+                  headers={"Content-Type": "application/json"})
+        raw = c.getresponse().read().decode()
+        # 通知回 202 空 body（不是 JSON）
+        return json.loads(raw) if raw.strip() else {}
+
+    wd = tempfile.mkdtemp()
+    orig = "module dut(input logic a, output logic y);\n  assign y = a;\nendmodule\n"
+    _P(wd, "dut.sv").write_text(orig, encoding="utf-8")
+    muts = [{"id": f"M{i}", "file": "dut.sv", "old": "assign y = a;",
+             "new": "assign y = ~a;", "desc": "inv"} for i in range(8)]
+    _P(wd, "muts.json").write_text(json.dumps(muts), encoding="utf-8")
+
+    rid = 424242
+    resp_holder = {}
+
+    def _run():
+        resp_holder["r"] = _post({
+            "jsonrpc": "2.0", "id": rid, "method": "tools/call",
+            "params": {"name": "run_mutation",
+                       "arguments": {"workdir": wd,
+                                     "mutation_spec": str(_P(wd, "muts.json")),
+                                     # 用解释器而不是 'sleep'：Windows 没有 sleep 命令，
+                                     # 用外部命令会让所有变异判 ERROR，
+                                     # 取消测试在那里静默失效。
+                                     "test_cmd": [sys.executable, "-c",
+                                                   "import time; time.sleep(0.6)"],
+                                     "min_score": 0, "timeout_sec": 30}}})
+
+    t0 = time.time()
+    worker = threading.Thread(target=_run)
+    worker.start()
+    time.sleep(1.5)          # 让工具真的跑起来（已过几个变异）
+    _post({"jsonrpc": "2.0", "method": "notifications/cancelled",
+           "params": {"requestId": rid, "reason": "test abort"}})
+    worker.join(timeout=60)
+    elapsed = time.time() - t0
+
+    resp = resp_holder.get("r")
+    assert resp is not None, "被取消的 tools/call 必须仍然返回响应（客户端在等这个 id）"
+    res = resp.get("result") or {}
+    assert res.get("_cancelled") is True, f"响应应带 _cancelled 标记: {str(res)[:300]}"
+    assert res.get("isError") is True, "取消属于 isError，不是成功"
+    err = (res.get("structuredContent") or {}).get("error", "")
+    assert "Cancelled" in err, f"错误消息应说明是取消: {err!r}"
+
+    # 真的提前停：8 个变异 * 0.6s ≈ 4.8s，取消后应显著更短
+    assert elapsed < 4.0, (
+        f"取消应在执行中生效（8*0.6s≈4.8s，实际 {elapsed:.2f}s）——"
+        f"耗时接近满额说明只是跑完才打标记")
+
+    # RTL 还原 + 无 journal 残留（假证据会污染下次运行的残留检测）
+    assert _P(wd, "dut.sv").read_text(encoding="utf-8") == orig, (
+        "取消后 RTL 必须完整还原（变异测试绝不能把被测代码留在中间态）")
+    leftovers = [n for n in os.listdir(wd) if "journal" in n]
+    assert not leftovers, (
+        f"取消后不应残留事务日志 {leftovers}：RTL 已还原，journal 留着会让下一次"
+        f"运行报虚假残留")
+
+
 def main() -> int:
     test_mcp_initialize_and_capabilities()
     test_mcp_tools_list_and_call()
@@ -785,6 +900,7 @@ def main() -> int:
     test_mcp_batch_requests()
     test_mcp_progress_notifications()
     test_mcp_jsonrpc_edge_cases()
+    test_mcp_cancellation()
     test_mcp_http_transport()
     # 被定义但从未登记 —— 由 scripts/check_zero_eda.py 对账发现。
     # 覆盖 serve-mcp 的 --host/--port 边界校验（旧实现在 --host 缺值时会抛
