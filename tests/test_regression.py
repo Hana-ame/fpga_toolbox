@@ -1984,6 +1984,28 @@ def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
         },
     }
 
+    # ---- E000（缺少必需段）----
+    empty_spec = tmp / "empty_spec.json"
+    empty_spec.write_text("{}", encoding="utf-8")
+    r = call_tool("validate_contract", {"spec_path": str(empty_spec)})
+    assert r["ok"] is False, r
+    assert "E000" in {d["code"] for d in r["diagnostics"]}, (
+        "E000 (missing required section) must fire for an empty spec")
+
+    # ---- E015（位域 bits 写成 hi<lo）----
+    _tp_e015 = dict(_tp_base)
+    _tp_e015["test_plan"] = {"register_rules": [{
+        "name": "R0", "offset": "0x00", "access": "RW",
+        "fields": [{"name": "F", "bits": "0:3", "attr": "RW"}],
+    }]}
+    _e015_file = tmp / "e015.json"
+    _e015_file.write_text(json.dumps(_tp_e015), encoding="utf-8")
+    r = call_tool("validate_contract", {"spec_path": str(_e015_file)})
+    assert r["ok"] is False, r
+    assert "E015" in {d["code"] for d in r["diagnostics"]}, (
+        f"E015 (bitfield bits written hi<lo) must fire; got "
+        f"{[(d['code'], d['message'][:50]) for d in r['diagnostics']]}")
+
     def _validate_tp(test_plan: dict) -> set:
         mod = dict(_tp_base)
         mod["test_plan"] = test_plan

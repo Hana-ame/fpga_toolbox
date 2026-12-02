@@ -63,7 +63,7 @@ def _strip_noqa(src: str) -> str:
 
 
 def _code_only(src: str) -> str:
-    """只保留**可执行代码**文本：丢弃注释与 docstring。
+    """只保留**可执行代码**里的字符串字面量（排除注释与 docstring）。
 
     **为什么这一步是必要的**（实测教训）：初版用全文匹配，于是
 
@@ -73,38 +73,43 @@ def _code_only(src: str) -> str:
     里那条**注释**也被算作「码被测试触达」。反证时我删掉断言，检查器仍然
     通过 —— 因为注释还在。判据形同虚设。
 
-    真正的「触达」必须发生在可执行代码里（断言、构造输入、比对结果）。
-    注释只说明意图，不产生任何测试效果。
+    ## 为什么用 AST 而不是 tokenize
 
-    实现：用 tokenize 丢弃 COMMENT 与 docstring（模块/类/函数第一个
-    STRING token）。保留普通字符串字面量 —— 测试常用它们携带期望的码。
+    初版用 `tokenize` 判断 docstring（靠 token 序列位置），在**本地 Python 3.12
+    通过、CI 的 Python 3.10 上行为不同** —— 同 commit 本地 90/90、CI 88/90，
+    差异来自三引号 f-string 的 token 切分。跨版本不可靠的判据本身就是 bug。
+
+    AST 对 docstring 的定义是**语言规范级**的（模块/类/函数 body 的第一个
+    `Expr(Constant(str))`），在所有 Python 版本上一致。
+
+    做法：walk 整棵树，收集所有 `Constant(str)` 节点的值，**但跳过 docstring
+    节点**。然后拼起来给父进程做码匹配。
     """
-    import io
-    import tokenize
+    import ast
 
     try:
-        toks = list(tokenize.generate_tokens(io.StringIO(src).readline))
-    except (tokenize.TokenError, IndentationError, SyntaxError):  # pragma: no cover
+        tree = ast.parse(src)
+    except SyntaxError:      # pragma: no cover - compileall 会先报
         return src
 
-    out = []
-    prev_type = tokenize.INDENT
-    for tok in toks:
-        if tok.type == tokenize.COMMENT:
-            continue
-        # docstring：位于 INDENT / NEWLINE / 文件开头之后的第一个 STRING
-        if (tok.type == tokenize.STRING
-                and prev_type in (tokenize.INDENT, tokenize.NEWLINE,
-                                  tokenize.NL, tokenize.ENCODING)):
-            prev_type = tok.type
-            continue
-        if tok.type in (tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
-                        tokenize.DEDENT, tokenize.ENCODING):
-            prev_type = tok.type
-            continue
-        out.append(tok.string)
-        prev_type = tok.type
-    return " ".join(out)
+    # 收集 docstring 节点 id（模块 / 类 / 函数 body 的首个字符串表达式）
+    docstring_ids = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                             ast.AsyncFunctionDef)):
+            body = getattr(node, "body", [])
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                docstring_ids.add(id(body[0].value))
+
+    parts = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstring_ids:
+                continue
+            parts.append(node.value)
+    return " ".join(parts)
 
 
 def _codes_emitted_in_package() -> Dict[str, List[str]]:
