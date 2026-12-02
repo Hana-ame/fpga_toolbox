@@ -230,8 +230,21 @@ _RST_RE = re.compile(
     r"|n?por|n?poreset|n?power_?on_?reset|n?pon)"
     # 极性后缀（_n/_b）在前，随后允许叠加的修附属后缀与序号：
     # rst_n / rst_i / rst_extra / rst_async / rst_sync_i / rst2 / rst_b
+    #
+    # **`rst_ni` 必须能识别**（真实 IP 压测发现，changelog/155）：
+    # lowRISC Ibex 等主流 RISC-V 核用 `rst_ni` 命名复位端口
+    # （n = active-low，i = input）。旧模式把 `_ni` 当成单个后缀，
+    # 而 `_ni` 不在允许列表里 -> `_is_reset('rst_ni')` 返回 False ->
+    # extract_interfaces 对 ibex_core 报告 `reset: None`。
+    # 这类命名在低功耗/汽车 IP 里极其常见（`_ni`/`_no`/`_pi`/`_po`
+    # 表示"极性 + 方向"两段叠加）。
+    #
+    # 修法：允许「极性字母 + 方向字母」的**两字母复合后缀**作为一个单元。
+    # 只放宽到 n/b/a 与 i/o/in/out 的组合，不引入任意两字母后缀
+    # （那会把 `rst_x` 之类误判成复位）。
     r"(?:_?[nb])?"
-    r"(?:_(?:in|i|o|extra|aux|2nd|b|p|n|async|sync|a|hard|soft))*"
+    r"(?:_(?:in|i|o|extra|aux|2nd|b|p|n|async|sync|a|hard|soft|"
+    r"[nb][io]|[ap][io]))*"
     r"(?:\d+)?"
     r"$",
     re.I,
@@ -270,6 +283,12 @@ def _reset_active_low(name: str) -> bool:
     if re.search(r"(?:^|_)n(?:rst|reset)$", n):
         return True
     if n.endswith(("_n", "_b")):
+        return True
+    # 「极性 + 方向」复合后缀：`rst_ni` / `rst_no` / `rst_pi` / `rst_po`
+    # （n/p = active-low/high，i/o = input/output）。低RISC Ibex 等主流 RISC-V
+    # 核用 `rst_ni`，旧实现既认不出它是复位（见 _RST_RE 的注释），
+    # 也不会判低有效。这里补上：末两字母若是 `[nb][io]`，看第一个字母定极性。
+    if re.search(r"(?:^|_)[nb][io]$", n):
         return True
     # 后缀式低有效：`rst_n` / `resetb` / `aresetn`（`[ahps]?` 覆盖 aresetn/hresetn）。
     # 必须同时覆盖 POR 家族，否则 `por_n` 会被判成高有效。

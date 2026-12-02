@@ -46,6 +46,20 @@ bash /tmp/tb_pcie/run_pcie_tlp_ep_pcie.sh all     # Gen3/4/5 × x1/x4/x16 共 9 
 AXI4 OoO 重排、PCIe repack loopback）+ `full_conversion_suite/`（可配 `BUF_CYCS=0/2/4` 的
 APB→AXI4 / PCIe→AXI4 / AXI4→DDR3）+ `soc_fabric/`（SPI/ETH/PM/LTSSM）+ `omni_hub/`。
 
+### 真实开源 IP 压测
+
+自造的 `examples/` 夹具与工具是**一起设计**的，会系统性地遗漏真实写法。
+`scripts/stress_real_ip.py` 用第三方 RTL 交叉验证：
+
+```bash
+python3 scripts/stress_real_ip.py            # PicoRV32 + Ibex，28 项断言
+python3 scripts/stress_real_ip.py --ip ibex  # 单个 IP
+```
+
+断言的是**来自该 IP 的具体事实**（顶层端口数、时钟/复位是否识别、单时钟不得
+误报跨域），不是只断言 `ok=True`。网络不可用时 SKIP 且 exit 0。
+它已经抓到过真实缺陷：`rst_ni`（lowRISC 命名惯例）认不出复位。
+
 ### 诊断码补充
 
 除工具表里的 `E000–E015` / `W001` / `W010–W013` / `W050–W058` / `W101` 外：

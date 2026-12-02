@@ -395,6 +395,28 @@ def test_secondary_reset_names_are_recognised() -> None:
     assert _reset_active_low("rst_n") is True
     assert _reset_active_low("rst") is False
     assert _reset_active_low("nrst") is True
+
+    # ---- 「极性 + 方向」复合后缀（真实 IP 压测发现，changelog/155）----
+    # lowRISC Ibex 等主流 RISC-V 核用 `rst_ni` 命名复位（n=active-low,
+    # i=input）。旧实现既认不出它是复位（extract_interfaces 对 ibex_core
+    # 报告 reset: None），也不会判低有效 —— 而这是**真实 IP 上才暴露**的
+    # 缺口：自造夹具从来不用这种命名。
+    composite = {
+        "rst_ni": True, "rst_no": True, "rst_pi": False, "rst_po": False,
+        "reset_ni": True,
+        # 刻意不测 `rst_ni_i`：它是「rst + ni + i」三段叠加，极性由中间的
+        # ni 决定，而末尾是 i。要在正则里可靠表达这种叠加需要引入"找中间
+        # 极性段"的解析，而真实 IP 里 `rst_ni` 就是完整名字（Ibex 实测），
+        # 三段叠加极罕见。为它增加复杂度不划算 —— 这是有意识的取舍，
+        # 不是遗漏。
+    }
+    for n, expect_low in composite.items():
+        assert _is_reset(n), f"composite-suffix reset not recognised: {n}"
+        assert _reset_active_low(n) is expect_low, (
+            f"{n} active_low should be {expect_low}, got {_reset_active_low(n)}")
+    # 放宽不能引入误报：任意两字母后缀不该被当成复位
+    for n in ("rst_xy", "rst_ab", "rst_2x"):
+        assert not _is_reset(n), f"over-broad reset match: {n}"
     assert _reset_active_low("aresetn") is True
     assert _reset_active_low("rst_b") is True
     assert _reset_active_low("rst_extra") is False

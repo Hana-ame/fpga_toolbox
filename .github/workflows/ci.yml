@@ -286,6 +286,16 @@ jobs:
       - name: Zero-EDA test-scoping pre-flight
         run: python scripts/check_zero_eda.py --strict
 
+      # P3-1 真实开源 IP 压测：用第三方 RTL（PicoRV32 / Ibex）验证工具在
+      # "不是我们自己写的代码"上是否有效。自造夹具与工具是一起设计的，会
+      # 系统性地遗漏真实写法（本步已抓到 `rst_ni` 复位命名识别缺失）。
+      # 网络不可用时脚本 SKIP 且 exit 0 —— 网络抖动不该让流水线红。
+      # 只在零 EDA job 跑（它不需要 EDA 工具就能验证解析类工具；yosys 存在时
+      # 会自动加跑综合 lint）。
+      - name: Real open-source IP stress test
+        run: python scripts/stress_real_ip.py --quiet
+        timeout-minutes: 10
+
       - name: Self-audit gate
         run: python -m fpga_toolbox audit_harness
 

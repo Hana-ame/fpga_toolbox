@@ -21,8 +21,8 @@
 | P1-4 | 扩展契约驱动 `emit_testbench`（纯 APB / AXI4-Full） | ⚠️ 部分（AXI4-Full 护栏思路已明确，未落地） |
 | P2-1 | MCP 取消 / 进度帧 / Bearer 鉴权 / SSE | ❌ 未做 |
 | P2-2 | Quartus / OpenLane QoR 解析 | ❌ 未做 |
-| P2-3 | CDC 深化（多 bit 总线 / 复位同步器） | ❌ 未做 |
-| P3-1 | 真实开源 IP 压测集 | ❌ 未做 |
+| P2-3 | CDC 深化（多 bit 总线 / 复位同步器） | ✅ 多 bit 总线（E093）+ 异步复位跨域（E094/W116） |
+| P3-1 | 真实开源 IP 压测集 | ✅ `scripts/stress_real_ip.py`（PicoRV32 + Ibex，28 项断言） |
 | P3-2 | PyPI 发布 + `uvx` 开箱配置 | ❌ 未做 |
 
 **额外完成**（不在路线图内，但是让 CI 能用的前提）：14 个 CI 问题修复 +
@@ -88,8 +88,7 @@ Layer 5 新增「N 个原子工具」对账。**它自己抓到了我漏改的�
    与工具箱「反静默通过」定位最契合，最容易做出可验证价值；
 2. **P1-1 反例闭环** —— `run_formal` 失败时导出反例 VCD 并解出首个违规拍，
    喂给 `diagnose_waveform`；本机 yosys 可用，可完整验证；
-3. **P2-3 CDC 深化** —— 多 bit 总线（逐 bit 同步器 ≠ 安全）是真实高危漏报，
-   且有 PicoRV32 等真实 IP 可做压测；
+3. ~~**P2-3 CDC 深化**~~ —— 已完成（多 bit 总线 E093 + 异步复位跨域 E094/W116）；
 4. **P2-1 MCP 能力** —— 需要先补 `cancellable.py`（Popen + 轮询），取消才能真正
    杀掉子进程；鉴权/SSE 相对独立。
 
