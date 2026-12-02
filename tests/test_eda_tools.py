@@ -1653,6 +1653,107 @@ def test_vendor_qor_parsers_are_pure_text_and_zero_eda() -> None:
     for name in ("parse_quartus_qor", "parse_openlane_qor"):
         assert name in TOOL_REGISTRY, name
 
+
+def test_detect_cdc_multibit_bus_bit_by_bit_sync() -> None:
+    """P2-3：逐 bit 同步的多 bit 总线必须被单独识别（E093）。
+
+    **这是本工具最容易漏的一类 CDC 缺陷**：同一源向量的多个 bit 各自打两拍，
+    结构上与安全的两级同步器**完全一样** —— 所以任何基于「同步链深度」的 CDC
+    检查（包括本工具自己的 E092 逻辑）都会把它判成 synchronized=True / LOW，
+    报告 `ok=True, unsynchronized_count=0`。
+
+    但语义上不安全：各位在同一个目标时钟沿由各自触发器采样，源向量在传输中
+    变化时，接收端可能锁存一个**从未存在过**的中间值（典型：二进制计数器
+    0xFF -> 0x00 之间可能采到任意中间态）。
+
+    唯一可静态判定的依据在 RTLIL 里：向量整体同步是 `WIDTH 8` + `D <向量名>`；
+    逐 bit 同步是多个 `WIDTH 1` + `D <向量名> [N]`。
+    """
+    print("coverage: detect_cdc 多 bit 总线逐 bit 同步（E093）")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        bad = Path(td) / "perbit_bus.sv"
+        bad.write_text(
+            "module perbit_bus(input logic clk_a, clk_b, rst_n,\n"
+            "  input logic [3:0] data_a, output logic [3:0] data_b);\n"
+            "  logic [3:0] src;\n"
+            "  logic s1_0, s1_1, s1_2, s1_3;\n"
+            "  logic s2_0, s2_1, s2_2, s2_3;\n"
+            "  always_ff @(posedge clk_a) src <= data_a;\n"
+            "  always_ff @(posedge clk_b) begin\n"
+            "    s1_0 <= src[0]; s1_1 <= src[1]; s1_2 <= src[2]; s1_3 <= src[3];\n"
+            "    s2_0 <= s1_0; s2_1 <= s1_1; s2_2 <= s1_2; s2_3 <= s1_3;\n"
+            "  end\n"
+            "  assign data_b = {s2_3, s2_2, s2_1, s2_0};\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(bad)})
+        d = r["data"]
+        assert d["multibit_bus_count"] == 1, (
+            f"bit-by-bit bus sync must be detected; got "
+            f"{d['multibit_bus_count']} (crossings={d['crossing_count']}, "
+            f"unsync={d['unsynchronized_count']})")
+        bus = d["multibit_bus_crossings"][0]
+        assert bus["source_vector"].endswith("src"), bus
+        assert bus["bit_count"] == 4, bus
+        assert bus["bits_synchronized"] == [0, 1, 2, 3], bus
+        assert bus["safe"] is False and bus["risk"] == "HIGH", bus
+        # 关键：必须发诊断码，只写 data 不够 —— 调用方看 ok=True 就走了
+        codes = [x["code"] for x in r["diagnostics"]]
+        assert "E093" in codes, (
+            f"a bit-by-bit bus crossing must emit E093; got {codes}")
+        # 这一类的危险恰恰在于**不会被算进 unsynchronized**
+        assert d["unsynchronized_count"] == 0, (
+            "the bit-by-bit bus is structurally a 2-stage synchronizer, so it must "
+            "NOT be counted as unsynchronized -- that is exactly why E093 has to "
+            "exist as a separate signal")
+
+        # 反证 1：向量整体同步（WIDTH 4）是安全的，不该报 E093
+        good = Path(td) / "vector_bus.sv"
+        good.write_text(
+            "module vector_bus(input logic clk_a, clk_b, rst_n,\n"
+            "  input logic [3:0] data_a, output logic [3:0] data_b);\n"
+            "  logic [3:0] src, s1, s2;\n"
+            "  always_ff @(posedge clk_a) src <= data_a;\n"
+            "  always_ff @(posedge clk_b) begin s1 <= src; s2 <= s1; end\n"
+            "  assign data_b = s2;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("detect_cdc", {"rtl_file": str(good)})
+        assert r2["data"]["multibit_bus_count"] == 0, (
+            f"a vector-wide synchronizer is the CORRECT design and must not be "
+            f"flagged; got {r2['data']['multibit_bus_crossings']}")
+        assert "E093" not in [x["code"] for x in r2["diagnostics"]], r2["diagnostics"]
+
+        # 反证 2：单个 bit 的跨域采样不是"总线"，不该报 E093
+        scalar = Path(td) / "scalar.sv"
+        scalar.write_text(
+            "module scalar(input logic clk_a, clk_b, input logic d, output logic q);\n"
+            "  logic a_src, s1, s2;\n"
+            "  always_ff @(posedge clk_a) a_src <= d;\n"
+            "  always_ff @(posedge clk_b) begin s1 <= a_src; s2 <= s1; end\n"
+            "  assign q = s2;\n"
+            "endmodule\n", encoding="utf-8")
+        r3 = call_tool("detect_cdc", {"rtl_file": str(scalar)})
+        assert r3["data"]["multibit_bus_count"] == 0, r3["data"]
+
+        # 反证 3：同源向量的不同 bit 同步到**不同**目标时钟，不是一条总线
+        split = Path(td) / "split_clk.sv"
+        split.write_text(
+            "module split_clk(input logic clk_a, clk_b, clk_c, rst_n,\n"
+            "  input logic [1:0] data_a, output logic [1:0] data_b);\n"
+            "  logic [1:0] src;\n"
+            "  logic s1_0, s1_1, s2_0, s2_1;\n"
+            "  always_ff @(posedge clk_a) src <= data_a;\n"
+            "  always_ff @(posedge clk_b) begin s1_0 <= src[0]; s2_0 <= s1_0; end\n"
+            "  always_ff @(posedge clk_c) begin s1_1 <= src[1]; s2_1 <= s1_1; end\n"
+            "  assign data_b = {s2_1, s2_0};\n"
+            "endmodule\n", encoding="utf-8")
+        r4 = call_tool("detect_cdc", {"rtl_file": str(split)})
+        assert r4["data"]["multibit_bus_count"] == 0, (
+            f"bits going to DIFFERENT destination clocks are not one bus; got "
+            f"{r4['data']['multibit_bus_crossings']}")
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -1695,6 +1796,7 @@ def main() -> int:
     test_parse_quartus_qor_resources_and_failure_surface()
     test_parse_openlane_qor_gates_on_failure_not_on_parseability()
     test_vendor_qor_parsers_are_pure_text_and_zero_eda()
+    test_detect_cdc_multibit_bus_bit_by_bit_sync()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 

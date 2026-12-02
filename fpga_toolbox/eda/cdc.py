@@ -4,15 +4,22 @@
 跨域采样识别、**同步链深度**判定（depth>=2 视为两级同步器形态）、
 组合单元驱动回溯（D 不是寄存器 Q 时沿组合逻辑找真正来源）。
 
-**未实现（原 docstring 曾错误声称已有，属真实文档漂移，已在此更正）**：
-  * 多 bit 总线 CDC 判定 —— 逐 bit 同步的宽总线（如 32 位计数值逐位打两拍）
-    在结构上与安全的两级同步器**完全一样**，但语义上并不安全（各位在不同拍
-    到达，会采到从未存在过的中间值）。要检测它需要识别「同一源向量的多个
-    bit 被并行同步」，当前实现不做这件事，因此本工具**不会**告警这类问题。
-  * 复位同步器识别 —— 当前不区分复位路径的跨域。
+**P2-3 多 bit 总线 CDC（已实现）**：识别「同一源向量的多个 bit 被逐 bit
+并行同步」的危险形态，结果在 ``multibit_bus_crossings`` 并以 **E093** 告警。
 
-这两项在 P2-3 范围内，尚未落地。使用本工具时不要把「crossing_count 正常」
-读成「CDC 全部安全」。
+为什么必须单独识别：逐 bit 同步的宽总线（如 32 位计数值逐位打两拍）在结构上
+与安全的两级同步器**完全一样** —— 所以基于同步链深度的检查（本工具的 E092
+逻辑）会把它判成 ``synchronized=True``，``unsynchronized_count=0``，报告
+``ok=True``。但它语义上并不安全：各位在同一个目标沿由各自触发器采样，源向量
+在传输中变化时可能锁到**从未存在过**的中间值。
+
+静态判定依据（RTLIL 里的唯一区别）：
+
+* 向量整体同步（安全）：``WIDTH N`` + ``D <向量名>``
+* 逐 bit 同步（危险）：多个 ``WIDTH 1`` + ``D <向量名> [i]``
+
+**未实现**：复位同步器识别 —— 当前不区分复位路径的跨域。使用本工具时不要把
+「crossing_count 正常」读成「CDC 全部安全」。
 """
 
 from __future__ import annotations
@@ -180,6 +187,132 @@ def _parse_rtlil_comb_drivers(rtlil_text: str) -> Dict[str, Tuple[str, List[str]
         elif port in ("A", "B", "S"):
             cur_inputs.append(sig)
     return drivers
+
+
+def _parse_rtlil_ff_widths(rtlil_text: str) -> Dict[str, Dict[str, Any]]:
+    """提取每个时序单元 cell 的 Q 名、位宽、D 源与位选。
+
+    返回 ``{q_name: {"width": int, "d": str, "d_bit": Optional[int], "clk": str}}``。
+
+    为什么需要单独解析位宽与位选（P2-3 多 bit 总线 CDC）：
+
+    **逐 bit 同步的宽总线在结构上与安全的两级同步器完全一样**，但语义上不安全
+    —— 各位通过各自的触发器在同一时钟沿采样，若源向量在传输过程中变化，接收端
+    会采到从未存在过的中间值（典型例子：8 位格雷码以外的二进制计数值，逐位
+    同步后可能得到 0xFF -> 0x00 之间的任意中间态）。
+
+    判定这两者的唯一静态依据就在 RTLIL 里：
+
+    * 向量整体同步（安全）：``cell $dff`` + ``parameter`` 的 ``WIDTH 8`` +
+      ``connect`` 的 ``D`` 指向整个向量名
+    * 逐 bit 同步（危险）：多个 ``$dff`` + ``WIDTH 1`` +
+      ``D`` 指向 ``src [0]`` / ``src [1]`` ...（带 ``[N]`` 位选）
+
+    所以必须把 ``\\WIDTH`` 和带位选的 D 名一起取出来，仅靠 D/Q 名字无法区分。
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    cur: Optional[Dict[str, Any]] = None
+    width = 1
+    for line in rtlil_text.splitlines():
+        st = line.strip()
+        if _DFF_CELL_RE.match(st):
+            cur = {"width": 1, "d": "", "d_bit": None, "clk": ""}
+            width = 1
+            continue
+        if cur is None:
+            continue
+        mw = re.match(r"parameter\s+\\WIDTH\s+(\d+)", st)
+        if mw:
+            width = int(mw.group(1))
+            cur["width"] = width
+            continue
+        md = re.match(r"connect\s+\\D\s+(\S+?)(?:\s*\[(\d+)\])?$", st)
+        if md:
+            cur["d"] = _rtlil_bare(md.group(1))
+            if md.group(2) is not None:
+                cur["d_bit"] = int(md.group(2))
+            continue
+        mq = re.match(r"connect\s+\\Q\s+(\S+)", st)
+        if mq:
+            cur["q"] = _rtlil_bare(mq.group(1))
+            continue
+        mc = re.match(r"connect\s+\\CLK\s+(\S+)", st)
+        if mc:
+            cur["clk"] = _rtlil_bare(mc.group(1))
+            continue
+        if st == "end":
+            if cur.get("q"):
+                out[cur["q"]] = cur
+            cur = None
+    return out
+
+
+def _analyze_multibit_bus(
+    ff_widths: Dict[str, Dict[str, Any]],
+    domain: Dict[str, str],
+    crossings: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """识别「同一源向量的多个 bit 被逐 bit 并行同步」的危险形态（P2-3）。
+
+    算法：按 ``(源向量名, 目标时钟)`` 分组所有``width==1`` 且 D 带位选的跨域
+    采样；若同一源向量有 **>=2 个不同 bit** 被同步到同一目标时钟域，则该总线
+    是逐 bit 同步 —— 无论同步链深度多少都标为不安全。
+
+    为什么 >=2 而不是 >=1：单个 bit 的跨域采样就是正常的单 bit 同步器，
+    不是总线问题。>=2 个 bit 来自同一源向量才构成「多 bit 总线被拆散同步」。
+
+    返回每个被识别总线的描述，含 ``bits``（哪些 bit 被同步）、``dest_clk``、
+    ``source_vector``、``sync_chain_depth``、以及为什么不安全的说明。
+    """
+    # (source_vector, dest_clk) -> [bit indices]
+    groups: Dict[tuple, List[int]] = {}
+    q_to_bit: Dict[tuple, str] = {}
+    for c in crossings:
+        q = c.get("dff", "")
+        info = ff_widths.get(q)
+        if not info or info.get("d_bit") is None:
+            continue
+        src = info.get("d") or c.get("source_reg") or ""
+        dest = c.get("dest_clk") or ""
+        if not src or not dest:
+            continue
+        key = (src, dest)
+        groups.setdefault(key, []).append(int(info["d_bit"]))
+        q_to_bit[key] = q
+
+    buses: List[Dict[str, Any]] = []
+    for (src_vec, dest_clk), bits in sorted(groups.items()):
+        uniq = sorted(set(bits))
+        if len(uniq) < 2:
+            continue
+        # 该总线的同步链深度取所有 bit 中的最小值（最坏情况）
+        depths = [c.get("sync_chain_depth", 0) for c in crossings
+                  if (ff_widths.get(c.get("dff", "")) or {}).get("d")
+                  == src_vec and c.get("dest_clk") == dest_clk]
+        depth = min(depths) if depths else 0
+        src_clks = {c.get("source_clk") for c in crossings
+                    if (ff_widths.get(c.get("dff", "")) or {}).get("d")
+                    == src_vec and c.get("dest_clk") == dest_clk}
+        buses.append({
+            "source_vector": src_vec,
+            "dest_clk": dest_clk,
+            "source_clk": sorted(x for x in src_clks if x)[0] if src_clks else "",
+            "bits_synchronized": uniq,
+            "bit_count": len(uniq),
+            "sync_chain_depth": depth,
+            "safe": False,
+            "risk": "HIGH",
+            "note": (
+                f"{len(uniq)} bit(s) of vector {src_vec!r} are synchronized into "
+                f"clock domain {dest_clk!r} as independent single-bit flops. This is "
+                f"structurally identical to a 2-stage synchronizer, so a plain "
+                f"per-flop CDC check reports it as safe -- but it is NOT: each bit "
+                f"is captured on its own flop, so if the source vector changes while "
+                f"the bits are being sampled, the destination can latch a value that "
+                f"never existed. Use a handshake, a FIFO, or gray-code encoding "
+                f"for multi-bit crossings."),
+        })
+    return buses
 
 def _resolve_cross_domain_source(
     d_signal: str,
@@ -453,6 +586,11 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
             filtered.append(c)
     crossings = filtered
 
+    # P2-3 多 bit 总线 CDC：逐 bit 同步的宽总线在结构上像安全的两级同步器，
+    # 必须单独识别，否则上面的 synchronized=True 会把它们全部放过。
+    ff_widths = _parse_rtlil_ff_widths(rtlil)
+    multibit_buses = _analyze_multibit_bus(ff_widths, domain, crossings)
+
     # 只有未同步的跨域才是真正需要人工确认的风险点。
     unsynced = [c for c in crossings if not c["synchronized"]]
     data: Dict[str, Any] = {
@@ -463,14 +601,53 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         "unsynchronized_count": len(unsynced),
         "unsynchronized": unsynced,
         "same_source_clock_crossings": same_source,
+        "multibit_bus_crossings": multibit_buses,
+        "multibit_bus_count": len(multibit_buses),
         "note": ("CDC 检测为**启发式**：标记「D 来自另一时钟域寄存器」的采样。"
                  "本工具会沿同一时钟域的下游寄存器回溯**同步链深度**："
                  "depth>=2 视为两级同步器形态（synchronized=True, risk=LOW），"
                  "depth==1 表示单级跨域采样（risk=HIGH，需人工确认是否要加同步器）。"
+                 "**多 bit 总线另算**：同一源向量的多个 bit 被逐 bit 并行同步时，"
+                 "结构上与两级同步器一致但语义不安全（各位在不同时刻可能采到"
+                 "从未存在的中间值），见 multibit_bus_crossings。"
                  "仍不代表必然亚稳态 —— 可能该路径本身无害。"),
     }
     # fail-closed：存在**未同步**跨域时给出 E092，让调用方无法只看到 ok=True
     # 就当作「没有 CDC 风险」。已同步的跨域不告警（那是正确设计）。
+    #
+    # 多 bit 总线（E093）：这些**不会**出现在 unsynced 里（它们结构上是两级
+    # 同步器，synchronized=True），所以必须独立告警。只写进 data 而不发诊断码
+    # 等于把最危险的一类静默放过 —— 调用方看 ok=True 就走了。
+    _bus_diags: List[Dict[str, Any]] = []
+    if multibit_buses:
+        _bus_diags.append({
+            "severity": "WARNING", "code": "E093", "path": "cdc.multibit_buses",
+            "message": (
+                f"{len(multibit_buses)} multi-bit bus crossing(s) are synchronized "
+                f"bit-by-bit: "
+                + "; ".join(
+                    f"{b['source_vector']} ({b['bit_count']} bit(s)) -> "
+                    f"{b['dest_clk']}" for b in multibit_buses[:3])
+                + ". Each bit has its own flop, so the destination can sample a "
+                  "value that never existed on the source (the bits are not "
+                  "guaranteed to arrive on the same cycle). This looks identical to "
+                  "a safe 2-stage synchronizer, so depth-based checks miss it. Use "
+                  "a handshake, async FIFO, or gray coding for multi-bit crossings."),
+        })
+
+    if unsynced and multibit_buses:
+        return ok_result("detect_cdc", data, diagnostics=[
+            {
+                "severity": "WARNING", "code": "E092", "path": "cdc.crossings",
+                "message": (f"{len(unsynced)} crossing(s) sample another clock domain "
+                            f"with a single register stage (sync_chain_depth=1): "
+                            + ", ".join(f"{c['source_reg']}({c['source_clk']})->"
+                                        f"{c['dff']}({c['dest_clk']})" for c in unsynced[:3])
+                            + ". No synchronizer chain detected; confirm this is safe."),
+            },
+            *_bus_diags])
+    if multibit_buses:
+        return ok_result("detect_cdc", data, diagnostics=_bus_diags)
     if unsynced:
         data["diagnostics_hint"] = (
             f"{len(unsynced)} unsynchronized crossing(s) need manual review.")

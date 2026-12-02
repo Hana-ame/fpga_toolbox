@@ -1,5 +1,0 @@
-{"design__instance__count": 12345, "design__die__area": 250000.0,
- "design__core__area": 180000.0, "design__instance__utilization": 0.42,
- "design__power__total": 12.5, "timing__setup__ws": 0.15,
- "timing__hold__ws": 0.03, "design__drc__violations": 0,
- "design__lvs__errors": 0, "flow__errors": 0}

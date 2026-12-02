@@ -1,7 +1,0 @@
-Fitter Summary
-; ALMs needed ; 99,999 ;
-; Total registers ; 1,234 ;
-; Slow 1100mV 100C Model Fmax ; 45.6 MHz ;
-Error (332005): Fitter failed to place all logic
-Timing requirements not met
-; Worst-case slack ; -1.234 ;
