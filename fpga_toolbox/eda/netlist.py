@@ -13,7 +13,6 @@ from ..core.types import err_result, ok_result
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
 # `delivered=10,000` 会被截成 10，导致**静默错判通过**。
-_NUM = r"\d[\d,]*"
 
 
 def verify_paired_baseline_reproducibility(run_a: Dict[str, Any], run_b: Dict[str, Any]) -> Dict[str, Any]:

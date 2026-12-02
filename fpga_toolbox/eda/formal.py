@@ -9,17 +9,18 @@ import re
 from shlex import quote as shlex_quote
 from typing import Any, Dict, List, Optional
 
-from ..core.slang_backend import _requires_tool
 from ..core.types import err_result, ok_result
 from .cex import parse_counterexample_vcd
 from .yosys import _safe_yosys_top
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
 # `delivered=10,000` 会被截成 10，导致**静默错判通过**。
-_NUM = r"\d[\d,]*"
 
 
-@_requires_tool("yosys")
+# **代码审查 F-12（P2）**：这里**不能**加 `@_requires_tool("yosys")`。
+# `parse_formal_result` 是纯文本解析（输入是日志字符串），本身不需要 yosys。
+# 误加装饰器会让 zero-EDA 环境下把它从 Layer 4 覆盖率分母里排除 ——
+# 于是「解析器有没有被测到」变成不可见。真正需要 yosys 的只是采集日志那一步。
 def parse_formal_result(log_text: str) -> Dict[str, Any]:
     """解析 Yosys ``sat -prove-asserts`` 的输出，判定断言是否被证明。
 

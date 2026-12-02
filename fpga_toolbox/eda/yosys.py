@@ -17,7 +17,6 @@ from .parsers import parse_yosys_lint
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
 # `delivered=10,000` 会被截成 10，导致**静默错判通过**。
-_NUM = r"\d[\d,]*"
 
 
 # 严格的 SystemVerilog 标识符：只允许字母/数字/下划线/$，且不能以数字开头。

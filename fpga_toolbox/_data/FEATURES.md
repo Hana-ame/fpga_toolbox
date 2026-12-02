@@ -660,6 +660,10 @@ python3 -m fpga_toolbox audit_harness
 | `E000` | 缺必需段 |
 | `E001` | 必需端口未映射 |
 | `E002` | 数据宽度非法（非 32/64）|
+| `E003` | `register_rules[].offset` **未对齐**（不是 `alignment` 的整数倍，且协议不允许非对齐地址）。与 `E004` 互斥：越界优先报 `E005`，对齐检查只在范围内做 |
+| `E004` | `register_rules[].offset` **重复** —— 两个寄存器声明了同一地址。会指出与之冲突的寄存器名 |
+| `E005` | 寄存器规格的数值/字段非法：`offset` 不是整数、`offset` 越界（`< 0` 或 `>= max_addr`），或 `apb-regfile-spec/v2` 归一化阶段产生的 `__spec_warnings__`（`offset`/`reset` 解析失败）—— 后者曾被静默回退到默认值，导致 `ok=true` + 零诊断，现统一转为本码 |
+| `E006` | `access` / `fields[].attr` 不是合法访问模式（合法值见 `VALID_ACCESS_MODES`），或 `illegal_addr_rules[].expected_resp` 是未知响应码 |
 | `E007` | 契约/规格参数缺失 | `validate_contract` / `emit_testbench`：`spec_path` 为空或所指文件不存在。空值报「spec_path is empty」并说明该传什么；路径不存在报「Spec file not found」——两者归因不同，便于 agent 立即定位 |
 | `E008` | 网表参数缺失 | `clean_pt_netlist`：`in_verilog` 为空或网表文件不存在 |
 | `E009` | 仿真脚本参数缺失 | `run_sim`：`sim_script` 为空或脚本不存在 |

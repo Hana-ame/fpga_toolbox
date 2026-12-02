@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import sys
 import tempfile
@@ -2289,6 +2290,85 @@ def test_audit_f05_packaged_features_snapshot_in_sync() -> None:
         f"MCP diagnostic_codes() is missing {len(missing)} code(s) documented in "
         f"docs/FEATURES.md: {missing[:12]}")
 
+
+def test_audit_f11_every_code_has_a_table_row() -> None:
+    """代码审查 F-11（P2）：每个诊断码必须在码表里有**独立行**。
+
+    `E003`–`E006` 长期只在 README 的区间概览 `E000–E015` 里出现，码表中
+    **从来没有独立行**。旧 Layer 5 把区间展开后直接并进"已文档化"集合，
+    于是这 4 个码被永久豁免 —— 而 MCP 的 `resources/read` 只解析码表表格行，
+    用户与 Agent 因此拿不到它们的含义。
+
+    修法有两层：
+      1. 补齐 4 个码的表格行（实际修复）
+      2. 门禁分离「出现过」与「有表格行」（防止再犯）
+    """
+    print("coverage: F-11 every diagnostic code has a code-table row")
+    import re
+
+    declared = set()
+    for py in (ROOT / "fpga_toolbox").rglob("*.py"):
+        declared.update(re.findall(r'"([EW]\d{3})"',
+                                   py.read_text(encoding="utf-8", errors="ignore")))
+    features = (ROOT / "docs" / "FEATURES.md").read_text(encoding="utf-8")
+    table_codes = set(re.findall(r"^\|\s*`([EW]\d{3})`", features, re.MULTILINE))
+    missing = sorted(declared - table_codes)
+    assert not missing, (
+        f"{len(missing)} diagnostic code(s) have no row in the docs/FEATURES.md "
+        f"code table: {missing}. MCP resources/read parses that table, so a range "
+        f"summary like `E000-E015` in README does NOT make them visible.")
+
+    # 范围概览仍然允许存在（README 用它做概览），但不能替代表格行
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert re.search(r"[EW]\d{3}\s*[-–—]\s*[EW]\d{3}", readme), (
+        "README is expected to keep its range summary; this test documents that "
+        "ranges are allowed there but insufficient for FEATURES.md")
+
+
+def test_audit_f12_no_dead_constants_or_bare_assert_in_prod() -> None:
+    """代码审查 F-12（P2）：生产代码不得有死常量或裸 `assert`。
+
+    * 5 个 `eda/*.py` 残留未使用的 `_NUM`（从 `parsers.py` 复制拆分时带出，
+      其中 `parsers.py` 真的在用，其余全是死常量）
+    * `tb_emitter.py` 用裸 `assert apb is not None` —— `python -O` 会把整条语句
+      编译掉，这个不变量就静默消失
+    * `formal.py` 的 `parse_formal_result` 是纯文本解析，却被误加
+      `@_requires_tool("yosys")`，导致 zero-EDA 下把它从 Layer 4 分母排除，
+      「解析器有没有被测到」变成不可见
+    """
+    print("coverage: F-12 no dead _NUM constants / bare assert / wrong decorator")
+    import ast
+
+    dead = []
+    for py in sorted((ROOT / "fpga_toolbox").rglob("*.py")):
+        src = py.read_text(encoding="utf-8", errors="ignore")
+        if "_NUM = " not in src:
+            continue
+        # 出现次数：定义行 + 所有引用。==1 表示只有定义、从未使用
+        if src.count("_NUM") == 1:
+            dead.append(py.relative_to(ROOT).as_posix())
+    assert not dead, f"dead `_NUM` constants left in: {dead}"
+
+    # 生产代码不得有裸 assert（RTL 字符串里的 assert 不算；这里只查 AST 的
+    # Assert 节点，天然排除了字符串内容）
+    bare = []
+    for py in sorted((ROOT / "fpga_toolbox").rglob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8", errors="ignore"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                bare.append(f"{py.relative_to(ROOT).as_posix()}:{node.lineno}")
+    assert not bare, (
+        f"bare `assert` in production code is compiled away under `python -O`, "
+        f"silently removing the invariant: {bare}")
+
+    # parse_formal_result 是纯文本解析，不该要求 yosys
+    formal_src = (ROOT / "fpga_toolbox" / "eda" / "formal.py").read_text(encoding="utf-8")
+    _m = re.search(r"@_requires_tool\([^)]*\)\ndef parse_formal_result", formal_src)
+    assert _m is None, (
+        "parse_formal_result is pure text parsing and must NOT be decorated with "
+        "@_requires_tool -- that would exclude it from the Layer 4 coverage "
+        "denominator in zero-EDA environments, hiding whether it is tested")
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -2340,6 +2420,8 @@ def main() -> int:
     test_audit_f10_openlane_scientific_notation()
     test_audit_f01_vector_two_stage_sync_is_flagged()
     test_audit_f05_packaged_features_snapshot_in_sync()
+    test_audit_f11_every_code_has_a_table_row()
+    test_audit_f12_no_dead_constants_or_bare_assert_in_prod()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 

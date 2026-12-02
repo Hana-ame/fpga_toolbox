@@ -49,6 +49,11 @@ from .mcp_resources import (
 )
 from .registry import TOOL_REGISTRY, call_tool, list_tool_schemas
 
+#: MCP HTTP 单请求的 socket 读超时（秒）。慢速客户端（声明巨大
+#: Content-Length 后一点点发）会长期占用 ThreadingHTTPServer 的
+#: 工作线程直到线程耗尽 —— 必须给读操作设上界（代码审查 F-06）。
+_HTTP_READ_TIMEOUT_SEC = 30.0
+
 #: 支持的 MCP 协议版本（客户端请求的版本在本列表内就回显它，否则回最新版）
 #: 支持的 MCP 协议版本，**新的在前**。`initialize` 时客户端请求的版本在这里面
 #: 就原样回显，否则回最新版（旧客户端仍可连，不会因版本号不识别而被拒）。
@@ -284,26 +289,26 @@ class McpServer:
         # 缓冲区：工具 print 的内容既不会污染协议流（客户端看不到），又能被
         # 捕获下来放进 out["_stdout_leak"] 供诊断（旧实现把它换到 stderr，
         # 导致 trap 永远空、leak 检测是死代码 —— 见下文 finally）。
-        self._stdout_lock.acquire()          # 必须覆盖「保存 real -> 换 trap -> 换回」
         real_stdout = sys.stdout
         trap = io.StringIO()
         result: Dict[str, Any]
-        # 进度回调：长任务工具（run_sim/run_mutation/eda_campaign）在函数内部
-        # 每跑完一个单元就回调一次，这里转成 MCP notifications/progress 帧，经
-        # serve() 装进 self.emit 直接写 stdout 并 flush。没有 emit 出口（纯函数式
-        # 单测）或工具不消费 _progress 时静默跳过 —— 不影响任何既有调用。
         token = f"{name}-{next(self._call_seq)}"
         cb = self._make_progress_cb(token) if self.emit is not None else None
         call_args = dict(raw_args)
         if cb is not None:
             call_args["_progress"] = cb
-        try:
-            sys.stdout = trap
-            result = call_tool(name, call_args)
-        finally:
-            sys.stdout = real_stdout
-            leaked = trap.getvalue()
-            self._stdout_lock.release()
+        # **代码审查 F-06（P1）**：旧实现手写 `acquire()` / `release()`，而
+        # `acquire()` 与 `try:` 之间的 `real_stdout = sys.stdout` / `io.StringIO()`
+        # 若抛异常，锁**永不释放** -> 整个 MCP server 永久死锁。
+        # `with` 保证任何路径都释放（KeyboardInterrupt 也算）。
+        # 注意 `with` 同样覆盖 stdout 的保存/恢复窗口，语义与旧实现一致。
+        with self._stdout_lock:
+            try:
+                sys.stdout = trap
+                result = call_tool(name, call_args)
+            finally:
+                sys.stdout = real_stdout
+                leaked = trap.getvalue()
 
         ok = bool(result.get("ok"))
         # 把完整 ToolResult 信封序列化进 text content：agent 需要看到
@@ -434,6 +439,17 @@ def serve_http(host: str = "127.0.0.1", port: int = 8815) -> int:
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def setup(self) -> None:
+            # **代码审查 F-06（P1）**：`ThreadingHTTPServer` 每请求起一个线程，
+            # 但 `BaseHTTPRequestHandler` 默认**没有读超时** —— 慢速客户端可以
+            # 声明一个巨大的 Content-Length 然后一点点发，工作线程被长期占满，
+            # 最终线程耗尽（慢速 DoS）。设一个明确的超时。
+            super().setup()
+            try:
+                self.connection.settimeout(_HTTP_READ_TIMEOUT_SEC)
+            except OSError:      # pragma: no cover - 防御：连接已关闭
+                pass
 
         def do_POST(self) -> None:
             if urlsplit(self.path).path != "/mcp":

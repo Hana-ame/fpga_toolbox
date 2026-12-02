@@ -1,5 +1,63 @@
 # Changelog
 
+## [0.19.0] — 路线图收口：反例闭环 / 约束 lint / 厂商 QoR / CDC 深化 / 真实 IP 压测
+
+> **0.16.16 – 0.19.0 的逐条明细在 [`changelog/`](changelog/INDEX.md)**（编号 100+，
+> 每条含问题根因、复现、修法与反伪验证）。本文件只保留里程碑摘要，避免两份
+> 事实源重复漂移 —— 这正是代码审查 F-11 指出的问题（本文件曾停在 0.16.15）。
+
+### Added（新增 4 个工具，26 -> 29）
+- **`lint_constraints`**（P1-3）XDC/SDC 约束防静默通过 lint：拼错端口 `E100`、
+  `-period` 非法 `E101`、引用未创建时钟 `E102`、重复 `create_clock` `E103`、
+  generated clock 缺 `-source` `E104`、整个集合无时钟 fail-closed `E105`。
+- **`parse_quartus_qor`**（P2-2）Intel Quartus QoR：资源 + Fmax 门禁，识别
+  「fit 失败但报告仍完整」`E106`。
+- **`parse_openlane_qor`**（P2-2）OpenLane/OpenROAD 流片门禁：`flow_errors`
+  `E107`、DRC `E108`（缺失证据不算通过）。
+- `run_formal` 增强（非新工具）：**反例闭环**——证伪时导出 SAT 模型并解成
+  首个违规拍 + 前一拍寄存器快照。
+
+### Changed
+- **`eda_campaign.py` 2,360 行拆分为 `eda/` 六模块**（parsers/cdc/netlist/
+  formal/remote/yosys）+ 112 行门面，门面重导出**同一对象**（`is` 断言）。
+- `detect_cdc` 深化：多 bit 总线逐 bit 同步 `E093`、异步复位跨域
+  `E094`/`W116`；**F-01 修正**：位宽 > 1 的跨域触发器一律告警（向量整体两级
+  同步与拆开写在综合后等价）。
+- `diagnose_waveform`：协议事务级摘要（AXI4/AXIS/APB/AHB 各通道完成数与延迟）
+  + FST 透明回退（自动查找 `fst2vcd`，`FPGA_TOOLBOX_FST2VCD` 可指定）。
+- `suggest_mutations` 接通 slang CST（`data.targeting` 区分 `slang_cst`/`regex`）。
+
+### Fixed（外部代码审查 12 项缺陷，4 项 P0）
+- **F-01** CDC 多 bit 向量两级同步被误判安全（最常见的 Verilog CDC 错误漏报）。
+- **F-02** Quartus 缺 Fmax 时静默放行 + 标准 `used / total ( % )` 行解析不出。
+- **F-03** `constraint_lint` 四条规则同时失效（W112 死代码、E102/W114 误报、
+  `_strip_comments` 转义）。
+- **F-04** 远程 SSH/SCP 选项注入（`host=-Fevil.cfg` 通过白名单）。
+- **F-05** 包内 `_data/FEATURES.md` 过期快照被优先读取（MCP 丢失 19 个诊断码）；
+  Layer 5 新增两者一致性 + 「每个码必须有表格行」校验。
+- **F-06** MCP `_stdout_lock` 裸 acquire（异常即永久死锁）+ HTTP 无读超时。
+- **F-07** `NaN`/`Inf` 绕过所有数值门禁（`x < NaN` 恒假）。
+- **F-08** `coverage.dat` 中间文件写源目录且不清理。
+- **F-09** 沙箱 `../` 相对 include 误报缺失。
+- **F-10** OpenLane 科学计数法 `1.5e-3` 被截成 `1.5`（放大 1000 倍）。
+- **F-11** `E003`–`E006` 未入码表（长期被 README 的 `E000–E015` 区间豁免）；
+  本文件版本断层。
+- **F-12** 5 处死常量 `_NUM`、`tb_emitter.py` 裸 assert、
+  `parse_formal_result` 误加 `@_requires_tool("yosys")`。
+
+### Added（工程机制）
+- `scripts/check_zero_eda.py`：打桩 `shutil.which` 后在子进程重跑测试，按**测试
+  函数**归因 skip，找出「声明零依赖却被跳过」的测试。当场抓到 9 个从未执行过的
+  测试。已接入 CI 的 `test-no-eda` job。
+- `scripts/stress_real_ip.py`：用 PicoRV32 + Ibex 压测真实开源 IP（28 项具体
+  断言）。首跑抓到 `rst_ni` 复位命名识别缺失。
+- Layer 5 新增：文档工具数对账、`_data/FEATURES.md` 与 docs 一致、
+  每个诊断码必须有码表行。
+
+### 测试基线
+- 29 个原子工具 · 90 个诊断码 · 157 个 changelog 条目
+- 六层不变量门禁全绿；CI 8 job 全绿（含 windows-latest / zero-EDA / no-slang）
+
 ## [0.16.15] — slang_mutation_targets：CST 遍历修复（slang_backend 辅助函数，非注册工具）
 
 P1「slang AST 变异定位」落地：`slang_mutation_targets` 用 slang CST 找出可变异
@@ -1040,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **157** · [代码审查 F-06 / F-11 / F-12：MCP 死锁面、诊断码表缺行、代码卫生](changelog/157-audit-f06-f11-f12.md)
 - **156** · [外部代码审查 12 项缺陷：4 项 P0 全部复现并修复](changelog/156-audit-12-defects-fixed.md)
 - **155** · [P3-1：真实开源 IP 压测 —— 当场抓到 `rst_ni` 复位命名识别缺失](changelog/155-real-ip-stress-p3-1.md)
 - **154** · [CI 真实失败（仅 windows-latest）：`.py` 转换器无法直接执行（WinError 193）](changelog/154-win-py-converter-exec.md)
@@ -1051,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **148** · [P2-2：新增 `parse_quartus_qor` + `parse_openlane_qor`（第 28、29 个工具）](changelog/148-quartus-openlane-qor.md)
 - **147** · [CI 真实失败记录：新增 `cex.py` 在 zero-EDA job 打红 Layer 4（6 个 test job 全红）](changelog/147-l4-cex-zeroda-coverage.md)
 - **146** · [P1-1 反例闭环：`run_formal` 证伪时给出「首个违规拍 + 前一拍寄存器快照」](changelog/146-formal-counterexample-loop.md)
-- **145** · [新增第 27 个工具 `lint_constraints`：XDC/SDC 约束防静默通过 lint（P1-3）](changelog/145-lint-constraints.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

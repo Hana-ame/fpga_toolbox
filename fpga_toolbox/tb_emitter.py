@@ -51,7 +51,12 @@ def _emit_apb_slave_model(u: CompiledUnitIR) -> str:
     """Emit a Verilator-clean (-Wall, zero WIDTHEXPAND) behavioral APB slave responder for dual-side bridge DUTs."""
     b, tp = u.boundary, u.test_plan
     apb = b.apb
-    assert apb is not None
+    # **代码审查 F-12（P2）**：生产代码不用裸 `assert` ——
+    # `python -O` 会把 assert 整个编译掉，这个不变量就静默消失了。
+    if apb is None:
+        raise ValueError(
+            "internal: APB interface must have been resolved before emission; "
+            "got None. This is a bug in the caller, not in the user's input.")
     aw, dw, wait_c = apb.addr_width, apb.data_width, max(0, apb.wait_cycles)
     regs = tp.register_rules
     ills = tp.illegal_addr_rules

@@ -430,18 +430,46 @@ def _check_layer5_intent_and_docs() -> Tuple[bool, str]:
         declared.update(re.findall(r'"([EW]\d{3})"',
                                    p_.read_text(encoding="utf-8", errors="ignore")))
     doc_codes = set(re.findall(r"([EW]\d{3})", doc_src))
-    # 范围概括（如 "E000–E015"）视为覆盖了区间内的码 —— README/USER_MANUAL 用
-    # 这种写法列举整段诊断码，逐码核对会把它们全部误判为缺失。
-    for m in re.finditer(r"(E\d{3})\s*[-–—]\s*(E\d{3})", doc_src):
+
+    # 范围概括（如 "E000–E015"）的**正确用法**：README 用它做概览，不该因此
+    # 要求每个码都在 README 里单独出现。所以先把区间展开、视作"已在文档中出现"。
+    ranged: set = set()
+    for m in re.finditer(r"([EW]\d{3})\s*[-–—]\s*([EW]\d{3})", doc_src):
         lo, hi = m.group(1), m.group(2)
-        if lo[0] == hi[0] == "E":
+        if lo[0] == hi[0]:
             for n in range(int(lo[1:]), int(hi[1:]) + 1):
-                doc_codes.add(f"E{n:03d}")
-    undocumented = sorted(c for c in declared if c not in doc_codes)
+                ranged.add(f"{lo[0]}{n:03d}")
+
+    # **但范围概览不能替代码表条目**（真实缺陷，见 changelog/157）。
+    # 旧实现把区间直接并进 `doc_codes`，等价于「只要 README 写了
+    # `E000–E015`，区间里每个码都算已登记」——于是 E003/E004/E005/E006
+    # 在 FEATURES 的码表里**从来没有独立行**，却因为落在区间内而被永久豁免。
+    # MCP 的 `resources/read` 只解析码表表格行，用户/Agent 因此拿不到这 4 个
+    # 码的含义。
+    #
+    # 现在的口径：
+    #   * 必须出现在文档某处  -> 由 ranged ∪ doc_codes 覆盖（范围概览可以满足）
+    #   * 必须在**码表**有独立行 -> 由 features_table_codes 覆盖（范围概览不能满足）
+    documented_anywhere = doc_codes | ranged
+    undocumented = sorted(c for c in declared if c not in documented_anywhere)
     if undocumented:
         return False, (f"{len(undocumented)} diagnostic code(s) used in the package "
                        f"but not documented in docs/FEATURES.md or README.md: "
                        f"{undocumented}")
+    # 只对**主功能手册**要求表格行（README 是概览，允许只写区间）
+    _features_txt = (ROOT / "docs" / "FEATURES.md").read_text(encoding="utf-8",
+                                                             errors="ignore")
+    features_table_codes = set(
+        re.findall(r"^\|\s*`([EW]\d{3})`", _features_txt, re.MULTILINE))
+    no_row = sorted(c for c in declared if c not in features_table_codes)
+    if no_row:
+        return False, (
+            f"{len(no_row)} diagnostic code(s) appear in range summaries or prose "
+            f"but have no row in the docs/FEATURES.md code table: {no_row}. "
+            f"MCP resources/read parses that table, so these codes are invisible "
+            f"to agents. A range like `E000-E015` in README does NOT substitute "
+            f"for per-code table rows (that is exactly how E003-E006 stayed "
+            f"undocumented).")
 
     # 5. 版本号与工具总数一致性门禁（P0 治理项）：README/USER_MANUAL/FEATURES 的
     #    标题口径会随发布漂移（实测 README 停在 v0.11.0、USER_MANUAL 停在 v0.7.0+，

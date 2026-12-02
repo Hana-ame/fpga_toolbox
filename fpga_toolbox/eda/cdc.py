@@ -37,7 +37,6 @@ from ..core.types import err_result, ok_result
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
 # `delivered=10,000` 会被截成 10，导致**静默错判通过**。
-_NUM = r"\d[\d,]*"
 
 
 # Yosys 的时序单元 cell 家族。**不能只匹配 `$dff`** —— 真实 RTL 罕见裸

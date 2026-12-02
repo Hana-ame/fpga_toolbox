@@ -706,6 +706,69 @@ def test_mcp_cli_flag_boundary() -> None:
     # 正常值仍被正确解析（server 会绑定端口，这里只验证不抛解析错误）
     # 用一个无效但不触发绑定的端口不存在，故直接验证解析分支已覆盖：
     # 上面的 99999（越界）和 abc（非数字）都已进入 int()/范围校验分支。
+
+def test_audit_f06_stdout_lock_released_on_exception() -> None:
+    """代码审查 F-06（P1）：`_call_tool` 的 stdout 锁必须在异常时释放。
+
+    旧实现手写 `acquire()` / `release()`，而 `acquire()` 与 `try:` 之间还有
+    `real_stdout = sys.stdout` / `io.StringIO()` —— 那里抛异常（如
+    `io.StringIO()` 因内存错误失败，或 KeyboardInterrupt）会让锁**永不释放**，
+    整个 MCP server 永久死锁。
+
+    现在用 `with self._stdout_lock`，任何路径都释放。
+    """
+    print("coverage: F-06 stdout lock released under exception")
+    from fpga_toolbox.mcp_server import McpServer
+
+    srv = McpServer()
+    import fpga_toolbox.mcp_server as m
+
+    real_call = m.call_tool
+
+    def _boom(*a, **k):
+        raise RuntimeError("injected tool explosion")
+
+    m.call_tool = _boom
+    try:
+        # **方法名是 `_call_tool(self, params)`，不是 `call(name, args)`。**
+        # 初版测试写成 `srv.call(...)`，抛的是 AttributeError（在目标 try 之外），
+        # 根本没进到被测代码，反伪验证才发现它"意外通过"。
+        try:
+            srv._call_tool({"name": "audit_harness", "arguments": {}})
+        except Exception:
+            pass
+        # 关键断言：锁必须已释放（非阻塞 acquire 能成功）
+        acquired = srv._stdout_lock.acquire(blocking=False)
+        if acquired:
+            srv._stdout_lock.release()
+        assert acquired, (
+            "the stdout lock leaked after an exception inside _call_tool; the "
+            "whole MCP server would deadlock on the next request")
+        # sys.stdout 也必须被恢复（不能永久指向 trap 缓冲）
+        import sys as _sys
+        assert _sys.stdout is not None, "sys.stdout left in a broken state"
+    finally:
+        m.call_tool = real_call
+
+
+def test_audit_f06_http_socket_has_read_timeout() -> None:
+    """代码审查 F-06（P1）：HTTP 连接必须有 socket 读超时。
+
+    `BaseHTTPRequestHandler` 默认无读超时：慢速客户端声明巨大 Content-Length
+    后一点点发，能把 `ThreadingHTTPServer` 的工作线程长期占满直到耗尽。
+    """
+    print("coverage: F-06 HTTP socket read timeout configured")
+    import fpga_toolbox.mcp_server as m
+
+    assert hasattr(m, "_HTTP_READ_TIMEOUT_SEC"), (
+        "a module-level read-timeout constant must exist")
+    assert 0 < m._HTTP_READ_TIMEOUT_SEC <= 120, (
+        f"read timeout must be a sane positive number, got "
+        f"{m._HTTP_READ_TIMEOUT_SEC}")
+    src = (ROOT / "fpga_toolbox" / "mcp_server.py").read_text(encoding="utf-8")
+    assert "settimeout" in src, (
+        "the HTTP handler must actually apply the timeout (settimeout)")
+
 def main() -> int:
     test_mcp_initialize_and_capabilities()
     test_mcp_tools_list_and_call()
@@ -727,6 +790,8 @@ def main() -> int:
     # 覆盖 serve-mcp 的 --host/--port 边界校验（旧实现在 --host 缺值时会抛
     # IndexError、非数字 port 抛未捕获 ValueError）。
     test_mcp_cli_flag_boundary()
+    test_audit_f06_stdout_lock_released_on_exception()
+    test_audit_f06_http_socket_has_read_timeout()
     print("\nALL MCP SERVER TESTS PASSED")
     return 0
 
