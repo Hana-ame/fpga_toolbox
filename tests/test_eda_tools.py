@@ -1035,6 +1035,201 @@ def test_eda_subpackage_split_keeps_facade_contract() -> None:
     assert TOOL_REGISTRY["detect_cdc"]["fn"] is cdc.tool_detect_cdc
 
 
+
+def test_lint_constraints_catches_misspelled_port() -> None:
+    """E100：create_clock 指向拼错的端口 —— 最典型的「约束全空转」。
+
+    真实行为：Vivado 只打印
+        WARNING: [Vivado 12-584] No ports matched 'aclk_x'
+    然后继续跑完，时序报告里所有路径 unconstrained、WNS/TNS = 0.000。报告
+    看起来完美，实际上一个时钟都没约束。这里锁住「拼错端口必须被拦下」，
+    并检查它给出了最接近的候选名（否则用户拿到报错仍不知道拼错成什么）。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        dut = Path(td) / "dut.sv"
+        dut.write_text(
+            "module dut (input logic aclk, input logic rst_n, input logic d,\n"
+            "  output logic q);\n"
+            "  always_ff @(posedge aclk) q <= d;\n"
+            "endmodule\n", encoding="utf-8")
+        xdc = Path(td) / "bad.xdc"
+        xdc.write_text(
+            "create_clock -period 10.000 -name aclk [get_ports aclk_x]\n",
+            encoding="utf-8")
+        r = call_tool("lint_constraints",
+                      {"constraint_path": str(xdc), "rtl_file": str(dut)})
+        assert r["ok"] is False, r
+        codes = {x["code"] for x in r["diagnostics"]}
+        assert "E100" in codes, r["diagnostics"]
+        e100 = [x for x in r["diagnostics"] if x["code"] == "E100"][0]
+        assert "aclk_x" in e100["message"], e100
+        # 必须给出最接近的候选，否则用户只知道错了、不知道错在哪
+        assert "aclk" in e100["message"], e100
+
+        # 反证：端口名正确时必须放行（否则工具就是在无差别报错）
+        ok_xdc = Path(td) / "good.xdc"
+        ok_xdc.write_text(
+            "create_clock -period 10.000 -name aclk [get_ports aclk]\n"
+            "set_input_delay -clock aclk 2.0 [get_ports d]\n",
+            encoding="utf-8")
+        r2 = call_tool("lint_constraints",
+                       {"constraint_path": str(ok_xdc), "rtl_file": str(dut)})
+        assert r2["ok"] is True, (
+            f"correct constraint file must pass, got {r2.get('diagnostics')}")
+        assert r2["data"]["error_count"] == 0, r2["data"]
+
+
+def test_lint_constraints_catches_inert_semantics() -> None:
+    """E101/E102/E103/E104 + W110/W111/W112：语法合法但语义空转的写法。
+
+    这些内容全部**不是** Tcl 语法错误 —— Vivado/DC 会照单全收并继续。
+    逐个注入，确认每一个都被拦下，包括：
+      * 缺 -period / -period 为 0（该时钟被忽略）
+      * -clock 引用了从未创建的时钟（约束被静默丢弃）
+      * 重复 create_clock（后者覆盖前者）
+      * create_generated_clock 缺 -source
+      * 整个文件无 create_clock
+      * set_false_path 两端 all_clocks（几乎放过整个设计）
+      * -datapath_only 掩码 CDC 却没有时钟组声明
+    """
+    with tempfile.TemporaryDirectory() as td:
+        # --- 缺 -period 与 -period <= 0 ---
+        p1 = Path(td) / "period.xdc"
+        p1.write_text(
+            "create_clock -name clk0 [get_ports aclk]\n"
+            "create_clock -period 0 -name clk1 [get_ports aclk]\n",
+            encoding="utf-8")
+        r = call_tool("lint_constraints", {"constraint_path": str(p1)})
+        assert r["ok"] is False, r
+        codes = {x["code"] for x in r["diagnostics"]}
+        assert "E101" in codes, r["diagnostics"]
+        assert sum(1 for x in r["diagnostics"] if x["code"] == "E101") == 2, (
+            "both missing -period and non-positive -period must be flagged")
+
+        # --- 引用从未创建的时钟 ---
+        p2 = Path(td) / "badclock.xdc"
+        p2.write_text(
+            "create_clock -period 10 -name realclk [get_ports aclk]\n"
+            "set_input_delay -clock nosuchclk 2.0 [get_ports d]\n",
+            encoding="utf-8")
+        r = call_tool("lint_constraints", {"constraint_path": str(p2)})
+        assert r["ok"] is False, r
+        e102 = [x for x in r["diagnostics"] if x["code"] == "E102"]
+        assert e102, r["diagnostics"]
+        assert "nosuchclk" in e102[0]["message"], e102
+
+        # --- 重复 create_clock ---
+        p3 = Path(td) / "dup.xdc"
+        p3.write_text(
+            "create_clock -period 10 -name c [get_ports aclk]\n"
+            "create_clock -period 5 -name c [get_ports aclk]\n",
+            encoding="utf-8")
+        r = call_tool("lint_constraints", {"constraint_path": str(p3)})
+        assert r["ok"] is False, r
+        assert any(x["code"] == "E103" for x in r["diagnostics"]), r["diagnostics"]
+
+        # --- generated clock 缺 -source ---
+        p4 = Path(td) / "gen.xdc"
+        p4.write_text(
+            "create_clock -period 10 -name base [get_ports aclk]\n"
+            "create_generated_clock -name gen -divide_by 2 [get_pins ff/Q]\n",
+            encoding="utf-8")
+        r = call_tool("lint_constraints", {"constraint_path": str(p4)})
+        assert r["ok"] is False, r
+        assert any(x["code"] == "E104" for x in r["diagnostics"]), r["diagnostics"]
+
+        # --- 整个文件无 create_clock + 全放过 false path ---
+        p5 = Path(td) / "empty.xdc"
+        p5.write_text(
+            "set_false_path -from [all_clocks] -to [all_clocks]\n",
+            encoding="utf-8")
+        r = call_tool("lint_constraints", {"constraint_path": str(p5)})
+        assert r["ok"] is False, r
+        codes = {x["code"] for x in r["diagnostics"]}
+        # 整个集合无 create_clock -> E105 fail-closed（不只是 warning）
+        assert "E105" in codes, r["diagnostics"]
+        assert "W110" in codes, r["diagnostics"]
+        assert "W111" in codes, r["diagnostics"]
+
+
+def test_lint_constraints_no_files_is_not_clean() -> None:
+    """目录里没有约束文件 -> W113 且 clean=False。
+
+    「没检查」绝不能等于「检查通过」—— 这是本仓库反复强调的口径
+    （lint_tb 的 W055 同理）。空目录返回 ok=True 会让调用方误以为约束没问题。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        empty_dir = Path(td) / "no_constraints"
+        empty_dir.mkdir()
+        (empty_dir / "readme.txt").write_text("nothing here\n", encoding="utf-8")
+        r = call_tool("lint_constraints", {"constraint_path": str(empty_dir)})
+        assert r["ok"] is False, r
+        assert r["data"]["scanned_anything"] is False, r["data"]
+        codes = {x["code"] for x in r["diagnostics"]}
+        assert "W113" in codes, r["diagnostics"]
+        # 不存在的路径要结构化报错，不是抛栈
+        r2 = call_tool("lint_constraints",
+                       {"constraint_path": str(Path(td) / "nope.xdc")})
+        assert r2["ok"] is False, r2
+
+
+def test_lint_constraints_rtl_clocks_unconstrained() -> None:
+    """W114：RTL 有两个时钟端口，约束只覆盖其中一个 -> 告警另一个。
+
+    这是真实漏报场景：设计里 `aclk` 与 `clk2` 两个时钟域，约束文件只写了
+    `aclk`，`clk2` 域的全部路径 unconstrained，时序报告却显示干净。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        dut = Path(td) / "two_clk.sv"
+        dut.write_text(
+            "module two_clk (input logic aclk, input logic clk2,\n"
+            "  input logic d, output logic q, output logic q2);\n"
+            "  always_ff @(posedge aclk) q <= d;\n"
+            "  always_ff @(posedge clk2) q2 <= d;\n"
+            "endmodule\n", encoding="utf-8")
+        xdc = Path(td) / "partial.xdc"
+        xdc.write_text(
+            "create_clock -period 10 -name aclk [get_ports aclk]\n",
+            encoding="utf-8")
+        r = call_tool("lint_constraints",
+                      {"constraint_path": str(xdc), "rtl_file": str(dut)})
+        codes = {x["code"] for x in r["diagnostics"]}
+        assert "W114" in codes, r["diagnostics"]
+        w = [x for x in r["diagnostics"] if x["code"] == "W114"][0]
+        assert "clk2" in w["message"], w
+        # 非 strict 时仅 warning，不该整体失败
+        assert r["ok"] is True, r.get("error")
+        # strict 时同一份输入必须失败
+        r2 = call_tool("lint_constraints",
+                       {"constraint_path": str(xdc), "rtl_file": str(dut),
+                        "strict": True})
+        assert r2["ok"] is False, r2
+
+
+def test_lint_constraints_handles_continuations_and_comments() -> None:
+    """Tcl 续行与注释不能干扰判定。
+
+    XDC 里把一条命令拆成多行是常态，注释里出现 `create_clock` 也很常见
+    （比如模板被注释掉）。若不先剥注释/合并续行，就会出现两类错：
+    把注释掉的 create_clock 当成生效（假通过），或把断行命令解析失败（假报错）。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        xdc = Path(td) / "multi.xdc"
+        xdc.write_text(
+            "# create_clock -period 999 -name ghost [get_ports aclk]\n"
+            "create_clock -period 10 \\\n"
+            "    -name realclk \\\n"
+            "    [get_ports aclk]\n",
+            encoding="utf-8")
+        r = call_tool("lint_constraints", {"constraint_path": str(xdc)})
+        assert r["ok"] is True, (
+            f"continued create_clock should parse cleanly, got {r.get('diagnostics')}")
+        stats = r["data"]["files"][0]
+        assert stats["create_clock_count"] == 1, stats
+        # 注释里的 ghost 不能算成已创建时钟
+        assert "ghost" not in stats["created_clocks"], stats
+        assert "realclk" in stats["created_clocks"], stats
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -1066,6 +1261,11 @@ def main() -> int:
     test_coverage_driven_mutations_never_land_on_uncovered_lines()
     test_cdc_rtlil_helpers_zero_eda()
     test_detect_cdc_comb_before_sync_not_downgraded()
+    test_lint_constraints_catches_misspelled_port()
+    test_lint_constraints_catches_inert_semantics()
+    test_lint_constraints_no_files_is_not_clean()
+    test_lint_constraints_rtl_clocks_unconstrained()
+    test_lint_constraints_handles_continuations_and_comments()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 

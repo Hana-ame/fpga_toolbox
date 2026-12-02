@@ -1,12 +1,12 @@
-# fpga_toolbox v0.17.0 — 融合版 AI Agent FPGA 验证工具箱
+# fpga_toolbox v0.18.0 — 融合版 AI Agent FPGA 验证工具箱
 
 将 **`fpga_toolbox`** 的 AI Agent / MCP 控制面与 **`agent/verilog`** 沉淀出的硬件验证与反静默通过护栏融为一体：
 
-- **控制面（零 EDA 强依赖，仅 PyYAML）**：26 个原子工具统一走 `ToolResult(ok / tool / data / diagnostics / error)` 信封，自动导出 MCP JSON Schema 与 CLI 子命令。
+- **控制面（零 EDA 强依赖，仅 PyYAML）**：27 个原子工具统一走 `ToolResult(ok / tool / data / diagnostics / error)` 信封，自动导出 MCP JSON Schema 与 CLI 子命令。
 - **验证与防假通过护栏**：支持 APB 协议分类、SV `interface/modport` 识别与可选 `slang` AST 后端、位域契约校验（兼容 `apb-regfile-spec/v2`）、三套静态反踩坑 Lint（时钟竞争 / AXI 握手 / 静默通过）、参数化变异测试（`try/finally` 强还原 + 残留拦截）、Verilator ≥ 5.040 封装与故障注入自审计。
 - **参考靶场（`examples/axi_apb_ref/`）**：完整保留原 `agent/verilog` 的 AXI4-Lite ↔ APB 串行/并发桥、25 个 Verilator 测试套件、VIP/UVM-lite 与 `regfile_spec.json` 作为跨库集成回归基准。
 
-## 26 个原子工具一览
+## 27 个原子工具一览
 
 | # | 工具 | 职责 |
 |---|---|---|
@@ -25,6 +25,7 @@
 | 13 | `audit_harness` | 故障注入式自审计（A1–A22），证明验证护栏出错时不会静默通过 |
 | 14–17 | `parse_uvm_log` / `parse_dc_pt_qor` / `aggregate_seed_medians` / `generate_remote_run_script` | 商业 EDA 日志解析（VCS/UVM、DC/PT QoR）、多 seed 中位数聚合、远端启动脚本生成 —— 均无需 EDA 许可证 |
 | 18 | `suggest_mutations` | 自动生成变异规格：解析 RTL 按结构产出 `mutation_runner` 可直接消费的变异（比较/边界/逻辑/位运算算子），解决手写 `mutations.yaml` 成本高 |
+| 19–27 | `coverage_gate` / `parse_vivado_qor` / `parse_yosys_stat` / `parse_yosys_lint` / `run_yosys_lint` / `detect_cdc` / `run_formal` / `clean_pt_netlist`（见 12 行）/ **`lint_constraints`** | EDA 控制面：覆盖率门禁、厂商 QoR 解析、综合 lint、CDC 检测、形式验证，以及 **XDC/SDC 约束防静默通过 lint**（拼错端口/无时钟/引用未创建时钟） |
 
 ### 多总线原生测试台（`protocol=`）
 
@@ -53,6 +54,27 @@ APB→AXI4 / PCIe→AXI4 / AXI4→DDR3）+ `soc_fabric/`（SPI/ETH/PM/LTSSM）+ 
   未克隆子模块）。此时 `resolve_deps` 会返回 `closure_is_complete: false`，明确告知依赖
   闭包不完整，不要把该文件清单直接当作可编译沙箱。
 
+**`lint_constraints`（XDC/SDC 约束防静默通过）专用码 `E100–E105` / `W110–W115`**：
+
+约束文件是「静默通过」重灾区 —— 端口名拼错时 Vivado/DC 只报
+`WARNING: No ports matched` 然后继续跑完，时序报告里所有路径 unconstrained、
+WNS/TNS 全为 0，看起来完美。本工具只查**语法合法但语义空转**的写法：
+
+| 码 | 含义 |
+|---|---|
+| `E100` | `create_clock` 指向 RTL 顶层不存在的端口（给 `--rtl-file` 时启用；附最接近的候选名） |
+| `E101` | `create_clock` 缺 `-period`，或 `-period` 非正数（该时钟被忽略） |
+| `E102` | `-clock`/`-source`/`[get_clocks]` 引用了从未 `create_clock` 的时钟（约束被静默丢弃） |
+| `E103` | 同一对象被多次 `create_clock`（后者静默覆盖前者） |
+| `E104` | `create_generated_clock` 缺 `-source`（无法推导，通常被忽略） |
+| `E105` | **整个被扫描集合**无任何 `create_clock`；全部路径 unconstrained，时序报告「干净」是幻觉（fail-closed） |
+| `W110` | 整个文件没有任何 `create_clock`（所有路径 unconstrained） |
+| `W111` | `set_false_path` 两端都用 `all_clocks`/`all_registers`（几乎放过整个设计） |
+| `W112` | `set_max_delay -datapath_only` 掩码 CDC 却没有任何时钟组/false path 声明 |
+| `W113` | 目录模式下没找到任何约束文件（「没检查」≠「检查通过」） |
+| `W114` | RTL 里的时钟端口未被任何 `create_clock` 覆盖 |
+| `W115` | `set_input_delay`/`set_output_delay` 缺 `-clock`（延迟不挂任何时钟域，无效） |
+
 **`eda_campaign`（Synopsys VCS/DC/PT 论文复跑集成）专用码 `E046–E050`**：
 
 | 码 | 含义 |
@@ -70,7 +92,7 @@ APB→AXI4 / PCIe→AXI4 / AXI4→DDR3）+ `soc_fabric/`（SPI/ETH/PM/LTSSM）+ 
 ## 作为 MCP 服务接入 Agent 客户端
 
 `serve-mcp` 在 **stdio** 上提供 MCP（JSON-RPC 2.0）服务，让 Claude Desktop / Cursor
-等客户端直接调用这 26 个原子工具。**零外部依赖** —— 只用标准库，不需要装任何
+等客户端直接调用这 27 个原子工具。**零外部依赖** —— 只用标准库，不需要装任何
 MCP SDK，与「仅 PyYAML」的部署口径一致。
 
 ### Claude Desktop
@@ -119,7 +141,7 @@ printf '%s\n' \
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商（支持 2025-06-18 / 2025-03-26 / 2024-11-05 / 2024-10-07，未知版本回落最新） |
-| `tools/list` / `tools/call` | 26 个工具；结果同时给出 `content[0].text` 与 **`structuredContent`**（强类型客户端可直读） |
+| `tools/list` / `tools/call` | 27 个工具；结果同时给出 `content[0].text` 与 **`structuredContent`**（强类型客户端可直读） |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `diagnose_waveform` | **波形诊断工具**：把 VCD 压缩成文本结论 —— 首个 X/Z 传播点（信号+时刻）、握手死锁窗口（VALID 拉高后 READY 从未拉高）、恒定信号；零外部依赖 |
 | `prompts/list` / `prompts/get` | 标准流程：`rtl-to-mutation-audit`、`debug-failing-simulation`、`analyze-eda-campaign` |
@@ -178,7 +200,7 @@ Markdown 是唯一事实源，HTML 由它派生（带侧栏目录 + 页内搜索
 
 | Markdown | HTML | 内容 |
 |---|---|---|
-| [`docs/FEATURES.md`](docs/FEATURES.md) | [`docs/FEATURES.html`](docs/FEATURES.html) | **功能手册**：26 个工具的用途、参数与真实输出，诊断码总表，三种调用方式，边界与已知限制 |
+| [`docs/FEATURES.md`](docs/FEATURES.md) | [`docs/FEATURES.html`](docs/FEATURES.html) | **功能手册**：27 个工具的用途、参数与真实输出，诊断码总表，三种调用方式，边界与已知限制 |
 | [`docs/EXAMPLES.md`](docs/EXAMPLES.md) | [`docs/EXAMPLES.html`](docs/EXAMPLES.html) | **示例集**：10 个可直接运行的端到端示例（契约生成链、多协议 TB、静默通过检测、变异测试、三源日志归一化、PT 网表清理、自审计、沙箱逃逸） |
 
 重新生成 HTML（改了 md 之后必须执行，CI 会校验同步）：

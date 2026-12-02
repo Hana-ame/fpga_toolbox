@@ -1,6 +1,6 @@
 # fpga_toolbox 功能手册
 
-面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。26 个原子工具，统一信封、
+面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。27 个原子工具，统一信封、
 统一错误码、可直接从 MCP / CLI / Python 三处调用。
 
 ---
@@ -35,7 +35,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
-                    │  26 个原子工具（纯函数）      │
+                    │  27 个原子工具（纯函数）      │
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，26 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，27 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -740,6 +740,28 @@ python3 -m fpga_toolbox audit_harness
 | `E090` | 覆盖率报告无法解析（不是 `# SystemC::Coverage` 报告且 `verilator_coverage` 不可用）；fail-closed，绝不隐式通过 |
 | `E091` | 覆盖率门禁失败：line/toggle/branch 覆盖率低于配置下限（`min_line`/`min_toggle`/`min_branch`） |
 
+### `lint_constraints` 专用（XDC/SDC 约束防静默通过）
+
+约束文件是「静默通过」重灾区：端口名拼错时 Vivado/DC 只报
+`WARNING: No ports matched` 然后**继续跑完**，时序报告里所有路径
+unconstrained、WNS/TNS 全为 0，看起来完美。本工具只查**语法合法但语义空转**
+的写法：
+
+| 码 | 含义 |
+|---|---|
+| `E100` | `create_clock` 指向 RTL 顶层不存在的端口（给 `--rtl-file` 时启用；附最接近候选名） |
+| `E101` | `create_clock` 缺 `-period`，或 `-period` 非正数（该时钟被忽略） |
+| `E102` | `-clock`/`-source`/`[get_clocks]` 引用从未 `create_clock` 的时钟（约束被静默丢弃） |
+| `E103` | 同一对象被多次 `create_clock`（后者静默覆盖前者） |
+| `E104` | `create_generated_clock` 缺 `-source`（无法推导，通常被忽略） |
+| `E105` | **整个被扫描集合**无任何 `create_clock`；全部路径 unconstrained —— fail-closed |
+| `W110` | 单个文件内无 `create_clock`（把一个设计拆到多个 xdc 是合法写法，故仅 warning） |
+| `W111` | `set_false_path` 两端都用 `all_clocks`/`all_registers`（几乎放过整个设计） |
+| `W112` | `set_max_delay -datapath_only` 掩码 CDC 却没有任何时钟组/false path 声明 |
+| `W113` | 目录模式下没找到任何约束文件（「没检查」≠「检查通过」） |
+| `W114` | RTL 里的时钟端口未被任何 `create_clock` 覆盖 |
+| `W115` | `set_input_delay`/`set_output_delay` 缺 `-clock`（延迟不挂任何时钟域，无效） |
+
 ### `parse_yosys_lint` 专用（综合侧 Lint 门禁）
 
 | 码 | 含义 |
@@ -800,7 +822,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 26 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 27 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

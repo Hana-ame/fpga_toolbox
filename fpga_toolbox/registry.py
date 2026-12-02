@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 from typing import Any, Callable, Dict, List, Optional
 
+from .constraint_lint import tool_lint_constraints
 from .core.types import err_result
 from .coverage_gate import tool_coverage_gate
 from .eda_campaign import (
@@ -307,6 +308,20 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "depth": {"type": "integer", "description": "Number of cycles to unroll (bounded model check depth, default 20). Guards against false negatives: a property that first fails after this many cycles is NOT detected. Increase it to cover a full counter rollover or long handshake sequences."},
             },
             "required": ["rtl_file"],
+            "additionalProperties": False
+        },
+    },
+    "lint_constraints": {
+        "fn": tool_lint_constraints,
+        "description": "Static anti-silent-pass lint for XDC/SDC timing constraint files. Catches constraints that are syntactically valid but semantically inert: create_clock targeting a misspelled port, missing/non-positive -period, references to never-created clocks, duplicate create_clock, generated clock without -source, all_clocks false paths, and RTL clocks left unconstrained. Vivado/DC only WARN on these and still emit a 'clean' timing report, so this lints before synthesis. Pure text analysis; pass --rtl-file to enable port-existence cross-checking (E100).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "constraint_path": {"type": "string", "description": "Path to a .xdc/.sdc constraint file, or a directory to scan recursively."},
+                "rtl_file": {"type": "string", "description": "Optional RTL top-level file. When given, enables E100 (create_clock targets a port that does not exist) and W114 (RTL clock port left unconstrained)."},
+                "strict": {"type": "boolean", "description": "Treat warnings as failures (clean=False)."},
+            },
+            "required": ["constraint_path"],
             "additionalProperties": False
         },
     },
