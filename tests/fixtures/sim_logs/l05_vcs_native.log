@@ -1,0 +1,9 @@
+Chronologic VCS simulator copyright 1991-2023
+Contains Synopsys proprietary information.
+Compiler version S-2023.03; Runtime version S-2023.03
+
+Error-[NOA] Null object access
+  tb.sv, 45
+  Null object access on class handle.
+
+1 error

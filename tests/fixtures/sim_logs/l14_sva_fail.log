@@ -1,0 +1,3 @@
+Error: "tb.sv", 88: tb.gen_assert: started at 100ns failed
+Error: Assertion failed in tb.sv line 95
+FATAL: tb.sv:99: assertion failed

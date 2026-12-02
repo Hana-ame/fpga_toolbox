@@ -1,0 +1,7 @@
+$ verilator --binary -j 0 tb.sv
+%Warning-WIDTH: tb.sv:12:7: Operator ASSIGN expects 8 bits on the Assign RHS
+   12 |     assign y = a;
+      |                  ^
+                       ... For warning description see https://verilator.org/warn/WIDTH
+%Error: tb.sv:20:5: Exiting due to 1 warning(s)
+- tb.sv:20: Verilog $finish

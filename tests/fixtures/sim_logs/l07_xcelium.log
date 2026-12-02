@@ -1,0 +1,3 @@
+xmelab: *W,CUVWSP : 1 CUVWSP port size warning
+xmsim: *E,TRNULLID: NULL pointer dereference at time 100 NS
+xmsim: *E,ASRTST: Assertion failed at time 200 NS

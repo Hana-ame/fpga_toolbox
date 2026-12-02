@@ -1,0 +1,5 @@
+# ** Error: (vsim-3033) tb.sv(45): Instantiation of 'missing_mod' failed.
+#    Time: 0 ns  Iteration: 0  Instance: /tb
+# ** Warning: (vsim-3015) tb.sv(60): Port size mismatch.
+# ** Note: $finish    : tb.sv(100)
+#    Time: 500 ns  Iteration: 2  Instance: /tb

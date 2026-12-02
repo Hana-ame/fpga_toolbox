@@ -1,0 +1,13 @@
+UVM_INFO @ 0: reporter [RNTST] Running test base_test...
+UVM_INFO @ 100: uvm_test_top.env.agent [MON] Transaction received
+UVM_WARNING @ 200: uvm_test_top.env [CMP] Scoreboard mismatch pending
+UVM_ERROR @ 300: uvm_test_top.env [CMP] Data mismatch: exp=8'hA5 got=8'h5A
+UVM_FATAL @ 400: uvm_test_top [TIMEOUT] Timeout waiting for response
+
+--- UVM Report Summary ---
+
+** Report counts by severity
+UVM_INFO :   42
+UVM_WARNING :    1
+UVM_ERROR :    1
+UVM_FATAL :    1

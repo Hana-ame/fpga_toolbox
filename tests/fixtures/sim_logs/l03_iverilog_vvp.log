@@ -1,0 +1,4 @@
+VCD info: dumpfile tb.vcd opened for output.
+TEST PASSED: all 100 transactions matched
+Mismatch at time 250: expected 8'hA5, got 8'h5A
+tb.sv:45: $finish called at 300 (1ns)

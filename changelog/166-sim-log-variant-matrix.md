@@ -124,6 +124,74 @@ Mismatch at time 250: expected 8'hA5, got 8'h5A
 5. `test_native_error_scanner_boundaries` —— 直接测纯函数：各家格式命中、
    ANSI 剥掉后命中、全通过/空日志零命中
 
+
+## CI 失败（6 个 job 全红）：夹具被 .gitignore 整体忽略
+
+本地 5 个测试全过，push 后 CI **6 个 test job 全红**：
+
+```
+AssertionError: 变体与期望表不一致: 只在磁盘 []; 只在期望
+  ['l01_verilator_plain.log', 'l02_verilator_v4.log', ... 共 15 个]
+```
+
+**「只在磁盘 []」是关键线索** —— 那些文件在 CI 上根本不存在。
+
+根因：`.gitignore` 第 13 行有 `*.log`（用于忽略本地跑仿真产生的日志），
+我放在 `tests/fixtures/sim_logs/` 的 15 个手写夹具**全部被这条规则吞掉**，
+一个都没提交。
+
+```bash
+$ git check-ignore -v tests/fixtures/sim_logs/l01_verilator_plain.log
+.gitignore:13:*.log    tests/fixtures/sim_logs/l01_verilator_plain.log
+```
+
+`git status --porcelain` 当时被我 `head -3` 截断了，没看到这些文件缺席 ——
+这是操作失误，但**不该靠人眼看**。
+
+### 为什么本地完全看不出来
+
+测试读的是**磁盘**，CI 读的是 **git 跟踪的文件**。本地文件在磁盘上就能跑，
+CI 上没有就是空的。两者视角不同，本地无论怎么跑都发现不了。
+
+### 修法（两层）
+
+**第一层：根因**
+
+```gitignore
+*.log
+# 例外：模拟器日志**测试夹具**必须入库
+!tests/fixtures/sim_logs/*.log
+```
+
+**第二层：门禁（更重要）**
+
+新脚本 `scripts/check_fixtures_tracked.py`：遍历 `tests/fixtures/` 下所有
+文件，与 `git ls-files` 对比，报出「存在但未跟踪」的；并用
+`git check-ignore` 指出是**哪条规则**在忽略它们（直接给根因，不用自己查）。
+
+接入 CI 两个 job，并在 `test_sim_log_variants.py` 里加两条测试：
+`test_fixtures_are_tracked_by_git`（跑那个脚本）和
+`test_sim_log_gitignore_exception_exists`（直接断言例外规则存在，防止根因回退）。
+
+### 反假绿
+
+```
+1. 移除 .gitignore 例外 + git rm --cached（根因回退）
+   -> "夹具未被 git 跟踪（CI 上会缺失）"
+2. 在 rtl_variants/ 放一个未跟踪的 .sv
+   -> "夹具未被 git 跟踪（CI 上会缺失）"
+恢复后 -> ALL PASSED
+```
+
+### 教训
+
+「本地全绿」与「CI 全绿」之间有一个**文件是否被版本控制跟踪**的断层。
+这个仓库之前的所有门禁（`check_zero_eda` / `check_requires_tool` /
+`check_diag_coverage`）都在防"逻辑上的假通过"，但从没防过"文件根本没到 CI"。
+
+现在有了。60 个夹具文件（15 日志 + 20 RTL + 21 约束 + README 等）全部受这条
+门禁保护。
+
 ## 变更清单
 
 - +`tests/fixtures/sim_logs/`（15 个 `.log` + `README.md`）
@@ -135,7 +203,9 @@ Mismatch at time 250: expected 8'hA5, got 8'h5A
   - +`_UVM_SUMMARY_COUNT_RE`（汇总，非零才失败）
   - +`_scan_native_sim_errors()` 并在 `normalize_sim_result` 里接线
   - 新增 rule_id：`SIM_ERROR` / `SIM_FATAL`（category `sim_log`）
-- `.github/workflows/ci.yml`：主矩阵 + 零 EDA 两个 job 都加日志变体 step
+- `.github/workflows/ci.yml`：主矩阵 + 零 EDA 两个 job 都加日志变体 step + 夹具跟踪门禁
+- +`scripts/check_fixtures_tracked.py`：夹具必须被 git 跟踪（CI 与本地视角的断层）
+- `.gitignore`：+`!tests/fixtures/sim_logs/*.log` 例外
 
 ## 校验
 

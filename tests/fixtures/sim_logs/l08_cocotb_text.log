@@ -1,0 +1,5 @@
+     -.--ns INFO     gpi                                ..mbed/gpi_embed.cpp:76   in set_program_name_in_venv        Did not detect Python virtual environment.
+     0.00ns INFO     cocotb                             Running tests...
+     1.00ns INFO     cocotb.test.test_axi_write       Testing AXI write
+   100.00ns INFO     cocotb.test.test_axi_write       PASS
+   200.00ns INFO     cocotb.regression                 1 test, 1 pass, 0 fail

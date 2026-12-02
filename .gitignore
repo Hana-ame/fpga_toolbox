@@ -11,6 +11,11 @@ dist/
 sandbox/
 out/
 *.log
+# 例外：模拟器日志**测试夹具**必须入库。
+# `*.log` 是为了忽略本地跑仿真产生的日志，但 tests/fixtures/sim_logs/ 里是
+# 手写的、覆盖各家模拟器格式的回归夹具 —— 被忽略会让测试在 CI 上「文件不存在」
+# 而本地全绿（实测：CI 6 个 job 全红，AssertionError 只在期望里出现 15 个文件）。
+!tests/fixtures/sim_logs/*.log
 
 # Editors / OS
 .idea/

@@ -202,12 +202,68 @@ def test_native_error_scanner_boundaries() -> None:
         assert not errs and not fatals, f"不该命中: {text!r} -> {errs} {fatals}"
 
 
+def test_fixtures_are_tracked_by_git() -> None:
+    """夹具必须被 **git 跟踪** —— 这是 CI 与本地视角的差异点。
+
+    真实事故（本文件的夹具就是当事人）：``tests/fixtures/sim_logs/*.log``
+    被 ``.gitignore`` 的 ``*.log`` 规则整体忽略，15 个夹具一个都没提交。
+
+    结果：本地 5 个测试全过（读磁盘），CI **6 个 job 全红**：
+
+        AssertionError: 变体与期望表不一致:
+          只在磁盘 []; 只在期望 ['l01_verilator_plain.log', ...]
+
+    「只在磁盘 []」是关键线索——那些文件在 CI 上根本不存在。
+
+    修法有两层：
+      1. ``.gitignore`` 加 ``!tests/fixtures/sim_logs/*.log`` 例外
+      2. ``scripts/check_fixtures_tracked.py`` 门禁（接进 CI），
+         否则下次新增夹具目录会踩同一个坑
+
+    这条测试跑那个门禁脚本，确保它本身可用（不是死的）。
+    """
+    print("coverage: 夹具必须被 git 跟踪")
+    import subprocess
+
+    gate = ROOT / "scripts" / "check_fixtures_tracked.py"
+    assert gate.is_file(), f"missing gate script: {gate}"
+
+    r = subprocess.run([sys.executable, str(gate)],
+                       cwd=str(ROOT), capture_output=True, text=True, check=False)
+    if r.returncode == 0:
+        assert "OK:" in r.stdout, f"门禁成功但输出异常: {r.stdout!r}"
+        return
+    # 非 git 环境（如构建产物里跑）时门禁会 SKIP 并返回 0，不会走到这里。
+    # 真的失败时给出可操作信息。
+    raise AssertionError(
+        f"夹具未被 git 跟踪（CI 上会缺失）:\n"
+        f"stdout: {r.stdout[-800:]}\nstderr: {r.stderr[-800:]}\n"
+        f"修法: 在 .gitignore 加 `!tests/fixtures/<dir>/*.<ext>` 例外，"
+        f"并 `git add` 这些夹具")
+
+
+def test_sim_log_gitignore_exception_exists() -> None:
+    """`.gitignore` 必须显式保留 sim_logs 夹具（根因修复）。
+
+    只靠门禁会「红了再修」；这条直接断言例外规则存在，让根因不会回退。
+    """
+    print("coverage: sim_logs gitignore 例外")
+    gi = ROOT / ".gitignore"
+    assert gi.is_file(), "missing .gitignore"
+    text = gi.read_text(encoding="utf-8")
+    assert "!tests/fixtures/sim_logs/*.log" in text, (
+        "`.gitignore` 的 `*.log` 会整体忽略 sim_logs 夹具；必须保留例外规则。"
+        "历史事故：15 个夹具未提交，CI 6 个 job 全红而本地全绿。")
+
+
 def main() -> int:
     test_sim_log_fixture_inventory()
     test_failing_logs_are_detected()
     test_passing_logs_are_not_misjudged()
     test_uvm_summary_zero_is_not_a_failure()
     test_native_error_scanner_boundaries()
+    test_fixtures_are_tracked_by_git()
+    test_sim_log_gitignore_exception_exists()
     print("ALL test_sim_log_variants.py TESTS PASSED")
     return 0
 

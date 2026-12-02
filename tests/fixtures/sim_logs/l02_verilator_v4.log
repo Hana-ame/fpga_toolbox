@@ -1,0 +1,2 @@
+%Warning: tb.sv:12:7: Operator ASSIGN expects 8 bits
+%Error: tb.sv:20:5: Exiting

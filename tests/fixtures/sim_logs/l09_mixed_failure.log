@@ -1,0 +1,5 @@
+UVM_INFO @ 0 [RNTST] Running test
+UVM_ERROR @ 100 [CMP] mismatch
+Assertion failed: tb.sv:88: assert (ready) else $error("timeout")
+Fatal: tb.sv:90: $fatal called
+Simulation terminated by $fatal

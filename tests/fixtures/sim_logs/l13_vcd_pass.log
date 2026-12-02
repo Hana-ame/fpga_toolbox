@@ -1,0 +1,4 @@
+$dumpfile tb.vcd
+$dumpvars
+VCD info: dumpfile tb.vcd opened for output.
+PASS: 1000 checks, 0 errors
