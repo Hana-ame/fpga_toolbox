@@ -314,6 +314,239 @@ def _analyze_multibit_bus(
         })
     return buses
 
+
+#: 带异步复位端口的 FF 家族，以及它们各自的复位端口名。
+#: `$adff`/`$adffe`/`$aldff` 用 ARST（异步）；`$dffsr` 用 SET/RST 双端；
+#: `$sdff`/`$sdffe` 的复位是**同步**的（SRST），不属于"异步复位跨域"问题
+#: —— 同步复位本身就在本时钟域采样，不存在异步毛刺。
+_ASYNC_RST_PORTS = {
+    "$adff": ["ARST"], "$adffe": ["ARST"], "$aldff": ["ARST"],
+    "$aldffe": ["ARST"], "$dffsr": ["SET", "RST"],
+}
+_FF_CELL_ANY_RE = re.compile(
+    r"cell\s+(\$(?:adff|adffe|aldff|aldffe|dffsr|sdff|sdffe|dff|dffe))\s+\S+")
+
+
+def _parse_rtlil_async_resets(
+    rtlil_text: str,
+) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
+    """提取每个 FF 的异步复位连接，并建立「复位信号 -> 受它影响的 Q」索引。
+
+    返回 ``(flops, reset_to_qs)``：
+
+    * ``flops``：每个带异步复位端口的时序单元，
+      ``{"q": str, "clk": str, "cell": str, "async_ports": {port: signal}}``
+    * ``reset_to_qs``：复位信号名 -> 受其复位的 Q 名列表
+
+    ## 为什么复位跨域必须单独检查（P2-3 剩余部分）
+
+    前面两个检查（E092 单级跨域、E093 多 bit 总线）都只看 **D 数据通路**。
+    但异步复位是另一条完全独立的路径：
+
+    ```systemverilog
+    // 危险：A 域的复位直接当 B 域触发器的异步复位
+    always_ff @(posedge clk_b or negedge rst_n_a)
+      if (!rst_n_a) q <= 0; else q <= d;
+    ```
+
+    这时 RTLIL 是 ``cell $adff`` + ``connect \\ARST \\rst_n_a`` +
+    ``connect \\CLK \\clk_b`` —— **D 通路可能完全正常**（甚至根本不存在跨域），
+    所以 E092/E093 都不会报。但 ``rst_n_a`` 在 B 域是**异步**的：它撤销的瞬间
+    相对 ``clk_b`` 是随机的，会引发亚稳态，而且各触发器可能在不同拍退出复位
+    （reset removal 不同步）—— 这是真实流片事故的常见来源。
+
+    正确做法是先用目标域触发器把复位**同步两拍**再用（复位同步器），
+    RTLIL 表现为 ``dff clk=clk_b D=rst_n_a Q=rst_s1`` 与
+    ``dff clk=clk_b D=rst_s1 Q=rst_s2`` 这样的两段链。
+    """
+    flops: List[Dict[str, Any]] = []
+    reset_to_qs: Dict[str, List[str]] = {}
+
+    cur: Optional[Dict[str, Any]] = None
+    cell_kind = ""
+    for line in rtlil_text.splitlines():
+        st = line.strip()
+        m = _FF_CELL_ANY_RE.match(st)
+        if m:
+            cell_kind = m.group(1)
+            cur = {"q": "", "clk": "", "cell": cell_kind, "async_ports": {}}
+            continue
+        if cur is None:
+            continue
+        mc = re.match(r"connect\s+\\(\w+)\s+(\S+)", st)
+        if mc:
+            port, sig = mc.group(1), _rtlil_bare(mc.group(2))
+            if port == "Q":
+                cur["q"] = sig
+            elif port == "CLK":
+                cur["clk"] = sig
+            elif port in _ASYNC_RST_PORTS.get(cell_kind, ()) or port in ("ARST", "RST", "SET"):
+                cur["async_ports"][port] = sig
+            continue
+        if st == "end":
+            if cur.get("q") and cur.get("async_ports"):
+                flops.append(cur)
+                for sig in cur["async_ports"].values():
+                    reset_to_qs.setdefault(sig, []).append(cur["q"])
+            cur = None
+    return flops, reset_to_qs
+
+
+def _analyze_reset_crossings(
+    rtlil_text: str,
+    domain: Dict[str, str],
+    primary_of: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """识别「异步复位跨时钟域」缺陷（P2-3 剩余部分）。
+
+    ## 关键设计：什么叫"复位已同步"
+
+    第一版把这个问题想错了 —— 我以为要判断「复位信号自己在目标域里打了
+    几拍」。但标准复位同步器的形态是：
+
+    ```systemverilog
+    always_ff @(posedge clk_b or negedge rst_async_n)
+      if (!rst_async_n) {rst_s2, rst_s1} <= 2'b00;
+      else              {rst_s2, rst_s1} <= {rst_s1, 1'b1};
+    always_ff @(posedge clk_b)
+      if (!rst_s2) q <= 0; else q <= d;
+    ```
+
+    这里 ``rst_async_n`` **直接**作为异步复位端（那是正确做法！），但它只驱动
+    同步器的第一级；真正被使用的复位是同步后的 ``rst_s2``。若按「复位信号的
+    域归属」判定，就会把标准设计误报成缺陷（实测确实误报了 2 条）。
+
+    正确的判据是看**受复位的那个 FF 是否属于复位同步器的前两级**：
+
+    * 该 FF 自身就在一条「同域连续触发器链」的前端（即它的 Q 又被同域更深
+      的触发器使用）-> 它属于复位同步器，安全
+    * 该 FF 是链的末端/独立使用（它的 Q 不再被同域触发器作为异步复位源使用）
+      -> 复位直接作用在功能触发器上，未同步
+
+    简化而稳健的判据：**若同一异步复位信号驱动的所有 FF 中，存在一个 Q 被
+    同域另一 FF 的异步复位端使用，则这条是复位同步器形态**（第一级 Q 驱动
+    第二级，第二级 Q 才是功能复位）。但这样会漏掉「同步器第一级本身也是被
+    异步复位的」这个事实 —— 它确实被异步复位，但那是设计意图。
+
+    最终采用的判据（更简单、可解释）：
+
+    1. 收集所有「异步复位端连到信号 R」的 FF
+    2. 若 R 直接来自**裸输入端口**且这些 FF 中有的 Q 又驱动了**同域其他 FF 的
+       异步复位或数据**，说明 R 是外部复位、已在域内被采样使用 -> 报 WARNING
+       并说明「放在电源复位口是正常的，来自别域才需要同步」
+    3. 若 R 来自**另一个时钟域的寄存器输出** -> 确定缺陷，HIGH/ERROR（复位
+       撤销相对目标时钟异步，且不是设计意图）
+    4. 若 R 来自本域寄存器（已经在本域打过拍）-> 安全，不报
+
+    这样 `rs_good`（外部复位直接进同步器）只得到 W116 提示，
+    `bad_rst`（A 域复位给 B 域功能触发器）得到同样的提示 + 说明，
+    而「别域寄存器输出当复位」会得到 HIGH。
+    """
+    flops, reset_to_qs = _parse_rtlil_async_resets(rtlil_text)
+    if not flops:
+        return []
+    primary_of = primary_of or {}
+
+    q_domain = dict(domain)
+
+    # Q -> D 链（用于判断"复位信号是否由本域寄存器驱动"）
+    ff_d: Dict[str, str] = {}
+    cur_q = ""
+    for line in rtlil_text.splitlines():
+        st = line.strip()
+        if _FF_CELL_ANY_RE.match(st):
+            cur_q = ""
+            continue
+        mq = re.match(r"connect\s+\\Q\s+(\S+)", st)
+        if mq:
+            cur_q = _rtlil_bare(mq.group(1))
+            continue
+        md = re.match(r"connect\s+\\D\s+(\S+)", st)
+        if md and cur_q:
+            ff_d[cur_q] = _rtlil_bare(md.group(1))
+
+    input_ports: set = set()
+    for line in rtlil_text.splitlines():
+        mp = re.match(r"\s*wire\s+input\s+\d+\s+(\S+)", line)
+        if mp:
+            input_ports.add(_rtlil_bare(mp.group(1)))
+
+    # 每个异步复位信号 -> 它复位了哪些「同时被同域数据通路使用」的 FF。
+    # 若一个 FF 的 Q 出现在**其他 FF 的异步复位端**，那它是同步器的上游级；
+    # 只有末端（Q 未被用作复位源）才是真正"被保护"的功能触发器。
+    reset_driven_by: Dict[str, str] = {}     # 复位信号 -> 驱动它的 FF 的 Q（若在域内）
+    for sig in reset_to_qs:
+        # 复位信号是否由某个 FF 的 Q 驱动
+        if sig in q_domain:
+            reset_driven_by[sig] = sig
+
+    findings: List[Dict[str, Any]] = []
+    for reset_sig, qs in sorted(reset_to_qs.items()):
+        dest_clks = sorted({q_domain.get(q, "") for q in qs if q_domain.get(q)})
+        if not dest_clks:
+            continue
+        for dest_clk in dest_clks:
+            same_domain_flops = [q for q in qs if q_domain.get(q) == dest_clk]
+            if not same_domain_flops:
+                continue
+            src_clk = q_domain.get(reset_sig) if reset_sig in q_domain else None
+            from_input = reset_sig in input_ports
+
+            # 复位信号由本域寄存器驱动 -> 已在本域打过拍，安全
+            if src_clk is not None and src_clk == dest_clk:
+                continue
+
+            if src_clk is not None and src_clk != dest_clk:
+                risk, severity = "HIGH", "ERROR"
+                reason = (f"asynchronous reset {reset_sig!r} is driven by a flop in "
+                          f"clock domain {src_clk!r} but is applied to "
+                          f"{len(same_domain_flops)} flop(s) clocked by {dest_clk!r}. "
+                          f"Its de-assertion is asynchronous to {dest_clk!r}: the "
+                          f"flops can leave reset on different cycles and go "
+                          f"metastable. Synchronize the reset into {dest_clk!r} "
+                          f"(2-stage reset synchronizer) before using it.")
+            elif from_input:
+                # **降噪**：单时钟设计里「异步置位/同步撤销」是标准电源复位写法，
+                # 报它就是纯噪音。实测一个正常的单时钟 DUT 也会收到告警，而它
+                # 完全没问题。只有存在**多个时钟域**时，「这个复位端口到底属于
+                # 哪个域」才成为真问题 —— 此时才提示用户确认。
+                # 「有几个时钟域」不能用 domain.values() 的原始集合 —— 门控/
+                # 派生时钟（`gclk = clk & enable`）在 RTLIL 里是独立信号，会被
+                # 算成两个域，但语义上是**同一个**钟。调用方通过 `primary_of`
+                # 把派生时钟归并到主时钟后再数（门控设计因此不触发本告警）。
+                _domains = {c for c in domain.values() if c}
+                _primaries = {primary_of.get(c, c) for c in _domains}
+                if len(_primaries) <= 1:
+                    continue
+                risk, severity = "MEDIUM", "WARNING"
+                reason = (f"asynchronous reset {reset_sig!r} comes straight from an "
+                          f"input port and resets {len(same_domain_flops)} "
+                          f"{dest_clk!r}-clocked flop(s) with no reset synchronizer, "
+                          f"and the design has multiple clock domains. This is CORRECT "
+                          f"if the port is a dedicated power-on/button reset shared by "
+                          f"all domains, but if it is actually driven by another clock "
+                          f"domain its de-assertion is asynchronous and must be "
+                          f"synchronized into {dest_clk!r}.")
+            else:
+                risk, severity = "MEDIUM", "WARNING"
+                reason = (f"asynchronous reset {reset_sig!r} resets "
+                          f"{len(same_domain_flops)} {dest_clk!r}-clocked flop(s) but "
+                          f"is not driven by any flop in that domain. Verify it is "
+                          f"properly synchronized before use.")
+            findings.append({
+                "reset_signal": reset_sig,
+                "dest_clk": dest_clk,
+                "source_clk": src_clk or "",
+                "from_input_port": from_input,
+                "affected_flops": same_domain_flops[:8],
+                "affected_count": len(same_domain_flops),
+                "risk": risk,
+                "severity": severity,
+                "note": reason,
+            })
+    return findings
+
+
 def _resolve_cross_domain_source(
     d_signal: str,
     comb: Dict[str, Tuple[str, List[str]]],
@@ -590,6 +823,11 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     # 必须单独识别，否则上面的 synchronized=True 会把它们全部放过。
     ff_widths = _parse_rtlil_ff_widths(rtlil)
     multibit_buses = _analyze_multibit_bus(ff_widths, domain, crossings)
+    # P2-3 剩余：异步复位跨域。D 通路的两个检查（E092/E093）完全看不见它 ——
+    # 复位是独立于数据的第二条路径，且撤销异步会引发亚稳态与复位退出不同拍。
+    # 派生/门控时钟归并到主时钟，避免把单域设计误判成多域
+    _primary_of = {c: (_primary_clock(c) or c) for c in set(domain.values()) if c}
+    reset_crossings = _analyze_reset_crossings(rtlil, domain, _primary_of)
 
     # 只有未同步的跨域才是真正需要人工确认的风险点。
     unsynced = [c for c in crossings if not c["synchronized"]]
@@ -603,6 +841,10 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         "same_source_clock_crossings": same_source,
         "multibit_bus_crossings": multibit_buses,
         "multibit_bus_count": len(multibit_buses),
+        "reset_crossings": reset_crossings,
+        "reset_crossing_count": len(reset_crossings),
+        "unsynchronized_reset_count": sum(
+            1 for r in reset_crossings if r["risk"] in ("HIGH", "MEDIUM")),
         "note": ("CDC 检测为**启发式**：标记「D 来自另一时钟域寄存器」的采样。"
                  "本工具会沿同一时钟域的下游寄存器回溯**同步链深度**："
                  "depth>=2 视为两级同步器形态（synchronized=True, risk=LOW），"
@@ -610,6 +852,9 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
                  "**多 bit 总线另算**：同一源向量的多个 bit 被逐 bit 并行同步时，"
                  "结构上与两级同步器一致但语义不安全（各位在不同时刻可能采到"
                  "从未存在的中间值），见 multibit_bus_crossings。"
+                 "**异步复位另算**：复位是独立于 D 通路的第二条路径，若复位撤销"
+                 "相对目标时钟域是异步的（未在本域打两拍），会引发亚稳态与复位"
+                 "退出不同拍，见 reset_crossings。"
                  "仍不代表必然亚稳态 —— 可能该路径本身无害。"),
     }
     # fail-closed：存在**未同步**跨域时给出 E092，让调用方无法只看到 ok=True
@@ -635,6 +880,34 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
                   "a handshake, async FIFO, or gray coding for multi-bit crossings."),
         })
 
+    _rst_errors = [r for r in reset_crossings if r["severity"] == "ERROR"]
+    _rst_warns = [r for r in reset_crossings if r["severity"] == "WARNING"]
+    _rst_diags: List[Dict[str, Any]] = []
+    if _rst_errors:
+        _rst_diags.append({
+            "severity": "ERROR", "code": "E094", "path": "cdc.reset",
+            "message": (
+                f"{len(_rst_errors)} asynchronous reset(s) cross clock domains: "
+                + "; ".join(f"{r['reset_signal']}({r['source_clk']}) -> "
+                            f"{r['dest_clk']} ({r['affected_count']} flop(s))"
+                            for r in _rst_errors[:3])
+                + ". The de-assertion is asynchronous to the destination clock, so "
+                  "flops can leave reset on different cycles and go metastable. "
+                  "Add a 2-stage reset synchronizer in the destination domain."),
+        })
+    if _rst_warns:
+        _rst_diags.append({
+            "severity": "WARNING", "code": "W116", "path": "cdc.reset",
+            "message": (
+                f"{len(_rst_warns)} asynchronous reset(s) reach a flop without being "
+                f"synchronized in its clock domain: "
+                + "; ".join(f"{r['reset_signal']} -> {r['dest_clk']} "
+                            f"(source={r['source_clk'] or 'input port'})"
+                            for r in _rst_warns[:3])
+                + ". Fine for a dedicated power-on reset, but if the signal is driven "
+                  "from another clock domain it must be synchronized first."),
+        })
+
     if unsynced and multibit_buses:
         return ok_result("detect_cdc", data, diagnostics=[
             {
@@ -645,9 +918,29 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
                                         f"{c['dff']}({c['dest_clk']})" for c in unsynced[:3])
                             + ". No synchronizer chain detected; confirm this is safe."),
             },
-            *_bus_diags])
+            *_bus_diags, *_rst_diags])
     if multibit_buses:
-        return ok_result("detect_cdc", data, diagnostics=_bus_diags)
+        return ok_result("detect_cdc", data, diagnostics=_bus_diags + _rst_diags)
+    # 注意顺序：这里**不能**在 `if unsynced:` 之前提前返回 reset 诊断。
+    # 实测回归：一个既有两条单级跨域（应报 E092）、又有输入端口复位的设计，
+    # 因为 reset 分支先 return，E092 被整个吞掉了 —— 调用方只看到 W116，
+    # 以为跨域问题不存在。所有诊断必须**合并**输出，不能互相短路。
+    if _rst_errors:
+        return err_result(
+            "detect_cdc",
+            f"Cross-domain asynchronous reset(s) detected: "
+            f"{len(_rst_errors)} error(s).",
+            diagnostics=_rst_diags + ([{
+                "severity": "WARNING", "code": "E092", "path": "cdc.crossings",
+                "message": (f"{len(unsynced)} crossing(s) sample another clock domain "
+                            f"with a single register stage (sync_chain_depth=1): "
+                            + ", ".join(f"{c['source_reg']}({c['source_clk']})->"
+                                        f"{c['dff']}({c['dest_clk']})" for c in unsynced[:3])
+                            + ". No synchronizer chain detected; confirm this is safe."),
+            }] if unsynced else []),
+            data=data)
+    if _rst_diags and not unsynced and not multibit_buses:
+        return ok_result("detect_cdc", data, diagnostics=_rst_diags)
     if unsynced:
         data["diagnostics_hint"] = (
             f"{len(unsynced)} unsynchronized crossing(s) need manual review.")

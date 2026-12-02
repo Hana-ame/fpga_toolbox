@@ -702,7 +702,15 @@ def test_detect_cdc_distinguishes_synchronized_crossings() -> None:
         c2 = d2["crossings"][0]
         assert c2["sync_chain_depth"] >= 2, c2
         assert c2["synchronized"] is True and c2["risk"] == "LOW", c2
-        assert r2.get("diagnostics") == [], "已同步的跨域不应告警"
+        # 数据通路已同步 -> 无 E092/E093。同时这是一个**双时钟**设计，所以
+        # `rst_n`（输入端口复位）确实会得到 W116 —— 提示「确认该端口是否由
+        # 另一时钟域驱动」。这是有意义的告警，不是噪音：双域设计中共享一个
+        # 异步复位输入是真需要人确认的场景。
+        _codes2 = {x["code"] for x in r2.get("diagnostics", [])}
+        assert "E092" not in _codes2, f"已同步的跨域不应报 E092: {r2.get('diagnostics')}"
+        assert "E093" not in _codes2, f"已同步的跨域不应报 E093: {r2.get('diagnostics')}"
+        assert _codes2 <= {"W116"}, (
+            f"only the reset-input notice is acceptable here, got {_codes2}")
 
         # 3) 三级同步器同样安全
         sync3 = Path(td) / "sync3.sv"
@@ -747,7 +755,11 @@ def test_detect_cdc_ignores_gated_clock_derived_from_same_source() -> None:
         assert d["crossing_count"] == 0, f"门控时钟不该报跨域: {d['crossings']}"
         assert d["unsynchronized_count"] == 0, d
         assert len(d.get("same_source_clock_crossings") or []) == 1, d
-        assert r.get("diagnostics") == [], "同源门控不该告警"
+        # 同源门控 = 单时钟域（gclk 是 clk 的派生），跨域与复位都不该告警。
+        _codes = {x["code"] for x in r.get("diagnostics", [])}
+        assert "E092" not in _codes, f"同源门控不该报 E092: {r.get('diagnostics')}"
+        assert "E093" not in _codes, f"同源门控不该报 E093: {r.get('diagnostics')}"
+        assert _codes == set(), f"同源门控不该有任何诊断，实际 {_codes}"
 
         # 真实双时钟不能被误当作同源而不报
         real = Path(td) / "real.sv"
@@ -1894,6 +1906,182 @@ def test_cdc_multibit_helpers_without_yosys() -> None:
     assert _analyze_multibit_bus(ff, {"src": "clk_a"}, split_crossings) == [], (
         "bits going to different destination clocks are not one bus")
 
+
+# 真实 Yosys 0.33 输出片段（从 .tmp_rst/rs_cross.sv 实测复制）：
+# A 域寄存器 rst_from_a 直接作为 B 域 $adff 的异步复位端 ARST。
+_RTLIL_RESET_CROSS = """module \\rs_cross
+  wire input 1 \\clk_a
+  wire input 2 \\clk_b
+  wire input 3 \\din
+  wire \\rst_from_a
+  cell $not $not$rs_cross.sv:8$2
+    connect \\A \\din
+    connect \\Y $0rst_from_a[0:0]
+  end
+  cell $adff $procdff$5
+    parameter \\WIDTH 1
+    connect \\ARST \\rst_from_a
+    connect \\CLK \\clk_b
+    connect \\D \\din
+    connect \\Q \\q
+  end
+  cell $dff $procdff$6
+    parameter \\WIDTH 1
+    connect \\CLK \\clk_a
+    connect \\D $0rst_from_a[0:0]
+    connect \\Q \\rst_from_a
+  end
+end
+"""
+
+# 同一设计的「正确」版本：外部复位直接进本域触发器，没有别域寄存器参与
+_RTLIL_RESET_INPUT = """module \\rs_bad
+  wire input 1 \\clk_b
+  wire input 2 \\rst_async_n
+  wire input 3 \\din
+  cell $adff $procdff$5
+    parameter \\WIDTH 1
+    connect \\ARST \\rst_async_n
+    connect \\CLK \\clk_b
+    connect \\D \\din
+    connect \\Q \\q
+  end
+end
+"""
+
+
+def test_cdc_reset_crossing_helpers_without_yosys() -> None:
+    """P2-3 复位同步器：辅助函数必须**不依赖 yosys** 就能被测到。
+
+    **这是第三次遇到同一个测试分层问题**（前两次见 changelog/147、150），
+    所以这次从一开始就把纯函数用 RTLIL 文本夹具测掉，不再等 CI 的
+    zero-EDA job 来报。`scripts/check_zero_eda.py` 也会检查这条测试是否
+    真的在无 EDA 环境下执行（测试名带 `without_yosys` 后缀即被视为零依赖）。
+    """
+    print("coverage: cdc 复位跨域辅助函数（零 EDA 依赖）")
+    from fpga_toolbox.eda.cdc import (
+        _analyze_reset_crossings,
+        _parse_rtlil_async_resets,
+    )
+
+    # --- 1) 解析器：要能提取异步复位端口 ---
+    flops, reset_to_qs = _parse_rtlil_async_resets(_RTLIL_RESET_CROSS)
+    assert len(flops) == 1, flops
+    assert flops[0]["q"] == "q", flops[0]
+    assert flops[0]["clk"] == "clk_b", flops[0]
+    assert flops[0]["async_ports"].get("ARST") == "rst_from_a", flops[0]
+    assert reset_to_qs.get("rst_from_a") == ["q"], reset_to_qs
+
+    # --- 2) 分析器：跨域寄存器驱动复位 -> HIGH / ERROR ---
+    domain = {"q": "clk_b", "rst_from_a": "clk_a"}
+    findings = _analyze_reset_crossings(_RTLIL_RESET_CROSS, domain)
+    assert len(findings) == 1, findings
+    f = findings[0]
+    assert f["reset_signal"] == "rst_from_a", f
+    assert f["source_clk"] == "clk_a", f
+    assert f["dest_clk"] == "clk_b", f
+    assert f["risk"] == "HIGH", f
+    assert f["severity"] == "ERROR", (
+        "a reset driven by ANOTHER clock domain's flop is a definite defect and "
+        f"must be an ERROR, got {f['severity']}")
+    assert f["affected_count"] == 1, f
+    assert "metastable" in f["note"].lower(), f["note"]
+
+    # --- 3) 外部输入端口直接当异步复位 -> MEDIUM / WARNING（不是缺陷）---
+    # 这是标准「async assert / sync deassert」电源复位写法，不能报 ERROR。
+    flops2, r2q2 = _parse_rtlil_async_resets(_RTLIL_RESET_INPUT)
+    assert len(flops2) == 1 and r2q2.get("rst_async_n") == ["q"], flops2
+    # 输入端口复位的告警只在**多时钟域**设计里发出（单域是标准电源复位，
+    # 报它是噪音）。这里显式构造双域，并给出派生时钟归并表。
+    domain2 = {"q": "clk_b", "other_a": "clk_a"}
+    findings2 = _analyze_reset_crossings(
+        _RTLIL_RESET_INPUT, domain2, {"clk_a": "clk_a", "clk_b": "clk_b"})
+    assert len(findings2) == 1, findings2
+    f2 = findings2[0]
+    assert f2["from_input_port"] is True, f2
+    assert f2["risk"] == "MEDIUM", (
+        "an input-port reset is the standard power-on reset pattern; flagging it as "
+        f"HIGH would be a false positive, got {f2['risk']}")
+    assert f2["severity"] == "WARNING", f2
+    assert "power-on" in f2["note"].lower(), f2["note"]
+
+    # --- 4) 复位由**本域**寄存器驱动 -> 已同步，不报 ---
+    # 用 RTLIL 文本直接构造：rst_async_n 由 clk_b 域的触发器 rstdrv 驱动，
+    # 而 rstdrv 又在 clk_b 域复位 q。这是同域复位，撤销相对 clk_b 同步。
+    same_domain_rtlil = """module \\same_rst
+  wire input 1 \\clk_b
+  wire input 2 \\din
+  wire \\rstdrv
+  cell $dff $p1
+    parameter \\WIDTH 1
+    connect \\CLK \\clk_b
+    connect \\D \\din
+    connect \\Q \\rstdrv
+  end
+  cell $adff $p2
+    parameter \\WIDTH 1
+    connect \\ARST \\rstdrv
+    connect \\CLK \\clk_b
+    connect \\D \\din
+    connect \\Q \\q
+  end
+end
+"""
+    domain3 = {"q": "clk_b", "rstdrv": "clk_b"}
+    assert _analyze_reset_crossings(same_domain_rtlil, domain3) == [], (
+        "a reset driven by a flop in the SAME domain is already synchronized by "
+        "construction and must not be flagged")
+    # 空输入必须安全返回空列表（不能崩）
+    assert _analyze_reset_crossings("", domain3) == [], "empty input must be safe"
+
+    # --- 5) 完全没有异步复位的设计 -> 空结果（不能崩）---
+    plain = ("module \\plain\n"
+             "  cell $dff $p\n    connect \\CLK \\clk\n"
+             "    connect \\D \\d\n    connect \\Q \\q\n  end\nend\n")
+    assert _analyze_reset_crossings(plain, {"q": "clk"}) == [], plain
+
+
+def test_detect_cdc_reset_crossing_end_to_end() -> None:
+    """P2-3 复位跨域端到端：跨域寄存器当复位时必须以 E094 fail-closed。"""
+    print("coverage: detect_cdc 复位跨域端到端（E094）")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        bad = Path(td) / "rs_cross.sv"
+        bad.write_text(
+            "module rs_cross(input logic clk_a, clk_b, input logic din,\n"
+            "  output logic q);\n"
+            "  logic rst_from_a;\n"
+            "  always_ff @(posedge clk_a) rst_from_a <= ~din;\n"
+            "  always_ff @(posedge clk_b or negedge rst_from_a)\n"
+            "    if (!rst_from_a) q <= 1'b0; else q <= din;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(bad)})
+        assert r["ok"] is False, (
+            "a reset driven by another clock domain's flop must fail closed")
+        codes = [d["code"] for d in r["diagnostics"]]
+        assert "E094" in codes, f"expected E094, got {codes}"
+        d = r["data"]
+        assert d["reset_crossing_count"] == 1, d["reset_crossings"]
+        x = d["reset_crossings"][0]
+        assert x["risk"] == "HIGH" and x["source_clk"] == "clk_a", x
+        assert x["dest_clk"] == "clk_b", x
+
+        # 反证：纯输入端口复位只是 WARNING，不该 fail
+        okd = Path(td) / "rs_input.sv"
+        okd.write_text(
+            "module rs_input(input logic clk_b, input logic rst_async_n,\n"
+            "  input logic din, output logic q);\n"
+            "  always_ff @(posedge clk_b or negedge rst_async_n)\n"
+            "    if (!rst_async_n) q <= 1'b0; else q <= din;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("detect_cdc", {"rtl_file": str(okd)})
+        assert r2["ok"] is True, (
+            f"an input-port power-on reset must not fail the tool, got "
+            f"{[x['code'] for x in r2['diagnostics']]}")
+        assert "E094" not in [x["code"] for x in r2["diagnostics"]], r2["diagnostics"]
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -1938,6 +2126,8 @@ def main() -> int:
     test_vendor_qor_parsers_are_pure_text_and_zero_eda()
     test_detect_cdc_multibit_bus_bit_by_bit_sync()
     test_cdc_multibit_helpers_without_yosys()
+    test_cdc_reset_crossing_helpers_without_yosys()
+    test_detect_cdc_reset_crossing_end_to_end()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 

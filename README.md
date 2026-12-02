@@ -25,7 +25,7 @@
 | 13 | `audit_harness` | 故障注入式自审计（A1–A22），证明验证护栏出错时不会静默通过 |
 | 14–17 | `parse_uvm_log` / `parse_dc_pt_qor` / `aggregate_seed_medians` / `generate_remote_run_script` | 商业 EDA 日志解析（VCS/UVM、DC/PT QoR）、多 seed 中位数聚合、远端启动脚本生成 —— 均无需 EDA 许可证 |
 | 18 | `suggest_mutations` | 自动生成变异规格：解析 RTL 按结构产出 `mutation_runner` 可直接消费的变异（比较/边界/逻辑/位运算算子），解决手写 `mutations.yaml` 成本高 |
-| 19–27 | `coverage_gate` / `parse_vivado_qor` / `parse_yosys_stat` / `parse_yosys_lint` / `run_yosys_lint` / `detect_cdc`（含多 bit 总线逐 bit 同步 `E093`） / `run_formal` / `clean_pt_netlist`（见 12 行）/ **`lint_constraints`** | EDA 控制面：覆盖率门禁、厂商 QoR 解析、综合 lint、CDC 检测、形式验证，以及 **XDC/SDC 约束防静默通过 lint**（拼错端口/无时钟/引用未创建时钟） |
+| 19–27 | `coverage_gate` / `parse_vivado_qor` / `parse_yosys_stat` / `parse_yosys_lint` / `run_yosys_lint` / `detect_cdc`（含多 bit 总线逐 bit 同步 `E093`、异步复位跨域 `E094`） / `run_formal` / `clean_pt_netlist`（见 12 行）/ **`lint_constraints`** | EDA 控制面：覆盖率门禁、厂商 QoR 解析、综合 lint、CDC 检测、形式验证，以及 **XDC/SDC 约束防静默通过 lint**（拼错端口/无时钟/引用未创建时钟） |
 
 ### 多总线原生测试台（`protocol=`）
 
