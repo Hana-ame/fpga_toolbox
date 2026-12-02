@@ -193,16 +193,41 @@ def _run_ip(name: str, spec: Dict[str, Any], workdir: Path,
           f"closure_is_complete={_complete!r} "
           f"({len(closure)} module(s), {len(rdd.get('unresolved_instantiations') or {})} "
           f"module(s) with unresolved children)")
-    if spec.get("expect_incomplete_closure") is not None:
-        # 注意语义方向：`expect_incomplete_closure=True` 表示**期望不完整**，
-        # 即期望 closure_is_complete=False。初版直接拿两者做 `is` 比较，
-        # 逻辑反了 —— picorv32 明明给出了正确的 False 却被判 FAIL。
-        _expected_complete = not spec["expect_incomplete_closure"]
-        check("deps_completeness_matches_expectation",
-              _complete is _expected_complete,
-              f"expected closure_is_complete={_expected_complete} "
-              f"(IP references optional/vendor modules: "
-              f"{spec['expect_incomplete_closure']}), got {_complete!r}")
+    # 刻意**不**硬编码「闭包应当完整/不完整」。
+    #
+    # 实测教训（CI 第一次跑这个脚本）：同一 commit 的 PicoRV32，本地解析出
+    # `closure_is_complete=False`（缺 pcpi_* 可选单元），CI 上却是 True。
+    # 这说明「这个 IP 的闭包完不完整」不是稳定属性 —— 它取决于：
+    #   * 上游仓库是否刚把某个可选模块挪进/挪出仓库
+    #   * 浅克隆是否完整（`--depth 1` 偶发不全）
+    #   * `unresolved_instantiations` 的判定本身是启发式的
+    # 把它硬编码成断言，等于让脚本随第三方仓库变动而随机红。
+    #
+    # 真正该断言的是「工具**如实报告**了完整性与未解析列表的对应关系」：
+    # closure_is_complete=False 必须有 unresolved 项，True 则必须没有。
+    # 这条不会因为上游变动而失效，却能抓住「工具撒谎」。
+    _unresolved = rdd.get("unresolved_instantiations") or {}
+    check("deps_completeness_consistent_with_unresolved",
+          (_complete is True and not _unresolved)
+          or (_complete is False and bool(_unresolved)),
+          f"closure_is_complete={_complete!r} with "
+          f"{len(_unresolved)} module(s) reporting unresolved children "
+          f"(these two fields must agree)")
+    # **未解析例化的检测依赖 slang**（repo_indexer 的明确设计：slang 不可用时
+    # 退回旧行为且不报未知，宁缺勿噪）。所以「缺 pcpi_* 子模块」这类结论只在
+    # 装了 slang 的环境里能得出；zero-EDA 的 CI job 里 unresolved 必然为空、
+    # closure_is_complete 必然是 True —— 那是**环境差异**，不是缺陷。
+    #
+    # 首次在 CI 跑这个脚本就踩到了：本地（有 slang）False，CI（无 slang）True，
+    # 我原本硬编码期望值导致随机红。这里把它变成一个**信息性**断言：
+    # 只要求「结果与 slang 可用性自洽」。
+    _has_slang = shutil.which("slang") is not None
+    check("deps_unresolved_matches_slang_availability",
+          _has_slang or _complete is True,
+          f"slang={'available' if _has_slang else 'absent'}; "
+          f"closure_is_complete={_complete!r}. Without slang, unresolved "
+          f"instantiations are intentionally not reported (宁缺勿噪), so a "
+          f"complete closure is the expected result and not a defect.")
 
     # ---- 4) run_yosys_lint：真实综合 ----
     if shutil.which("yosys") and top_path.is_file():

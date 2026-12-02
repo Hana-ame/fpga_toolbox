@@ -124,3 +124,66 @@ Ibex 的 `extract_reset` 从 FAIL 变 ok（`reset port detected: 'rst_ni'`）。
   composite-suffix reset not recognised: rst_ni`
 - 顺带修正 `docs/GOAL_STATUS.md` 里两条过期记录（P3-1 之前标未做但摘要里
   声称有 `stress_real_ip.py`；P2-3 已完成后仍标未做）
+
+---
+
+## 补记：CI 首次运行失败 —— 硬编码期望值遇上「环境差异」
+
+压测脚本加进 CI 后，**只有 zero-EDA job 红**：
+
+```
+REAL-IP STRESS RESULT: 2 IP(s), 22/23 checks passed
+FAIL deps_completeness_matches_expectation:
+  expected closure_is_complete=False (IP references optional/vendor modules: True), got True
+```
+
+而我本地跑同一个 commit 明明是 `closure_is_complete=False`。
+
+### 根因：未解析例化的检测**依赖 slang**
+
+`repo_indexer.py` 里有一行关键注释：
+
+> 用 slang CST 的 HierarchyInstantiation 精确拿例化目标；**slang 不可用时返回
+> None，退回旧行为且不报未知（宁缺勿噪）**。
+
+于是同一个 PicoRV32：
+
+| 环境 | slang | unresolved_instantiations | closure_is_complete |
+|---|---|---|---|
+| 本地 | ✅ 装了 | `picorv32` 缺 `pcpi_*` 等 | **False** |
+| CI zero-EDA | ❌ 没装 | 空（设计如此） | **True** |
+
+**这两个结果都是正确的。** 「宁缺勿噪」是刻意设计：没有 slang 时凭文本启发式
+报"未知例化"会产生大量误报（实测 106 条噪声），不如不报。
+
+### 这是我的第二个同类错误
+
+上一轮 changelog/150 的教训是「本地环境太全，CI 的 zero-EDA 约束本地看不见」。
+这一轮**又踩了同一个坑**：我硬编码了一个依赖环境能力的期望值。
+
+### 修法：断言「自洽性」而不是「绝对值」
+
+```python
+_unresolved = rdd.get("unresolved_instantiations") or {}
+# 1) 两个字段必须互相一致（工具不能撒谎）
+check("deps_completeness_consistent_with_unresolved",
+      (_complete is True and not _unresolved)
+      or (_complete is False and bool(_unresolved)), ...)
+
+# 2) 结果必须与 slang 可用性自洽（这是环境差异，不是缺陷）
+_has_slang = shutil.which("slang") is not None
+check("deps_unresolved_matches_slang_availability",
+      _has_slang or _complete is True, ...)
+```
+
+第一条抓「工具撒谎」，第二条承认「环境差异」。**没有一条会因为上游仓库变动
+或环境不同而随机红。**
+
+### 验证两个环境都对
+
+| 环境 | 结果 |
+|---|---|
+| 本地（有 slang） | 31/31 checks passed（ibex 14 + picorv32 17） |
+| 模拟 zero-EDA（无 slang/yosys/verilator） | 26/26 checks passed（ibex 13 + picorv32 13） |
+
+现在**在 push 前就模拟了 CI 环境**——这是 changelog/150 那条教训的落实。
