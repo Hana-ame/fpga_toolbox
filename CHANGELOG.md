@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **167** · [真实工程编译上下文：filelist / -D 宏 / -I 顺序 / 同名 header](changelog/167-project-compile-context.md)
 - **166** · [模拟器日志变体矩阵：10 个日志的失败被静默丢弃](changelog/166-sim-log-variant-matrix.md)
 - **165** · [约束文件变体矩阵：一个漏报 + 一个误报](changelog/165-constraint-variant-matrix.md)
 - **164** · [RTL 变体库固化 + Yosys 错误消息可操作化](changelog/164-rtl-variant-library-and-actionable-errors.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **158** · [补上「Layer 4 分母完整性」检查：4 个纯函数被误标 `@_requires_tool`](changelog/158-layer4-denominator-integrity.md)
 - **157** · [代码审查 F-06 / F-11 / F-12：MCP 死锁面、诊断码表缺行、代码卫生](changelog/157-audit-f06-f11-f12.md)
 - **156** · [外部代码审查 12 项缺陷：4 项 P0 全部复现并修复](changelog/156-audit-12-defects-fixed.md)
-- **155** · [P3-1：真实开源 IP 压测 —— 当场抓到 `rst_ni` 复位命名识别缺失](changelog/155-real-ip-stress-p3-1.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

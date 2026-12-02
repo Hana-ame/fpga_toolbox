@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from .builtin_parser import SVModuleParser, _enrich_from_builtin, _read_rtl
 from .lexer import SVModuleAST, SVPortAST, SVToken, eval_int_expr, sv_tokenize
@@ -29,6 +29,7 @@ def parse_sv_file(
     backend: str = "auto",
     diagnostics: Optional[List[str]] = None,
     staged_rtl_files: Optional[List[str]] = None,
+    project_ctx: Any = None,
 ) -> List[SVModuleAST]:
     """Parse an RTL file using slang AST when available (backend='auto'/'slang'), else builtin parser.
 
@@ -39,7 +40,8 @@ def parse_sv_file(
     if backend in ("auto", "slang"):
         slang_bin = shutil.which("slang")
         if slang_bin:
-            slang_mods, slang_diags = _parse_with_slang(rtl_path, slang_bin, staged_rtl_files)
+            slang_mods, slang_diags = _parse_with_slang(
+                rtl_path, slang_bin, staged_rtl_files, project_ctx)
             if slang_mods:
                 # 已知限制（实测）：slang 12.x 的 ast-json 不导出 InterfacePort
                 # 的 interfaceDef/modport。用 builtin 补齐 slang 结果里为空的

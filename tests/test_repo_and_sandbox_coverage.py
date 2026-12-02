@@ -509,9 +509,13 @@ def test_staged_rtl_files_reach_the_parser() -> None:
             "endmodule\n", encoding="utf-8")
 
         # (a) staged 文件必须真正进入 slang 编译上下文
-        auto_extra, _ = _find_slang_context(rtl)
+        # _find_slang_context 现在返回 (extra_files, inc_dirs, defines)：
+        # 第三项是 ProjectContext 带来的宏（真实 RTL 靠 `ifdef 切换端口形态）。
+        auto_extra, _auto_inc, auto_defs = _find_slang_context(rtl)
         assert "types.sv" not in " ".join(auto_extra), auto_extra
-        staged_extra, _ = _find_slang_context(rtl, [str(proj / "types.sv")])
+        assert auto_defs == [], f"无 ProjectContext 时不该有宏; got {auto_defs}"
+        staged_extra, _staged_inc, _staged_defs = _find_slang_context(
+            rtl, [str(proj / "types.sv")])
         assert str((proj / "types.sv").resolve()) in staged_extra, staged_extra
 
         # (b) 不存在的 staged 条目必须被拒绝（旧实现静默接受）

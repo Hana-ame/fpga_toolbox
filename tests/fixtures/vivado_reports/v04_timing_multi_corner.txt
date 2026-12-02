@@ -1,0 +1,11 @@
+Design Timing Summary (Slow 100C)
+----------------------------------
+    WNS(ns)      TNS(ns)  TNS Failing Endpoints
+    -------      -------  ---------------------
+     -0.789      -45.678                     23
+
+Design Timing Summary (Fast 0C)
+-------------------------------
+    WNS(ns)      TNS(ns)  TNS Failing Endpoints
+    -------      -------  ---------------------
+      0.234        0.000                      0

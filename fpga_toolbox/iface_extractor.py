@@ -520,6 +520,7 @@ def tool_extract_interfaces(
     emit_draft_yaml: Optional[str] = None,
     staged_rtl_files: Optional[List[str]] = None,
     parser_backend: str = "auto",
+    filelist: Optional[str] = None,
 ) -> Dict[str, Any]:
     p = Path(rtl_file)
     if not p.is_file():
@@ -574,9 +575,17 @@ def tool_extract_interfaces(
     # 收集 slang 后端的回退原因：slang 装了却没生效时对调用方可见，
     # 而不是静默退回 builtin（否则「可选 slang AST 后端」就是虚报）。
     parse_diags: List[str] = []
+    # **工程编译上下文**：真实 RTL 靠 `ifdef SIMULATION / `ifdef FPGA 切换端口
+    # 与例化。缺宏时 AST 与真实综合/仿真形态**不一致**（端口数都可能不同）。
+    # filelist 提供宏、include 顺序与同批编译文件；不存在时容错降级（告警可见）。
+    _ctx = None
+    _ctx_warnings: List[str] = []
+    if filelist:
+        from .project_context import ProjectContext
+        _ctx, _ctx_warnings = ProjectContext.try_from_filelist(filelist)
     mods = parse_sv_file(
         p, backend=parser_backend, diagnostics=parse_diags,
-        staged_rtl_files=staged_rtl_files,
+        staged_rtl_files=staged_rtl_files, project_ctx=_ctx,
     )
     if not mods:
         return err_result("extract_interfaces", f"No modules found in {rtl_file}")
@@ -586,6 +595,10 @@ def tool_extract_interfaces(
 
     extracted = [classify_module(m) for m in selected]
     data: Dict[str, Any] = {"rtl_file": str(p.resolve()), "modules": extracted}
+    if _ctx is not None:
+        # 把生效的编译上下文**回显**给调用方：宏有没有真的传进去、include 顺序
+        # 是什么，都必须是可见的 —— 否则「我传了 filelist」变成一种信仰。
+        data["project_context"] = _ctx.summary()
 
     diagnostics: List[Dict[str, Any]] = []
     # 把 slang 回退/解析诊断透传（W013），避免静默降级

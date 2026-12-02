@@ -1,0 +1,6 @@
+Design Timing Summary
+-----------------------
+
+    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints
+    -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------
+      0.123        0.000                      0                12345        0.045        0.000                      0                12345

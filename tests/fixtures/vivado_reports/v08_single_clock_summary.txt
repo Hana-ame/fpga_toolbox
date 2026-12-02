@@ -1,0 +1,10 @@
+Clock Summary
+--------------
+| Clock   | Period | Frequency |
+| sys_clk | 10.000 | 100.000 MHz |
+
+Design Timing Summary
+-----------------------
+    WNS(ns)      TNS(ns)  TNS Failing Endpoints
+    -------      -------  ---------------------
+      0.123        0.000                      0

@@ -464,9 +464,19 @@ def parse_vivado_qor(
         wns, tns, fep = (_tbl.get(k) for k in ("wns", "tns", "failing_endpoints"))
 
     fmax_ghz: Optional[float] = None
-    if period is not None and period > 0:
+    # **多时钟域下不推导 fmax**：`1/(period+|WNS|)` 只在单时钟成立。多时钟时
+    # period（取第一个时钟）与 WNS（取最差，可能来自另一个时钟）不是同一对象，
+    # 算出来的数字既不代表 A 也不代表 B（实测差 20%+），而调用方可能拿它去过
+    # `min_fmax_ghz` 门禁。宁可给 None 让它显式处理，也不给一个错的数。
+    _n_clocks = _count_summary_clocks(timing_text or "")
+    if _n_clocks > 1:
+        period_for_fmax = None      # 标记：多时钟，不推导
+    else:
+        period_for_fmax = period
+    if period_for_fmax is not None and period_for_fmax > 0:
         # WNS<0 说明时序违例，实际可达周期 = period + |WNS|
-        eff_period = period + abs(wns) if (wns is not None and wns < 0) else period
+        eff_period = (period_for_fmax + abs(wns)
+                      if (wns is not None and wns < 0) else period_for_fmax)
         if eff_period > 0:
             # ns -> GHz 是 **1.0 / period**（1 ns 周期 = 1 GHz），不是 1000/period。
             # 旧写法的 1000.0/eff_period 得到的是 MHz 却当成 GHz 返回，实测
@@ -767,77 +777,175 @@ def _parse_clock_period(txt: str) -> Optional[float]:
         j += 1
     return None
 
-def _parse_timing_table(txt: str) -> Dict[str, Optional[float]]:
-    """解析 Vivado report_timing_summary 的**表格式**汇总（header + 下一行同列序）。
+def _count_summary_clocks(txt: str) -> int:
+    """数出 Clock Summary 段里有多少个时钟（用于判断 fmax 能否推导）。
 
-    真实形状（WNS/TNS/Failing Endpoints 是表头、值在紧随其后一行）：
+    为什么需要：`fmax = 1 / (period + |WNS|)` 这个公式**只在单个时钟域**下成立。
+    多时钟设计里 period 与 WNS 可能来自不同时钟 —— 实测：
 
-        WNS(ns)  TNS(ns)  Failing Endpoints  Worst Hold Slack
-        -0.123   -45.678        12               0.045
+        Clock Summary:  sys_clk 10.000ns, pcie_clk 8.000ns
+        Timing:         sys_clk WNS +0.123, pcie_clk WNS -0.456
 
-    做法简单稳健：找到含这些表头关键字的行，取它下面的第一个数据行，
-    按列序对齐取值。返回 {wns, tns, failing_endpoints}，缺列给 None。
+    工具取 period=10.0（sys_clk）配 WNS=-0.456（pcie_clk）算出 fmax=0.0956GHz，
+    而两个时钟的真实可达频率分别是 0.1000 和 0.1182 GHz —— **两个数字都对不上**。
+    这比"没有 fmax"危险得多：调用方会拿它去比 `min_fmax_ghz` 门禁。
+
+    返回时钟行数；没有 Clock Summary 段时返回 0（无法判断）。
     """
     lines = [ln.strip() for ln in (txt or "").splitlines()]
-    out: Dict[str, Optional[float]] = {"wns": None, "tns": None,
-                                       "failing_endpoints": None}
+    start = None
+    for i, ln in enumerate(lines):
+        if ln.lower().strip() == "clock summary" or "Period(ns)" in ln:
+            start = i
+            break
+    if start is None:
+        return 0
+    count = 0
+    for ln in lines[start + 1:]:
+        low = ln.lower()
+        # 下一个 section 开始 -> 停
+        if low.startswith(("design timing", "timing summary", "check timing")):
+            break
+        # 表格边框/分隔线/空行不算
+        if not ln or set(ln) <= set("+-=| "):
+            continue
+        # 数据行：至少一个可解析的浮点（周期）
+        toks = ln.split()
+        has_float = False
+        for tok in toks:
+            try:
+                _to_float(tok)
+                has_float = True
+                break
+            except (ValueError, TypeError):
+                continue
+        if has_float:
+            count += 1
+        elif count:          # 已经数过数据行，遇到非数据行就是表结束
+            break
+    return count
+
+
+def _parse_timing_table(txt: str) -> Dict[str, Optional[float]]:
+    """解析 Vivado report_timing_summary 的**表格式**汇总。
+
+    真实形状（WNS/TNS/Failing Endpoints 是表头，值在紧随其后的数据行）：
+
+        WNS(ns)  TNS(ns)  Failing Endpoints  Worst Hold Slack
+        -------  -------  -----------------  -----------------
+        -0.123   -45.678        12               0.045
+
+    **多时钟域报告（实测缺陷）**：Vivado 有多条 clock domain 时，Design Timing
+    Summary 是**每个时钟一行**，且前面常有一张 Clock Domain 汇总表：
+
+        | Clock Domain | WNS(ns) | TNS(ns) | WHS(ns) | THS(ns) |
+        | sys_clk      |  0.123  |  0.000  |  0.045  |  0.000  |
+        | pcie_clk     | -0.456  | -12.345 |  0.012  |  0.000  |
+
+    旧实现遇到第一个表头就 break（只解析第一行），于是 `wns=0.123`、
+    `timing_clean=True` —— 而 pcie_clk 有 **-0.456 WNS 和 7 个违例端点**。
+    **时序违例被报告成通过**，这是本项目最核心要防的假通过形态。
+
+    修法：收集**所有**数据行，WNS/TNS 取**最小值**（越负越差），
+    failing_endpoints 取**最大值**。保守方向与「多 corner 取最差」的既定口径
+    一致（见 `vendor_qor._ol_lookup`）。
+
+    返回 {wns, tns, failing_endpoints}，缺列给 None。
+    """
+    lines = [ln.strip() for ln in (txt or "").splitlines()]
+
+    def _safe_float(tok: str) -> Optional[float]:
+        # 数据行里可能有纯 "-"（空列）或 ".."，_to_float 会抛 ValueError。
+        # 这里容错成 None，绝不让它冒泡成堆栈。
+        try:
+            return _to_float(tok)
+        except (ValueError, TypeError):
+            return None
+
+    def _row_values(cols: List[str]) -> Tuple[Optional[float], Optional[float],
+                                              Optional[int]]:
+        """从一条数据行里按**语义**取 (wns, tns, failing_endpoints)。
+
+        不能按 header 列序对齐 —— header 里 "Failing Endpoints"/"Total Required
+        Time(ns)" 是多词，token 数与数据行对不上。Vivado 的 Design Timing
+        Summary 固定以 WNS、TNS 开头，因此取前两个可解析浮点；failing
+        endpoints 取**其后**第一个非负整数。
+
+        为什么 fep 必须跳过前两个数值列：Vivado 会把 `0`、`1` 这种整数 WNS
+        原样输出，从行首扫第一个整数会把 WNS 自己当成 fep。实测
+        「WNS 0, TNS 0.000, fep 5」曾报 fep=0 —— 真实有 5 个违例端点却报 0，
+        直接导致 timing_clean 假通过。
+        """
+        floats = [v for v in (_safe_float(t) for t in cols) if v is not None]
+        wns = floats[0] if len(floats) >= 1 else None
+        tns = floats[1] if len(floats) >= 2 else None
+        consumed = 0
+        for tok in cols:
+            if consumed >= 2:
+                break
+            if _safe_float(tok) is not None:
+                consumed += 1
+        fep: Optional[int] = None
+        for tok in cols[consumed:]:
+            iv = _to_int(tok) if tok.lstrip("-").isdigit() else None
+            if iv is not None and iv >= 0:
+                fep = iv
+                break
+        return wns, tns, fep
+
+    _wns_vals: List[float] = []
+    _tns_vals: List[float] = []
+    _fep_vals: List[int] = []
     for i, ln in enumerate(lines):
         low = ln.lower()
         if "wns(" not in low and "wns " not in low and not low.startswith("wns"):
             continue
-        # 找紧跟的**数据行**：Vivado 的表头和值行之间通常有一条 `----` 分隔线，
-        # 而分隔线的每个 token 都是纯 `-`（含负号），会被 `_to_float` 当成 "负号"
-        # 抛 ValueError（实测 ValueError: could not convert '-'). 数据行必然含
-        # 至少一个数字字符，因此用它来区分数据行与分隔线。
+        # 找到表头之后的第一条数据行（跳过 `----` 分隔线与边框）。
+        # 分隔线每个 token 都是纯 `-`，`_to_float` 会把它当成"负号"抛错；
+        # 数据行必然含至少一个数字字符，用它来区分。
         j = i + 1
         while j < len(lines):
             cand = lines[j]
             if cand and any(ch.isdigit() for ch in cand):
-                break  # 找到数据行
+                break
             j += 1
-        if j >= len(lines):
-            break
-        cols = lines[j].split()
-        if not cols:
-            continue
-        # 不能按 header 列序对齐 —— header 里 "Failing Endpoints"/"Total Required
-        # Time(ns)" 是多词，列数与数据行对不上。改为按语义取值：数据行前两个可解析
-        # 浮点依次是 WNS、TNS（Vivado 的 Design Timing Summary 固定此顺序），其后
-        # 第一个纯非负整数是 Failing Endpoints。
-        def _safe_float(tok: str) -> Optional[float]:
-            # 数据行里可能有纯 "-"（空 TNS(%) 列）或 ".."，_to_float 会抛 ValueError
-            # —— 这里容错成 None，绝不让它冒泡成堆栈。
-            try:
-                return _to_float(tok)
-            except (ValueError, TypeError):
-                return None
+        # 从这条数据行起收集**连续的**数据行（多时钟域每个时钟一行）。
+        # 终止条件：遇到下一个表头、或连续两行都不含数字（表格结束）。
+        rows: List[List[str]] = []
+        blank_run = 0
+        while j < len(lines):
+            cand = lines[j]
+            if "wns(" in cand.lower() or "tns(" in cand.lower():
+                break
+            if not cand or not any(ch.isdigit() for ch in cand):
+                blank_run += 1
+                if blank_run >= 2:
+                    break
+                j += 1
+                continue
+            blank_run = 0
+            rows.append(cand.split())
+            j += 1
+        for cols in rows:
+            w, t, f = _row_values(cols)
+            if w is not None:
+                _wns_vals.append(w)
+            if t is not None:
+                _tns_vals.append(t)
+            if f is not None:
+                _fep_vals.append(f)
 
-        floats: List[float] = [v for v in (_safe_float(t) for t in cols) if v is not None]
-        if len(floats) >= 1:
-            out["wns"] = floats[0]
-        if len(floats) >= 2:
-            out["tns"] = floats[1]
-        # Failing Endpoints 必须取**前两个浮点之后的**第一个整数列。
-        # 旧实现从 `cols` 头部扫第一个非负整数 —— 当 WNS/TNS 恰好是**整数**
-        # （Vivado 会输出 `0`、`1` 这种不带小数点的值）时，WNS 自己就被当成
-        # fep 取走了。实测：
-        #   "WNS 1, TNS 0.000, fep 7" -> fep 报成 1
-        #   "WNS 0, TNS 0.000, fep 5" -> fep 报成 0
-        # 后者尤其危险：真实有 5 个违例端点，却报 0 个 -> timing_clean 假通过。
-        # 正解：跳过已经归给 WNS/TNS 的前两个数值列，从其后再找整数。
-        _consumed = 0
-        for idx, tok in enumerate(cols):
-            if _consumed >= 2:
-                break
-            if _safe_float(tok) is not None:
-                _consumed += 1
-        for tok in cols[_consumed:]:
-            iv = _to_int(tok) if tok.lstrip("-").isdigit() else None
-            if iv is not None and iv >= 0:
-                out["failing_endpoints"] = iv
-                break
-        break
+    out: Dict[str, Optional[float]] = {"wns": None, "tns": None,
+                                       "failing_endpoints": None}
+    # 保守取值：slack 越小越差（min），违例端点越多越差（max）。
+    if _wns_vals:
+        out["wns"] = min(_wns_vals)
+    if _tns_vals:
+        out["tns"] = min(_tns_vals)
+    if _fep_vals:
+        out["failing_endpoints"] = max(_fep_vals)
     return out
+
 
 def _read_text_arg(text: str, path: str, what: str,
                    tool: str = "eda_campaign") -> Tuple[Optional[str], Optional[Dict[str, Any]]]:

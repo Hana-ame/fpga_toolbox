@@ -117,7 +117,21 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
         if fpath.suffix.lower() not in {".v", ".sv", ".vh", ".svh"}:
             continue
         iface_defined.update(_IFACE_DEF_RE.findall(sources[fpath]))
-    headers = {p.name: p.relative_to(root).as_posix() for p in rtl_files if p.suffix.lower() in {".vh", ".svh"}}
+    # **真实工程（实测缺陷）**：这里原本是 `{p.name: relpath}` —— 以 **basename**
+    # 为键。真实大项目里多个子 IP 目录常有同名 header（`ip_a/defs.svh` 与
+    # `ip_b/defs.svh`），后者**静默覆盖**前者，`ip_a` 的定义在索引里消失。
+    # 实测：两个同名 `defs.svh` -> headers 只剩 1 条。
+    #
+    # 现在按**相对路径**建索引（不丢文件），另给一份 `header_basenames`
+    # 便利索引（basename -> [相对路径...]，**列表**保留全部同名文件）。
+    # `resolve_deps` 里按 include 字符串匹配时两者都用得上：
+    #   带前缀的 include（`inc/defs.svh`）-> 命中 headers 的相对路径
+    #   裸 basename（`defs.svh`）        -> 命中 header_basenames，多命中则告警
+    headers = {p.relative_to(root).as_posix(): p.relative_to(root).as_posix()
+               for p in rtl_files if p.suffix.lower() in {".vh", ".svh"}}
+    header_basenames: Dict[str, List[str]] = {}
+    for _rel in headers:
+        header_basenames.setdefault(Path(_rel).name, []).append(_rel)
     # package 索引：定义文件（相对路径）与「谁 import 了哪个 package」。
     # 参见 _PKG_DEF_RE 处的说明：package 是独立编译单元，必须一起编译。
     package_files: Dict[str, str] = {}
@@ -330,6 +344,7 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
         "project_root": str(root.resolve()),
         "total_rtl_files": len(rtl_files),
         "headers": headers,
+        "header_basenames": header_basenames,
         "header_includes": header_includes,
         "included_files": sorted(included_files),
         "packages": package_files,
@@ -339,25 +354,53 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
     }, diagnostics=diags)
 
 
-def _resolve_include(inc: str, hdrs: Dict[str, str]) -> Optional[str]:
+def _resolve_include(
+    inc: str,
+    hdrs: Dict[str, str],
+    header_basenames: Optional[Dict[str, List[str]]] = None,
+) -> Optional[str]:
     """把 ``include 字符串解析成 header 的仓库相对路径；找不到返回 None。
 
-    背景（真实踩坑）：``headers`` 按**文件名 basename** 建索引（``defs.svh`` ->
-    ``inc/defs.svh``），但 RTL 里的 ``include 常带**路径前缀**（``inc/defs.svh``、
-    ``rtl/a/defs.svh``）。旧实现直接 ``hdrs[inc]``，带前缀的 include 查不到 ->
-    误报 W101「Header not found」并把真实存在的 header 排除在
-    ``header_files`` / ``all_files`` 之外。调用方（如 copy_sandbox）拿这份清单
-    去复制，就漏掉 header，沙箱 RTL 编译报「Cannot find include file」。
+    `headers` 现在按**仓库相对路径**索引（`inc/defs.svh` -> `inc/defs.svh`），
+    因为真实大项目里多个子 IP 目录常有同名 header：
 
-    这里两级查找：先按 include 的 basename 查 headers 的 key，再退回完整
-    include 字符串查 headers 的 value（覆盖 headers 恰好按带前缀相对路径键入
-    的索引）。命中任一即返回仓库相对路径。
+        ip_a/defs.svh      `define WIDTH 8
+        ip_b/defs.svh      `define WIDTH 16
+
+    旧实现以 **basename** 为键，后者静默覆盖前者 —— `ip_a` 的定义在索引里
+    彻底消失（实测）。改成相对路径索引后不再丢文件。
+
+    解析顺序（越具体越优先）：
+      1. ``inc`` 本身就是相对路径键            -> 精确命中
+      2. ``inc`` 以某键**结尾**（``inc/defs.svh`` 命中 ``rtl/inc/defs.svh``）-> 唯一命中则用
+      3. 退回 basename 索引（``defs.svh`` -> [``ip_a/defs.svh``, ``ip_b/defs.svh``]）
+         - **唯一命中** -> 用
+         - **多个同名** -> 返回 None 并把歧义留给调用方报 W101/W118
+           （猜一个会让闭包带上错误的 header，比缺失更危险）
     """
-    basename = inc.replace("\\", "/").rsplit("/", 1)[-1]
-    if basename in hdrs:
-        return hdrs[basename]
+    norm = inc.replace("\\", "/").lstrip("./")
+    # 1) 精确命中
+    if norm in hdrs:
+        return hdrs[norm]
     if inc in hdrs:
         return hdrs[inc]
+    # 2) 后缀匹配：`inc/defs.svh` 命中 `rtl/inc/defs.svh`
+    suffix_hits = [rel for rel in hdrs if rel == norm or rel.endswith("/" + norm)]
+    if len(suffix_hits) == 1:
+        return hdrs[suffix_hits[0]]
+    if len(suffix_hits) > 1:
+        return None          # 歧义：留给调用方报出来
+    # 3) basename 索引
+    basename = norm.rsplit("/", 1)[-1]
+    if header_basenames is not None:
+        cands = header_basenames.get(basename) or []
+        if len(cands) == 1:
+            return cands[0]
+        if len(cands) > 1:
+            return None      # 同名多份，无法裁决
+    # 兼容：headers 恰好按 basename 键入的旧形态（外部传入的 repo_index）
+    if basename in hdrs:
+        return hdrs[basename]
     return None
 
 
@@ -368,6 +411,7 @@ def _collect_header(
     hdr_set: set,
     missing_inc: List[str],
     seen_hdr: set,
+    header_basenames: Optional[Dict[str, List[str]]] = None,
 ) -> None:
     """收集一个 `include 及其**传递**依赖的 header。
 
@@ -384,7 +428,7 @@ def _collect_header(
     stack = [inc]
     while stack:
         cur = stack.pop()
-        resolved = _resolve_include(cur, hdrs)
+        resolved = _resolve_include(cur, hdrs, header_basenames)
         if resolved is None:
             missing_inc.append(cur)
             continue
@@ -409,6 +453,7 @@ def tool_resolve_deps(
         repo_index = idx["data"]
 
     mods, hdrs = repo_index.get("modules", {}), repo_index.get("headers", {})
+    hdr_basenames = repo_index.get("header_basenames") or {}
     hdr_includes = repo_index.get("header_includes") or {}
     incl_targets = set(repo_index.get("included_files") or [])
     if target_module not in mods:
@@ -429,7 +474,8 @@ def tool_resolve_deps(
         for inc in info.get("includes", []):
             # 带路径前缀的 include（inc/defs.svh）也要按 basename 解析到 headers，
             # 否则真实存在的 header 被误报 W101 并漏出 staged 清单（缺陷 102）。
-            _collect_header(inc, hdrs, hdr_includes, hdr_set, missing_inc, seen_hdr)
+            _collect_header(inc, hdrs, hdr_includes, hdr_set, missing_inc,
+                            seen_hdr, repo_index.get("header_basenames"))
         for child in info.get("instantiated_modules", []):
             edges.append({"from": cur, "to": child})
             if child not in seen and child in mods:
@@ -440,9 +486,31 @@ def tool_resolve_deps(
     # 只报一句 "Header 'x' not found"，用户完全看不出问题在哪。
     _hdr_lower = {h.lower(): h for h in hdrs}
     diags = []
+    # **同名 header 歧义**：`include "defs.svh" 而仓库里有多个 `defs.svh` 时，
+    # 闭包无法确定该带哪一个。猜一个会带**错的** header（比缺失更危险：编译
+    # 能过但宏值不同），所以这里显式报 W118 并把它算进 missing —— 调用方看到
+    # 「闭包不完整」而不是一份静默错误的文件清单。
+    _ambiguous: List[Tuple[str, List[str]]] = []
+    for _inc in sorted(set(missing_inc)):
+        _bn = _inc.replace("\\", "/").rsplit("/", 1)[-1]
+        _cands = hdr_basenames.get(_bn) or []
+        if len(_cands) > 1:
+            _ambiguous.append((_inc, sorted(_cands)))
+    for _inc, _cands in _ambiguous:
+        diags.append({
+            "severity": "WARNING", "code": "W118", "path": _inc,
+            "message": (f"Header {_inc!r} is AMBIGUOUS: {len(_cands)} files share "
+                        f"that name ({', '.join(_cands[:6])}). The dependency "
+                        f"closure cannot pick one without guessing, and guessing "
+                        f"would compile against a different macro set than "
+                        f"intended. Add the full relative path to the `include "
+                        f"directive (or fix the -I order) to disambiguate."),
+        })
     for _inc in sorted(set(missing_inc)):
         _bn = _inc.replace("\\", "/").rsplit("/", 1)[-1]
         _real = _hdr_lower.get(_bn.lower())
+        if any(_inc == a[0] for a in _ambiguous):
+            continue          # 已由 W118 报出，不再重复报 W101
         if _real and _real != _bn:
             diags.append({
                 "severity": "WARNING", "code": "W017", "path": _inc,
@@ -539,7 +607,13 @@ def tool_resolve_deps(
         "dependency_closure": closure,
         "dependency_edges": edges,
         "unresolved_instantiations": unresolved_in_closure,
-        "closure_is_complete": not unresolved_in_closure,
+        # **完整性判据必须含 header**：旧实现只看「有没有未解析的实例化」，
+        # 于是缺 header（W101）或有同名歧义（W118）时依然报 complete=True ——
+        # 调用方拿这份「看起来完整」的清单去 copy_sandbox，沙箱里缺 header
+        # 或带错宏，编译失败却看不出是闭包的问题。实测：两个同名 defs.svh +
+        # `include "defs.svh" -> W118 + closure_is_complete=True（自相矛盾）。
+        "closure_is_complete": (not unresolved_in_closure
+                                and not missing_inc),
         # 被 include 进来的「源文件型 header」（如 `include "defs.sv"）通常不能
         # 作为独立编译单元，否则重复定义 module。但**例外**：当闭包里某个模块
         # 的定义文件本身就是被 include 的那个文件时（目标是 `dup_mod`，它只

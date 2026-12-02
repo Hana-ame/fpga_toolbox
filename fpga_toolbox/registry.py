@@ -81,6 +81,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "emit_draft_yaml": {"type": "string", "description": "Optional path to write a draft boundary contract YAML for downstream tools."},
                 "staged_rtl_files": {"type": "array", "items": {"type": "string"}, "description": "Optional additional RTL files compiled together (e.g. packages) for cross-file imports."},
                 "parser_backend": {"type": "string", "enum": ["auto", "builtin", "slang"], "description": "Port parser backend: auto (default), builtin, or slang (requires slang on PATH)."},
+                "filelist": {"type": "string", "description": "Optional project filelist (.f/.lst) supplying `+define+` macros, `+incdir+`/`-I` include order, and the full compile file set (supports nested -f and globs). Real RTL uses `ifdef SIMULATION / `ifdef FPGA to switch ports and instantiations: without the project's defines the parsed port list can differ from what is actually synthesized/simulated."},
             },
             "required": ["rtl_file"],
             "additionalProperties": False

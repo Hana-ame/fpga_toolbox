@@ -57,8 +57,10 @@ def _cached_glob(d: Path, pattern: str) -> List[Path]:
 
 
 def _find_slang_context(
-    rtl_path: Path, extra_staged: Optional[List[str]] = None
-) -> Tuple[List[str], List[str]]:
+    rtl_path: Path,
+    extra_staged: Optional[List[str]] = None,
+    project_ctx: Any = None,
+) -> Tuple[List[str], List[str], List[str]]:
     """为 slang 推导同批编译文件与 include 目录。
 
     真实 RTL 普遍 `import xxx_pkg::*`。只把单个文件喂给 slang 时，它无法解析
@@ -66,6 +68,17 @@ def _find_slang_context(
     JSON）。为了让 slang 后端对真实项目生效，这里：
       1) 收集目标文件所在目录及其父目录下所有 `*_pkg.sv` 作为同批编译文件；
       2) 把这些目录也作为 `-I` include 目录传给 slang。
+
+    **真实工程（ProjectContext）**：上面的"按目录猜"在真实工程里系统性失效 ——
+    真实 RTL 靠 `` `ifdef SIMULATION `` / `` `ifdef FPGA `` 切换端口与例化，
+    缺宏时 AST 与真实综合/仿真形态**不一致**（端口数都可能不同）；同名 header
+    靠 `-I` 顺序裁决。传入 ``project_ctx``（`ProjectContext`）时：
+
+      * ``project_ctx.defines`` 全部转成 ``-D``（宏影响 AST，这是最关键的）；
+      * ``project_ctx.include_dirs`` **按原顺序**追加（顺序决定同名 header 生效）；
+      * ``project_ctx.rtl_files`` 作为同批编译文件（filelist 已展开嵌套与 glob）。
+
+    返回 ``(extra_files, inc_dirs, defines)``。
     """
     extra_files: List[str] = []
     inc_dirs: List[str] = []
@@ -110,7 +123,28 @@ def _find_slang_context(
     # 去重保序
     seen_f = set()
     extra_files = [f for f in extra_files if not (f in seen_f or seen_f.add(f))]
-    return extra_files, inc_dirs
+
+    # --- 真实工程上下文：宏 / include 顺序 / filelist 展开的文件 ---
+    defines: List[str] = []
+    if project_ctx is not None:
+        # 宏**必须**在解析前生效：`ifdef 会改变端口列表与例化，缺宏等于在解析
+        # 一份「另一个设计」。
+        for d in getattr(project_ctx, "defines", []) or []:
+            if d not in defines:
+                defines.append(d)
+        # include 顺序敏感（同名 defs.svh 靠顺序裁决）——filelist 里的顺序
+        # 必须排在自动猜出来的目录**之前**。
+        ctx_incs = [str(x) for x in getattr(project_ctx, "include_dirs", []) or []]
+        inc_dirs = [d for d in ctx_incs if d not in inc_dirs] + inc_dirs
+        # filelist 里的文件是**权威列表**：它们优先，且要排除目标文件自身
+        ctx_files = [str(x) for x in getattr(project_ctx, "rtl_files", []) or []]
+        _tgt = str(rtl_abs)
+        merged: List[str] = [f for f in ctx_files if f != _tgt]
+        for f in extra_files:
+            if f != _tgt and f not in merged:
+                merged.append(f)
+        extra_files = merged
+    return extra_files, inc_dirs, defines
 
 
 #: 标记「仅当对应外部工具存在时才可达」的函数。Layer 4 覆盖率门禁会读取
@@ -137,6 +171,7 @@ def _run_slang(
     rtl_path: Path,
     extra_files: List[str],
     inc_dirs: List[str],
+    defines: Optional[List[str]] = None,
 ) -> Tuple[Optional[Any], List[str]]:
     """跑 slang --ast-json。返回 (AST tree, diagnostics)。
 
@@ -150,6 +185,10 @@ def _run_slang(
     rtl_arg = str(rtl_path.resolve())
     # 先带依赖包编译（最可能干净通过），失败再退回只编译目标文件
     inc_args: List[str] = []
+    # 宏必须在 -I 之前给出（顺序对 slang 无影响，但对日志可读性有）。
+    # `ifdef 会改变端口列表与例化结构 —— 缺宏等于在解析**另一份设计**。
+    for d in (defines or []):
+        inc_args += ["-D", d]
     for d in inc_dirs:
         inc_args += ["-I", d]
     # 大量 RTL 不写 `timescale`，slang 会为此报 error（噪声，不影响 AST）。
@@ -224,11 +263,19 @@ def _run_slang(
 
 @_requires_tool("slang")
 def _parse_with_slang(
-    rtl_path: Path, slang_bin: str, staged_rtl_files: Optional[List[str]] = None
+    rtl_path: Path,
+    slang_bin: str,
+    staged_rtl_files: Optional[List[str]] = None,
+    project_ctx: Any = None,
 ) -> Tuple[Optional[List[SVModuleAST]], List[str]]:
-    """Optional slang AST JSON backend when slang is installed on PATH."""
-    extra_files, inc_dirs = _find_slang_context(rtl_path, staged_rtl_files)
-    tree, diags = _run_slang(slang_bin, rtl_path, extra_files, inc_dirs)
+    """Optional slang AST JSON backend when slang is installed on PATH.
+
+    ``project_ctx``（`ProjectContext`）提供 filelist 展开的宏/include/文件，
+    让 slang 按**工程的真实编译形态**解析（见 `_find_slang_context`）。
+    """
+    extra_files, inc_dirs, defines = _find_slang_context(
+        rtl_path, staged_rtl_files, project_ctx)
+    tree, diags = _run_slang(slang_bin, rtl_path, extra_files, inc_dirs, defines)
     if tree is None:
         return None, diags or ["slang produced no usable AST JSON"]
 
@@ -362,7 +409,7 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
     slang_bin = shutil.which("slang")
     if not slang_bin:
         return None
-    extra_files, inc_dirs = _find_slang_context(rtl_path)
+    extra_files, inc_dirs, _defines = _find_slang_context(rtl_path)
     inc_args = [arg for d in inc_dirs for arg in ("-I", d)]
     timescale_args = ["--timescale", "1ns/1ps"]
     rtl_abs = str(rtl_path.resolve())
@@ -444,7 +491,7 @@ def slang_mutation_targets(rtl_path: Path) -> Optional[List[str]]:
     slang_bin = shutil.which("slang")
     if not slang_bin:
         return None
-    extra_files, inc_dirs = _find_slang_context(rtl_path)
+    extra_files, inc_dirs, _defines = _find_slang_context(rtl_path)
     inc_args = [arg for d in inc_dirs for arg in ("-I", d)]
     timescale_args = ["--timescale", "1ns/1ps"]
     rtl_abs = str(rtl_path.resolve())
