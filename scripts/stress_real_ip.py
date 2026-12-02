@@ -203,16 +203,27 @@ def _run_ip(name: str, spec: Dict[str, Any], workdir: Path,
     #   * `unresolved_instantiations` 的判定本身是启发式的
     # 把它硬编码成断言，等于让脚本随第三方仓库变动而随机红。
     #
-    # 真正该断言的是「工具**如实报告**了完整性与未解析列表的对应关系」：
-    # closure_is_complete=False 必须有 unresolved 项，True 则必须没有。
-    # 这条不会因为上游变动而失效，却能抓住「工具撒谎」。
+    # 真正该断言的是「工具**如实报告**了完整性与它的各个来源的对应关系」：
+    # closure_is_complete=True 必须所有来源都干净；False 则至少要有一个来源
+    # 不干净（未解析例化 / 缺失 header / 歧义 header）。
+    #
+    # **changelog/167 扩展了判据**：原来只看 `unresolved_instantiations`，
+    # 于是缺 header（W101）或有同名歧义（W118）时仍报 complete=True —— 调用方
+    # 拿"看起来完整"的清单去 copy_sandbox，行为错却看不出是闭包问题。现在
+    # 判据含 `missing_inc`（它同样覆盖 W118 歧义）。所以这条断言必须同步：
+    # 只用 unresolved 的推理前提已经不成立（实测 Ibex 上出现
+    # complete=False + unresolved={} 的"合法"组合，那不是 bug）。
     _unresolved = rdd.get("unresolved_instantiations") or {}
-    check("deps_completeness_consistent_with_unresolved",
-          (_complete is True and not _unresolved)
-          or (_complete is False and bool(_unresolved)),
-          f"closure_is_complete={_complete!r} with "
-          f"{len(_unresolved)} module(s) reporting unresolved children "
-          f"(these two fields must agree)")
+    _deps_codes = {x.get("code") for x in (rd.get("diagnostics") or [])}
+    _hdr_problem = bool(_deps_codes & {"W101", "W118", "W017"})
+    _sources_clean = (not _unresolved) and (not _hdr_problem)
+    check("deps_completeness_consistent_with_sources",
+          (_complete is True and _sources_clean)
+          or (_complete is False and not _sources_clean),
+          f"closure_is_complete={_complete!r} but sources: "
+          f"unresolved_children={len(_unresolved)}, "
+          f"header_problem_codes={sorted(_deps_codes & {'W101', 'W118', 'W017'})} "
+          f"(completeness must agree with ALL of its sources)")
     # **未解析例化的检测依赖 slang**（repo_indexer 的明确设计：slang 不可用时
     # 退回旧行为且不报未知，宁缺勿噪）。所以「缺 pcpi_* 子模块」这类结论只在
     # 装了 slang 的环境里能得出；zero-EDA 的 CI job 里 unresolved 必然为空、
@@ -221,13 +232,17 @@ def _run_ip(name: str, spec: Dict[str, Any], workdir: Path,
     # 首次在 CI 跑这个脚本就踩到了：本地（有 slang）False，CI（无 slang）True，
     # 我原本硬编码期望值导致随机红。这里把它变成一个**信息性**断言：
     # 只要求「结果与 slang 可用性自洽」。
+    # 无 slang 时 unresolved_instantiations 必然为空（宁缺勿噪），但
+    # **closure_is_complete 仍可能因 header 问题为 False** —— 那是与 slang
+    # 无关的另一条来源，不构成"不自洽"。所以条件加上 `or _hdr_problem`。
     _has_slang = shutil.which("slang") is not None
     check("deps_unresolved_matches_slang_availability",
-          _has_slang or _complete is True,
+          _has_slang or _complete is True or _hdr_problem,
           f"slang={'available' if _has_slang else 'absent'}; "
-          f"closure_is_complete={_complete!r}. Without slang, unresolved "
-          f"instantiations are intentionally not reported (宁缺勿噪), so a "
-          f"complete closure is the expected result and not a defect.")
+          f"closure_is_complete={_complete!r}; "
+          f"header_problem={_hdr_problem}. Without slang, unresolved "
+          f"instantiations are intentionally not reported (宁缺勿噪); a False "
+          f"completeness must then come from header diagnostics.")
 
     # ---- 4) run_yosys_lint：真实综合 ----
     if shutil.which("yosys") and top_path.is_file():
