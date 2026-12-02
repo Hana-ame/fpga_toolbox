@@ -2369,6 +2369,73 @@ def test_audit_f12_no_dead_constants_or_bare_assert_in_prod() -> None:
         "@_requires_tool -- that would exclude it from the Layer 4 coverage "
         "denominator in zero-EDA environments, hiding whether it is tested")
 
+
+def test_parse_formal_result_pure_text_without_yosys() -> None:
+    """`parse_formal_result` 是**纯文本日志解析**，必须能不依赖 yosys 被测到。
+
+    **这条测试的由来（F-12 修复的连锁发现）**：该函数长期被错误地标了
+    `@_requires_tool("yosys")`。装饰器让 Layer 4 在 zero-EDA 环境下把它从
+    覆盖率**分母**里剔除 —— 于是「它到底有没有被测到」完全不可见。
+    移除装饰器后，CI 立刻报 `uncovered: formal.py:parse_formal_result`：
+    **这个缺口一直存在，只是被掩盖了 6 轮**。
+
+    这也印证了 F-11/F-12 的共同病根：让「没被检查」看起来像「检查通过」。
+
+    函数只吃日志字符串，所以用真实 Yosys 输出片段直接测，零 EDA 依赖。
+    """
+    print("coverage: parse_formal_result pure-text (zero EDA dependency)")
+    from fpga_toolbox.eda.formal import parse_formal_result
+
+    # 1) 证明成功：`no model found: SUCCESS`，且有 assert 被导入
+    proved_log = (
+        "Import proof for assert: $formal$dut.sv:5$1_CHECK when $formal$dut.sv:5$1_EN.\n"
+        "SAT proof finished - no model found: SUCCESS!\n")
+    r = parse_formal_result(proved_log)
+    assert r["ok"] is True, r
+    assert r["data"]["asserts_total"] == 1, r["data"]
+    assert r["data"]["proved"], r["data"]
+
+    # 2) 证伪：`model found: FAIL` -> E080。
+    #    **关键**：Yosys 证伪时退出码仍为 0，所以必须从日志判定。
+    falsified_log = (
+        "Import proof for assert: $formal$dut.sv:5$1_CHECK when $formal$dut.sv:5$1_EN.\n"
+        "SAT proof finished - model found: FAIL!\n")
+    r2 = parse_formal_result(falsified_log)
+    assert r2["ok"] is False, r2
+    assert "E080" in {d["code"] for d in r2["diagnostics"]}, r2["diagnostics"]
+    assert r2["data"]["falsified"], r2["data"]
+
+    # 3) **空洞真**：SUCCESS 但设计里没有任何 assert -> E081。
+    #    Yosys 对零断言也打印 SUCCESS（无可证伪之物）。「验证了 0 条性质」
+    #    不是通过 —— 这是 fail-closed 的核心一条。
+    vacuous = parse_formal_result(
+        "SAT proof finished - no model found: SUCCESS!\n")
+    assert vacuous["ok"] is False, vacuous
+    assert "E081" in {d["code"] for d in vacuous["diagnostics"]}, vacuous["diagnostics"]
+    assert vacuous["data"]["vacuous_success"] is True, vacuous["data"]
+
+    # 4) 既无 SUCCESS 也无 FAIL -> 无法判定，同样 fail-closed
+    undet = parse_formal_result("some unrelated yosys output\n")
+    assert undet["ok"] is False, undet
+    assert "E081" in {d["code"] for d in undet["diagnostics"]}, undet["diagnostics"]
+    assert undet["data"]["undetermined"] is True, undet["data"]
+
+    # 5) `-seq N` 会把每条 assert 复制 N 份，asserts_total 必须还原成
+    #    **源码里的真实条数**（按去重后的 assert 名），而不是 N 倍
+    seq_log = (
+        "Import proof for assert: $formal$d.sv:5$1_CHECK when x\n" * 4
+        + "Import proof for assert: $formal$d.sv:9$2_CHECK when y\n" * 4
+        + "SAT proof finished - no model found: SUCCESS!\n")
+    r5 = parse_formal_result(seq_log)
+    assert r5["data"]["asserts_total"] == 2, (
+        f"asserts_total must be the deduplicated source count (2), not the "
+        f"sequence-unrolled instance count (8); got {r5['data']['asserts_total']}")
+    assert r5["data"]["assert_proof_instances"] == 8, r5["data"]
+
+    # 6) 空日志不崩（防御性）
+    r6 = parse_formal_result("")
+    assert r6["ok"] is False and r6["data"]["undetermined"] is True, r6
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -2422,6 +2489,7 @@ def main() -> int:
     test_audit_f05_packaged_features_snapshot_in_sync()
     test_audit_f11_every_code_has_a_table_row()
     test_audit_f12_no_dead_constants_or_bare_assert_in_prod()
+    test_parse_formal_result_pure_text_without_yosys()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
