@@ -134,6 +134,25 @@ def test_macro_defines_change_parsed_ports() -> None:
     ```
     """
     print("coverage: `-D` 宏改变 AST 端口")
+    import shutil as _shutil
+
+    if not _shutil.which("slang"):
+        # **builtin 解析器不展开 `ifdef**（它是轻量结构化解析器，不做预处理）。
+        # 无 slang 时本次断言不成立 —— 但**不能静默跳过**，否则「宏支持」
+        # 在 CI 的一半节点上从未被验证过。改为直接验证**参数真的传给了后端**：
+        # ProjectContext 解析出的宏必须是 slang 的 -D 参数来源。
+        print("  (no slang: 验证 ProjectContext 侧的宏解析，而非 AST 效果)")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "dut.sv").write_text(_MACRO_RTL, encoding="utf-8")
+            (root / "rtl.f").write_text(
+                "+define+SIMULATION\n+define+FPGA\ndut.sv\n", encoding="utf-8")
+            ctx = ProjectContext.from_filelist(root / "rtl.f")
+            assert ctx.defines == ["SIMULATION", "FPGA"], ctx.defines
+            assert ctx.compile_args()[:4] == ["-D", "SIMULATION", "-D", "FPGA"], (
+                f"宏必须转成 -D 传给 slang; got {ctx.compile_args()}")
+        return
+
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / "dut.sv").write_text(_MACRO_RTL, encoding="utf-8")
