@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import time
@@ -1433,6 +1434,56 @@ def test_review_fixes_artifact_escaping_and_polarity() -> None:
         assert "preset = 0;" in tb, tb[:600]
 
 
+def test_lock_pid_probe_helpers_are_covered_without_subprocess() -> None:
+    """`_pid_alive` / `_read_lock_pid` 必须在**不启动任何子进程**的前提下被覆盖。
+
+    这两个函数是目录锁的陈旧锁回收判据（`_acquire_dir_lock` 用它决定「持有者
+    是否已死」）。它们的执行**早于** `run_mutation` 起 subprocess，所以逻辑上
+    与平台无关 —— 但 Windows runner 上跑完整锁用例会崩在后面的 subprocess 里，
+    导致 CI 的 Layer 4 把这两个函数报成未覆盖（真实 CI 抓到：
+    `uncovered: mutation_runner.py:_pid_alive, mutation_runner.py:_read_lock_pid`）。
+
+    这里用纯文件 IO + 真实 pid 探测来覆盖它们，零 subprocess 依赖，因此
+    Windows / 零 EDA / POSIX 三种环境都能跑。
+    """
+    print("coverage: lock pid probe helpers (no subprocess)")
+    import tempfile
+    from pathlib import Path as _Path
+
+    from fpga_toolbox.mutation_runner import _pid_alive, _read_lock_pid
+
+    # --- _pid_alive ------------------------------------------------------
+    # 1) 自己的 pid 一定活着
+    assert _pid_alive(os.getpid()) is True
+    # 2) 非法 pid（<=0）无法判断 -> None（绝不当作「已死」，否则会误删活锁）
+    assert _pid_alive(0) is None
+    assert _pid_alive(-1) is None
+    # 3) 远超任何真实 pid 的值 -> 在 POSIX 上是确定的「不存在」
+    dead = 999999
+    result = _pid_alive(dead)
+    assert result in (True, False, None), result
+    if sys.platform != "win32":
+        # POSIX 上 os.kill(pid,0) 对不存在的 pid 抛 ESRCH -> False
+        assert result is False, (
+            f"pid {dead} should be reported dead on POSIX, got {result!r}")
+
+    # --- _read_lock_pid --------------------------------------------------
+    with tempfile.TemporaryDirectory() as td:
+        lock = _Path(td) / ".fpga_toolbox_mutation_lock"
+        # 1) 正常写入的 pid
+        lock.write_text(str(os.getpid()), encoding="utf-8")
+        assert _read_lock_pid(lock) == os.getpid()
+        # 2) 带空白/换行也能读
+        lock.write_text(f"  {os.getpid()}  \n", encoding="utf-8")
+        assert _read_lock_pid(lock) == os.getpid()
+        # 3) 非数字内容 -> None（不能让 ValueError 冒泡把锁逻辑打断）
+        lock.write_text("not-a-pid", encoding="utf-8")
+        assert _read_lock_pid(lock) is None
+        # 4) 文件不存在 -> None
+        lock.unlink()
+        assert _read_lock_pid(lock) is None
+
+
 def main() -> int:
     if not _SUBPROCESS_RELIABLE:
         # Windows runner 上 `subprocess.run(..., capture_output=True)` 会在
@@ -1459,6 +1510,9 @@ def main() -> int:
         ):
             print(f"  - skipped {_fn.__name__}")
         _rest = [
+            # 纯文件 IO + pid 探测，零 subprocess，Windows 也能跑 ——
+            # 它保证 _pid_alive/_read_lock_pid 在 Windows 上仍被覆盖（Layer 4）。
+            test_lock_pid_probe_helpers_are_covered_without_subprocess,
             test_remote_work_dir_injection_blocked,
             test_eda_remote_tag_cannot_escape_staging_dir,
             test_security_hardening_injection_xss_verilator_hijack,
@@ -1478,6 +1532,7 @@ def main() -> int:
             _fn()
         print("ALL test_security_coverage.py TESTS PASSED")
         return 0
+    test_lock_pid_probe_helpers_are_covered_without_subprocess()
     test_mutation_target_containment()
     test_remote_work_dir_injection_blocked()
     test_eda_remote_tag_cannot_escape_staging_dir()

@@ -144,6 +144,31 @@ python3 -m fpga_toolbox audit_harness
 python3 -m fpga_toolbox list
 ```
 
+### 两条测试运行方式
+
+测试是**顶层 `def test_*()` 函数**（每个文件自带 `main()`），不是
+`unittest.TestCase`。因此：
+
+```bash
+# 方式 A：pytest（推荐，一次跑全部套件）
+pip install pytest
+python3 -m pytest tests/ -q
+
+# 方式 B：单文件直跑（CI 就是这么跑的，零测试框架依赖）
+python3 tests/test_regression.py
+```
+
+> ⚠️ **不要用 `python3 -m unittest discover`** —— 它基于 `TestCase` 类发现，
+> 对本仓库会显示 `Ran 0 tests`（假绿）。`pytest` 已列入
+> `[project.optional-dependencies].dev`。
+
+### 六层不变量门禁
+
+```bash
+python3 scripts/verify_invariants.py --fast   # 5 层（跳过函数覆盖率）
+python3 scripts/verify_invariants.py --full   # 6 层，含 100% 函数覆盖率
+```
+
 ## 离线文档
 
 ### 功能手册与示例

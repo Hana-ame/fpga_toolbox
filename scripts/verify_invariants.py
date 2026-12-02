@@ -30,7 +30,7 @@ import tempfile
 import threading
 import trace
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, Dict, List, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -283,6 +283,45 @@ def _check_layer4_function_coverage() -> Tuple[bool, str]:
                   f"({line_covered}/{line_total} statements){note}{low_note}")
 
 
+def _check_changelog_numbering() -> Tuple[bool, str]:
+    """changelog/ 的数字前缀必须唯一（转发文件除外）。
+
+    真实问题：`changelog/` 曾有 `10-pure-apb-draft.md` 与
+    `10-synopsys-vcs-dc-pt-campaign-integration.md` 两个 10 号（来自不同分支
+    各自独立编号后合入），之后又出现 `130-pure-apb-draft.md`。人工审查才会
+    发现，而 144 个文件靠人眼盯不现实 —— 所以做成门禁。
+
+    豁免：标题以「已迁移」开头的**转发文件**。它们是刻意保留的，目的是让已
+    发布文档里的旧链接不 404；它们不参与编号唯一性。
+    """
+    import re as _re
+    from collections import defaultdict
+
+    d = ROOT / "changelog"
+    if not d.is_dir():
+        return True, "no changelog/ directory"
+    by_num: Dict[str, List[str]] = defaultdict(list)
+    for f in sorted(d.glob("*.md")):
+        m = _re.match(r"^(\d+)-", f.name)
+        if not m:
+            continue
+        try:
+            head = f.read_text(encoding="utf-8", errors="ignore")[:200]
+        except OSError:
+            continue
+        # 转发文件：标题里明确写了「已迁移」
+        first_line = head.strip().splitlines()[0] if head.strip() else ""
+        if "已迁移" in first_line:
+            continue
+        by_num[m.group(1)].append(f.name)
+    dupes = {k: v for k, v in by_num.items() if len(v) > 1}
+    if dupes:
+        detail = "; ".join(f"#{k}: {v}" for k, v in sorted(dupes.items()))
+        return False, f"changelog/ has duplicate numeric prefixes -> {detail}"
+    return True, (f"changelog/ numbering unique across {len(by_num)} entries "
+                  f"(forwarding stubs exempt)")
+
+
 def _check_layer5_intent_and_docs() -> Tuple[bool, str]:
     # 0. 文档里的「N 个原子工具」必须等于 len(TOOL_REGISTRY)。
     # 这条是本项目真实的漂移：README/FEATURES 长期写「18 个原子工具」而注册表
@@ -452,10 +491,16 @@ def _check_layer5_intent_and_docs() -> Tuple[bool, str]:
             return False, (f"pyproject.toml version {m_pp.group(1)} != package "
                            f"__version__ {actual_version} (stale release version)")
 
+    # 7. changelog/ 数字前缀唯一性（转发文件豁免）
+    cl_ok, cl_detail = _check_changelog_numbering()
+    if not cl_ok:
+        return False, cl_detail
+
     return True, (f"version {actual_version} + {n_tools} tools consistent across "
                   f"pyproject.toml + README/USER_MANUAL/FEATURES + "
                   f"{len(TOOL_REGISTRY)} tools documented + "
-                  f"HTML docs in sync + 0 broken links + {len(declared)} diagnostic codes documented")
+                  f"HTML docs in sync + 0 broken links + {len(declared)} diagnostic codes documented"
+                  f" + {cl_detail}")
 
 
 def _check_layer6_rtl_and_tb_integrity() -> Tuple[bool, str]:

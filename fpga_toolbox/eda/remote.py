@@ -1,0 +1,172 @@
+"""远端 EDA 机 SSH/SCP 运行脚本生成（csh 安全）。
+
+从 `eda_campaign.py` 拆出（P0-2）。所有插值必须过 `shlex.quote` ——
+参数直接拼进 SSH 命令行是真实的命令注入面。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+from typing import Any, Dict
+
+from ..core.types import err_result, ok_result
+
+# 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
+# `delivered=10,000` 会被截成 10，导致**静默错判通过**。
+_NUM = r"\d[\d,]*"
+
+
+
+# host / tag / 文件名允许的字符。生成的脚本会被 scp 到远端执行，参数若含
+# shell 元字符就能注入任意命令（实测 host='x"; touch /tmp/PWNED; "' 会真的
+# 执行 touch）。这里做白名单校验，从源头挡住注入。
+# 注意必须用 `\Z` 而不是 `$`：Python 的 `$` 也匹配「末尾换行符之前」的位置，
+# 于是 `tag='t\n'` 能通过校验，插入脚本后变成
+#   TAG="t
+#   "
+# —— 换行把字符串字面量截断，后续内容成为独立 shell 命令（实测 host='h\n'
+# 生成 HOST="host1 后接换行）。这是可用的命令注入绕道，四个白名单全部改成 \Z。
+_HOST_RE = re.compile(r"^[A-Za-z0-9_.@:\[\]-]+\Z")
+
+# remote_work_dir 允许目录分隔符（~/work、/tmp/foo），但绝不允许 shell 元字符：
+# 它会被原文插进**远端执行**的脚本里（use_dev_shm=False 路径的
+# `mkdir -p {remote_work_dir}/{tag}`）。漏校验它会让 host/tag/script 三道白名单
+# 形同虚设 —— 攻击面从另一条参数绕进来。
+_REMOTE_WORK_DIR_RE = re.compile(r"^[A-Za-z0-9_./~\-]+\Z")
+
+_TAG_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
+
+
+def generate_remote_run_script(
+    host: str,
+    tag: str,
+    local_script_name: str,
+    remote_work_dir: str = "~/work",
+    use_dev_shm: bool = True,
+) -> str:
+    """Generate a csh-safe remote SSH/SCP launcher with /dev/shm staging & progress tracking (§0.1, §9).
+
+    参数会被写入待执行的 shell 脚本，因此做严格白名单校验：``host`` 只允许
+    主机名/用户@主机/IPv6 括号形式，``tag`` 只允许 ``[A-Za-z0-9_.-]``，
+    ``local_script_name`` 必须是纯文件名（不含路径与 shell 元字符），
+    ``remote_work_dir`` 允许目录分隔符但同样拒绝 shell 元字符（它会被原文插进
+    远端执行的脚本）。
+    非法输入抛 ``ValueError`` 而不是生成一个带注入的脚本。
+    """
+    if not _HOST_RE.match(host):
+        raise ValueError(
+            f"Invalid host {host!r}: allowed characters are [A-Za-z0-9_.@:[]-] "
+            "(user@host / IPv4 / [IPv6]). Shell metacharacters are rejected "
+            "because the generated script is executed on the remote side."
+        )
+    if not _TAG_RE.match(tag):
+        raise ValueError(
+            f"Invalid tag {tag!r}: allowed characters are [A-Za-z0-9_.-]. "
+            "The tag is used as a /dev/shm directory name in the generated script."
+        )
+    # 字符白名单挡不住**语义**危险：`.` 和 `..` 都只含允许字符，但它们作为
+    # 路径段会让「清理临时目录」越界。旧实现只查字符，实测：
+    #   tag='..'  -> WORK="/dev/shm/.."      -> 脚本执行 rm -rf /dev/shm/..  (= /dev)
+    #   tag='.'   -> WORK="/dev/shm/."       -> rm -rf /dev/shm/.  (= /dev/shm 整目录)
+    # 生成脚本末尾有 `rm -rf $WORK`，所以纯点的 tag 会删掉远超预期的东西
+    # （与已修的 remote_work_dir='/' 属同一类问题，只是从 tag 侧绕进来）。
+    if tag in (".", "..") or ".." in tag.split("."):
+        raise ValueError(
+            f"Invalid tag {tag!r}: '.' and '..' (and any component containing "
+            "'..') are not valid directory names. The tag names a /dev/shm "
+            "directory that the generated script later removes with rm -rf."
+        )
+    if not _REMOTE_WORK_DIR_RE.match(remote_work_dir):
+        raise ValueError(
+            f"Invalid remote_work_dir {remote_work_dir!r}: allowed characters are "
+            "[A-Za-z0-9_./~-] (e.g. ~/work, /tmp/foo). Shell metacharacters are "
+            "rejected because remote_work_dir is interpolated verbatim into the "
+            "script executed on the remote side (use_dev_shm=False path)."
+        )
+    # 字符白名单挡不住**语义**危险：`..` 和根路径都能构造出远超预期范围的
+    # 删除命令。旧实现只查字符，实测：
+    #   remote_work_dir='/'                -> WORK="//t"        -> rm -rf //t  (= /t)
+    #   remote_work_dir='~/work/..'        -> WORK="~/work/../t" -> rm -rf ~/t
+    #   remote_work_dir='/dev/shm/..'      -> WORK="/dev/shm/../t" -> rm -rf /t
+    # 生成脚本末尾是 `$SSH_CMD "bash -c 'rm -rf $WORK'"`，于是「清理临时目录」
+    # 会变成删除主目录下的任意同名目录。这里显式拒绝 `..` 段与根路径。
+    _wd_norm = remote_work_dir.rstrip("/")
+    if ".." in remote_work_dir.split("/") or _wd_norm in ("", "~", "/"):
+        raise ValueError(
+            f"Invalid remote_work_dir {remote_work_dir!r}: must be a concrete "
+            "sub-directory, not a root/'~' or a path containing '..'. The generated "
+            "script ends with `rm -rf $WORK`, so a path that escapes the intended "
+            "staging directory would delete unrelated files on the remote host."
+        )
+    base = Path(local_script_name).name
+    if base != local_script_name or not re.match(r"^[A-Za-z0-9_.-]+\Z", base):
+        raise ValueError(
+            f"Invalid local_script_name {local_script_name!r}: must be a bare file "
+            "name with only [A-Za-z0-9_.-] (no directories, no shell metacharacters)."
+        )
+    # 远端工作目录必须与 use_dev_shm 一致：脚本头把它算成 $WORK，下面的
+    # mkdir/cd 以及**打印给用户的 scp/rm -rf 提示**都用 $WORK。
+    # 旧实现只改了 mkdir/cd，末尾两条提示仍硬编码 /dev/shm/$TAG ——
+    # use_dev_shm=False 时用户照着提示 scp 会去 /dev/shm 找一个不存在的目录
+    # （报告其实在 remote_work_dir 下），rm -rf 也删不到真正的工作目录。
+    work_dir = f"/dev/shm/{tag}" if use_dev_shm else f"{remote_work_dir}/{tag}"
+    shm_line = f'  mkdir -p {work_dir} && cd {work_dir}\n'
+    return f"""#!/usr/bin/env bash
+# Auto-generated by fpga_toolbox.eda_campaign (csh-safe + /dev/shm tmpfs discipline)
+set -euo pipefail
+HOST="{host}"
+TAG="{tag}"
+WORK="{work_dir}"
+SCRIPT="{local_script_name}"
+SSH_CMD="ssh -oHostKeyAlgorithms=+ssh-rsa -oPubkeyAcceptedKeyTypes=+ssh-rsa $HOST"
+
+scp "$SCRIPT" "$HOST:/tmp/$(basename "$SCRIPT")"
+$SSH_CMD "bash -c '
+{shm_line}  nohup bash /tmp/$(basename "$SCRIPT") > /tmp/${{TAG}}.nohup 2>&1 &
+  echo PID=\\$!
+'"
+echo "Launched $TAG on $HOST. Collect reports after completion:"
+echo "  scp -r $HOST:$WORK/report ./${{TAG}}_report"
+echo "  $SSH_CMD \\"bash -c 'rm -rf $WORK'\\""
+"""
+
+def tool_generate_remote_run_script(
+    host: str,
+    tag: str,
+    local_script_name: str,
+    remote_work_dir: str = "~/work",
+    use_dev_shm: bool = True,
+) -> Dict[str, Any]:
+    """Generate a csh-safe remote SSH/SCP launcher script (returns the script text)."""
+    try:
+        script = generate_remote_run_script(
+            host=host,
+            tag=tag,
+            local_script_name=local_script_name,
+            remote_work_dir=remote_work_dir,
+            use_dev_shm=use_dev_shm,
+        )
+    except ValueError as exc:
+        # 非法输入是**用户错误**，要给结构化错误而不是让 ValueError 冒泡成
+        # MCP 传输层错误（客户端会当成 server 崩了）。
+        return err_result(
+            "generate_remote_run_script",
+            str(exc),
+            diagnostics=[{
+                "severity": "ERROR",
+                "code": "E024",
+                "path": "remote_run_script",
+                "message": "Invalid launcher parameter; refused to generate a script that could inject or delete data.",
+            }],
+        )
+    return ok_result("generate_remote_run_script", {
+        "script": script,
+        "sha256_prefix": hashlib.sha256(script.encode("utf-8")).hexdigest()[:16],
+        "bytes": len(script.encode("utf-8")),
+        "host": host,
+        "tag": tag,
+        "remote_work_dir": remote_work_dir,
+        "use_dev_shm": bool(use_dev_shm),
+    })

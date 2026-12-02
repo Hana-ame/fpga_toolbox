@@ -1,0 +1,474 @@
+"""跨时钟域（CDC）结构分析：基于 Yosys write_rtlil。
+
+从 `eda_campaign.py` 拆出（P0-2）。含 RTLIL 解析、同步链深度、多 bit 总线
+判定、复位同步器识别。
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from shlex import quote as shlex_quote
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..core.slang_backend import _requires_tool
+from ..core.types import err_result, ok_result
+
+# 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
+# `delivered=10,000` 会被截成 10，导致**静默错判通过**。
+_NUM = r"\d[\d,]*"
+
+
+# Yosys 的时序单元 cell 家族。**不能只匹配 `$dff`** —— 真实 RTL 罕见裸
+# `$dff`，绝大多数带复位/使能，Yosys proc 之后会变成 `$adff`（异步复位）、
+# `$sdff`（同步复位）、`$dffe`（使能）、`$adffe`/`$sdffe`（复位+使能）、
+# `$dffsr`（置位/复位）等。实测一个教科书式双时钟设计（两个 always_ff 带
+# 异步复位）在 Yosys 0.33 下产出 2 个 `$adff`，旧正则一个都匹配不到，
+# 于是 detect_cdc 报告 multi_clock=False / crossing_count=0 —— **完全盲**。
+_DFF_CELL_RE = re.compile(
+    r"cell\s+\$(?:adff|sdff|dffe|adffe|sdffe|dffsr|dff)\s+\S+")
+
+
+
+@_requires_tool("yosys")
+def _parse_rtlil_dff_domains(rtlil_text: str) -> Dict[str, str]:
+    """从 Yosys write_rtlil 输出提取每个寄存器 -> 驱动它的时钟。
+
+    每个 ``$dff`` cell 的形状：
+
+        cell $dff $procdff$N
+          parameter \\CLK_POLARITY 1'1
+          connect \\CLK \\clkB
+          connect \\D \\q1
+          connect \\Q \\q2
+        end
+
+    返回 {Q 信号名: CLK 信号名}，用于判断跨时钟域采样。
+    """
+    domain: Dict[str, str] = {}
+    cur: Optional[Dict[str, str]] = None
+    for line in rtlil_text.splitlines():
+        s = line.strip()
+        if _DFF_CELL_RE.match(s):
+            cur = {}
+            continue
+        if cur is None:
+            continue
+        mc = re.match(r"connect\s+\\CLK\s+\\(\S+)", s)
+        if mc:
+            cur["clk"] = mc.group(1)
+        mq = re.match(r"connect\s+\\Q\s+\\(\S+)", s)
+        if mq:
+            cur["q"] = mq.group(1)
+        if s == "end":
+            if "q" in cur and "clk" in cur:
+                domain[cur["q"]] = cur["clk"]
+            cur = None
+    return domain
+
+@_requires_tool("yosys")
+def _parse_rtlil_derived_clocks(rtlil_text: str) -> Dict[str, set]:
+    """从 RTLIL 提取「派生时钟」-> 其源时钟集合。
+
+    动机：门控时钟 `assign gclk = clk & enable` 在 RTLIL 里是一个 `$and` cell，
+    `gclk` 是它的输出、`clk` 是一个输入。这种 gclk 与 clk **同源**（只是被
+    门控），不是独立的时钟域。若不识别，detect_cdc 会把所有带时钟门控的设计
+    全报成 CDC 高危假阳性。
+
+    做法：收集所有 `cell $and/$or/$mux/$not` 等信号的 A/B/Y 连接，建立
+    「输出 -> {输入...}」的图，然后从每个可能的时钟名出发做深度受限的
+    上溯，找到它所派生自的真实时钟根。
+
+    返回 {派生信号名: {源时钟名,...}}；只收录能追到至少一个源时钟的项。
+    """
+    # cell 类型 -> (output port, [input ports])
+    comb: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+        "$and": ("Y", ("A", "B")), "$or": ("Y", ("A", "B")),
+        "$xor": ("Y", ("A", "B")), "$not": ("Y", ("A",)),
+        "$mux": ("Y", ("A", "B", "S")), "$logic_and": ("Y", ("A", "B")),
+        "$logic_or": ("Y", ("A", "B")), "$reduce_and": ("Y", ("A",)),
+        "$reduce_or": ("Y", ("A",)),
+    }
+    # wire -> set of driver wires (for comb cells)
+    drv: Dict[str, set] = {}
+    cur: Optional[Dict[str, Any]] = None
+    cur_kind = ""
+    for line in (rtlil_text or "").splitlines():
+        st = line.strip()
+        mcell = re.match(r"cell\s+(\$[A-Za-z_0-9]+)\s+\S+", st)
+        if mcell:
+            cur_kind = mcell.group(1)
+            cur = {} if cur_kind in comb else None
+            continue
+        if cur is None:
+            continue
+        mc = re.match(r"connect\s+\\(\S+)\s+\\(\S+)", st)
+        if mc:
+            cur[mc.group(1)] = mc.group(2)
+        if st == "end":
+            if cur_kind in comb:
+                out_port, in_ports = comb[cur_kind]
+                y = cur.get(out_port)
+                if y:
+                    ins = {cur[p] for p in in_ports if p in cur}
+                    if ins:
+                        drv.setdefault(y, set()).update(ins)
+            cur = None
+    return drv
+
+def _rtlil_bare(sig: str) -> str:
+    """RTLIL 信号名去前导反斜杠：`\\src_q` -> `src_q`。
+
+    各解析器（dff 域、组合驱动、FF 的 D/Q/CLK）必须用同一套命名，否则
+    q_domain / comb 之间互相查不到，跨域会被静默漏掉。自动生成的线名
+    （`$0\\s1[0:0]`）不以反斜杠开头，保持原样。
+    """
+    return sig[1:] if sig.startswith("\\") else sig
+
+def _parse_rtlil_comb_drivers(rtlil_text: str) -> Dict[str, Tuple[str, List[str]]]:
+    r"""解析组合逻辑单元的「输出信号 -> (单元类型, 输入信号列表)」。
+
+    为什么 CDC 分析需要它：`detect_cdc` 原实现只在 ``\D`` 信号**恰好等于**某个
+    寄存器的 ``\Q`` 时才认为存在跨域（``domain.get(d_signal)``）。可真实 RTL 里
+    跨域信号极少裸接 —— 中间常有一层组合逻辑：
+
+        wire muxed = sel ? src_q : 1'b0;      // $mux
+        s1 <= src_q & en;                      // $and
+        s1 <= src_q | x;                       // $or
+
+    此时 ``\D`` 接的是 ``\muxed``/自动生成的有线名，``domain.get()`` 返回空，
+    整条跨域**凭空消失**。实测这三种写法全部得到 ``crossing_count=0``：
+    工具宣称「没有 CDC 风险」，而实际上这是 CDC 最危险的形态之一
+    （组合毛刺直接被另一时钟域采样）。假阴性比假阳性危险得多，必须回溯。
+    """
+    drivers: Dict[str, Tuple[str, List[str]]] = {}
+    cur_type: Optional[str] = None
+    cur_outputs: List[str] = []
+    cur_inputs: List[str] = []
+    for line in rtlil_text.splitlines():
+        s = line.strip()
+        mcell = re.match(r"cell\s+(\$[A-Za-z0-9_$]+)\s", s)
+        if mcell:
+            cur_type = mcell.group(1)
+            cur_outputs, cur_inputs = [], []
+            continue
+        if cur_type is None:
+            continue
+        if s == "end":
+            for out in cur_outputs:
+                drivers[_rtlil_bare(out)] = (cur_type, [_rtlil_bare(i) for i in cur_inputs])
+            cur_type = None
+            cur_outputs, cur_inputs = [], []
+            continue
+        mc = re.match(r"connect\s+\\([A-Za-z_][A-Za-z0-9_$]*)\s+(\S+)", s)
+        if not mc:
+            continue
+        port, sig = mc.group(1), mc.group(2)
+        if port == "Y":
+            cur_outputs.append(sig)
+        elif port in ("A", "B", "S"):
+            cur_inputs.append(sig)
+    return drivers
+
+def _resolve_cross_domain_source(
+    d_signal: str,
+    comb: Dict[str, Tuple[str, List[str]]],
+    q_domain: Dict[str, str],
+    dest_clk: str,
+    _seen: Optional[set] = None,
+    _depth: int = 0,
+) -> Optional[str]:
+    """回溯 ``d_signal`` 的驱动源，返回**另一时钟域**的寄存器 Q；否则 None。
+
+    只穿透纯组合单元（mux/and/or/...）。遇到寄存器 Q 即停止 —— 那是真正的域
+    边界。深度上限 8，避免畸形网表导致无限循环。
+    """
+    if _depth > 8 or not d_signal:
+        return None
+    if _seen is None:
+        _seen = set()
+    if d_signal in _seen:
+        return None
+    _seen.add(d_signal)
+    if d_signal in q_domain:
+        return d_signal if q_domain[d_signal] != dest_clk else None
+    drv = comb.get(d_signal)
+    if not drv:
+        return None
+    for inp in drv[1]:
+        found = _resolve_cross_domain_source(
+            inp, comb, q_domain, dest_clk, _seen, _depth + 1)
+        if found is not None:
+            return found
+    return None
+
+@_requires_tool("yosys")
+def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
+    """检测跨时钟域（CDC）采样隐患：一个时钟域的寄存器被另一个域的寄存器采样。
+
+    P2「基础 CDC 隐患」：用 Yosys ``write_rtlil`` 提取每个寄存器的驱动时钟，
+    找出「D 来自时钟域 X、但本寄存器在时钟域 Y (X != Y)」的交叉 —— 这类采样
+    没有同步器就可能产生亚稳态。
+
+    需要本机 Yosys（缺则 E020）。``top`` 可选，给了走 ``hierarchy -top``。
+    无多时钟域时返回 ok=True + 空 crossings（那是「无 CDC 交叉」，不是缺失数据）。
+    """
+    import shutil as _sh
+    if _sh.which("yosys") is None:
+        return err_result(
+            "detect_cdc",
+            "Yosys is not installed (or not on PATH); it is required for CDC analysis.",
+            diagnostics=[{"severity": "ERROR", "code": "E020", "path": "eda_env.yosys",
+                          "message": "yosys not found on PATH"}],
+        )
+    p = Path(rtl_file)
+    if not p.is_file():
+        if not str(rtl_file or "").strip():
+            return err_result(
+                "detect_cdc",
+                "rtl_file is empty: provide the path to the RTL (.v/.sv) file.",
+                diagnostics=[{"severity": "ERROR", "code": "E010",
+                              "path": "rtl_file", "message": "rtl_file is empty."}],
+            )
+        return err_result(
+            "detect_cdc",
+            f"RTL file not found: {rtl_file}",
+            diagnostics=[{"severity": "ERROR", "code": "E010", "path": rtl_file,
+                          "message": "The RTL path does not exist or is not a file."}],
+        )
+
+    import subprocess
+    top_cmd = f"hierarchy -check -top {shlex_quote(top)};" if top else "hierarchy -check;"
+    script = f"read_verilog -sv {shlex_quote(str(p))}; {top_cmd} proc; opt; write_rtlil"
+    try:
+        proc = subprocess.run(["yosys", "-p", script], capture_output=True, text=True,
+                              timeout=120, check=False)
+    except subprocess.TimeoutExpired:
+        return err_result("detect_cdc",
+                          "Yosys CDC analysis timed out after 120s.",
+                          diagnostics=[{"severity": "ERROR", "code": "E052",
+                                        "path": "cdc", "message": "yosys run timed out"}])
+    if proc.returncode != 0 and "Number of cells" not in (proc.stdout or ""):
+        return err_result("detect_cdc",
+                          f"Yosys exited {proc.returncode} (front-end error).",
+                          diagnostics=[{"severity": "ERROR", "code": "E072",
+                                        "path": "cdc",
+                                        "message": f"Yosys exited non-zero ({proc.returncode})."}])
+    rtlil = (proc.stdout or "")
+    domain = _parse_rtlil_dff_domains(rtlil)
+    # 组合单元驱动关系：D 信号不是寄存器 Q 时用它回溯真正的跨域来源
+    # （见 _parse_rtlil_comb_drivers 的 docstring —— 原实现只认裸接，
+    #  组合逻辑一插入整条跨域就消失，实测 crossing_count=0 的假阴性）。
+    comb = _parse_rtlil_comb_drivers(rtlil)
+
+    # 收集**所有** FF 的 (Q -> D, CLK) 关系，用于后续的同步器链路深度分析。
+    # 只看单个 crossing 无法区分「危险的单级跨域采样」与「安全的两级同步器
+    # 第一级」—— 两者同样表现为「D 来自另一时钟域」。CDC 工具的核心价值恰恰
+    # 在于区分这两者，否则告警会被安全设计稀释到没有意义。
+    ffs: List[Dict[str, str]] = []
+    cur: Optional[Dict[str, str]] = None
+    for line in rtlil.splitlines():
+        s = line.strip()
+        if _DFF_CELL_RE.match(s):
+            cur = {}
+            continue
+        if cur is None:
+            continue
+        # 信号名统一去前导反斜杠（RTLIL 的 `\name` -> `name`），与
+        # _parse_rtlil_comb_drivers / _parse_rtlil_dff_domains 的 key 对齐。
+        # 且必须用 (\S+) 而不是 \\(\S+)：自动生成的线名可能形如 `$0\s1[0:0]`，
+        # 其中的 `\s` 在正则里是空白类，`\\(\S+)` 会匹配失败 -> D 记录为空
+        # -> 整条跨域消失（实测 comb_on_crossing 因此 crossing_count=0）。
+        md = re.match(r"connect\s+\\D\s+(\S+)", s)
+        if md:
+            src = _rtlil_bare(md.group(1))
+            cur["d"] = src
+            cur["d_domain"] = domain.get(src) or ""
+        mq = re.match(r"connect\s+\\Q\s+(\S+)", s)
+        if mq:
+            cur["q"] = _rtlil_bare(mq.group(1))
+        mc = re.match(r"connect\s+\\CLK\s+(\S+)", s)
+        if mc:
+            cur["clk"] = _rtlil_bare(mc.group(1))
+        if s == "end":
+            if cur.get("q"):
+                ffs.append(cur)
+            cur = None
+
+    # Q -> 该寄存器所在的时钟域（用于沿 D 链回溯）
+    q_domain = {f["q"]: f.get("clk", "") for f in ffs if f.get("q")}
+    # Q -> 以它为 D 的下游 FF 列表（同步器链的方向）
+    consumers: Dict[str, List[Dict[str, str]]] = {}
+    for f in ffs:
+        d = f.get("d")
+        if d:
+            consumers.setdefault(d, []).append(f)
+
+    def _sync_chain_depth(dff: str, dest_clk: str, max_depth: int = 4) -> int:
+        """从该第一级采样寄存器出发，沿**同一时钟域**的下游 FF 数链深度。
+
+        两级同步器的形态：q1(clkA) -> meta(clkB) -> q2(clkB)，其中 meta 是被
+        打拍的第一级，q2 是第二级。从 meta 往下数，同域（clkB）的下游寄存器
+        有多少级，就代表同步链有多深。
+
+        返回 1 表示「只有第一级」（无同步）；
+        返回 >=2 表示「第一级 + 至少一级同域打拍」= 经典两级同步器（安全）。
+        """
+        depth = 1
+        frontier = [dff]
+        for _ in range(max_depth):
+            nxt: List[str] = []
+            for reg in frontier:
+                for c in consumers.get(reg, []):
+                    if c.get("clk") == dest_clk and c.get("q") not in (
+                            dff, *frontier):
+                        nxt.append(c["q"])
+            if not nxt:
+                break
+            depth += 1
+            frontier = nxt
+        return depth
+
+    crossings: List[Dict[str, Any]] = []
+    for f in ffs:
+        d, d_domain, clk = f.get("d"), f.get("d_domain"), f.get("clk")
+        if not clk:
+            continue
+        if not d_domain:
+            # 组合逻辑穿透：D 不是任何寄存器的 Q（中间隔了 mux/and/or/...），
+            # 原实现在此直接 continue -> 跨域完全消失。回溯到真正的跨域源。
+            src_q = _resolve_cross_domain_source(d or "", comb, q_domain, clk)
+            if src_q is None:
+                continue
+            d, d_domain = src_q, q_domain.get(src_q, "")
+            if not (d_domain and d_domain != clk):
+                continue
+        elif d_domain == clk:
+            continue
+        depth = _sync_chain_depth(f.get("q", ""), clk)
+        # depth >= 2 => 存在同域打拍级，形态上像 2 级同步器。**但**若跨域信号是经
+        # 组合逻辑中转后才进同步器第一级（本 FF 的 D 不是源寄存器 Q，而是 mux/and/
+        # or 的输出），组合毛刺会被直接采进第一级 —— 这类「组合逻辑在同步器之前」
+        # 依然是高危 CDC 缺陷，不能因 depth>=2 就降级为 LOW。
+        # 用「D 是否本 FF 原生的 d（== d_domain 非空分支）」区分：走组合回溯得到的
+        # crossing 记 comb_passthrough=True。
+        comb_passthrough = (f.get("d_domain") or "") == ""
+        synchronized = depth >= 2 and not comb_passthrough
+        crossings.append({
+            "dff": f.get("q", ""),
+            "dest_clk": clk,
+            "source_reg": d,
+            "source_clk": d_domain,
+            "sync_chain_depth": depth,
+            "synchronized": synchronized,
+            "risk": "LOW" if synchronized else "HIGH",
+        })
+        if comb_passthrough and depth >= 2:
+            # 明确告知「为什么 depth>=2 仍判 HIGH」，否则调用方会以为这是误报。
+            crossings[-1]["note"] = (
+                "combinational logic precedes the first synchronizer stage "
+                "(glitch hazard): the crossing reaches the first flop through a "
+                "mux/and/or output, so the 2-stage chain depth does NOT make it safe.")
+
+    clocks = sorted(set(domain.values()))
+
+    # 门控/派生时钟识别：`assign gclk = clk & enable` 这类信号在 RTLIL 里是
+    # 组合门输出，与源时钟**同源**，不是独立时钟域。若不识别，所有带时钟门控
+    # 的设计都会被报成 CDC 高危假阳性（实测确认）。
+    # 做法：从派生信号上溯它的源，若两个「时钟」有共同的源时钟根，则视为同源。
+    derived = _parse_rtlil_derived_clocks(rtlil)
+
+    def _clock_roots(sig: str, depth: int = 6) -> set:
+        """上溯一个「时钟」信号实际派生自哪些根时钟。
+
+        门控信号（`gclk = clk & enable` 里的 enable）**不是**时钟源，必须排除，
+        否则 gclk 的「根源集合」会是 {clk, enable}，与 clk 的 {clk} 不相等，
+        同源判定失效（实测踩到）。判据：一个信号若同时驱动了派生时钟、且它
+        本身**不是**任何 FF 的 CLK，就当它是门控/数据输入而非时钟根。
+        """
+        clock_drivers = set(domain.values())
+        seen: set = set()
+        frontier = [sig]
+        roots: set = set()
+        for _ in range(depth):
+            nxt: List[str] = []
+            for x in frontier:
+                if x in seen:
+                    continue
+                seen.add(x)
+                deps = derived.get(x)
+                if deps:
+                    nxt.extend(deps)
+                else:
+                    roots.add(x)
+            if not nxt:
+                break
+            frontier = nxt
+        if not roots:
+            return {sig}
+        # 只保留真正的时钟根：优先取「本身驱动过 FF CLK」的那些；若一个都
+        # 没有（纯组合设计），退回原集合。
+        clock_roots = {r for r in roots if r in clock_drivers}
+        return clock_roots or roots
+
+    def _primary_clock(sig: str) -> Optional[str]:
+        """取派生时钟的**主时钟源**：根源里优先选驱动过 FF CLK 的那个。
+
+        门控时钟 gclk 的根源是 {clk, enable}，其中只有 clk 驱动过 CLK，
+        所以主时钟是 clk —— 与 clk 自身的主时钟相同 -> 判定同源。
+        """
+        rs = _clock_roots(sig)
+        drivers = rs & set(domain.values())
+        if len(drivers) == 1:
+            return next(iter(drivers))
+        if sig in domain.values():
+            return sig
+        return None
+
+    # 同源派生时钟（如 clk 与 clk&enable 的 gclk）之间的「跨域」不是真 CDC
+    filtered: List[Dict[str, Any]] = []
+    same_source: List[Dict[str, Any]] = []
+    for c in crossings:
+        p_src = _primary_clock(c["source_clk"])
+        p_dst = _primary_clock(c["dest_clk"])
+        if p_src is not None and p_src == p_dst:
+            # 完全同根：门控/分频派生，不是独立时钟域
+            c = dict(c)
+            c["derived_from_same_clock"] = True
+            c["risk"] = "INFO"
+            c["synchronized"] = True
+            same_source.append(c)
+        else:
+            filtered.append(c)
+    crossings = filtered
+
+    # 只有未同步的跨域才是真正需要人工确认的风险点。
+    unsynced = [c for c in crossings if not c["synchronized"]]
+    data: Dict[str, Any] = {
+        "clock_domains": clocks,
+        "multi_clock": len(clocks) > 1,
+        "crossings": crossings,
+        "crossing_count": len(crossings),
+        "unsynchronized_count": len(unsynced),
+        "unsynchronized": unsynced,
+        "same_source_clock_crossings": same_source,
+        "note": ("CDC 检测为**启发式**：标记「D 来自另一时钟域寄存器」的采样。"
+                 "本工具会沿同一时钟域的下游寄存器回溯**同步链深度**："
+                 "depth>=2 视为两级同步器形态（synchronized=True, risk=LOW），"
+                 "depth==1 表示单级跨域采样（risk=HIGH，需人工确认是否要加同步器）。"
+                 "仍不代表必然亚稳态 —— 可能该路径本身无害。"),
+    }
+    # fail-closed：存在**未同步**跨域时给出 E092，让调用方无法只看到 ok=True
+    # 就当作「没有 CDC 风险」。已同步的跨域不告警（那是正确设计）。
+    if unsynced:
+        data["diagnostics_hint"] = (
+            f"{len(unsynced)} unsynchronized crossing(s) need manual review.")
+        return ok_result("detect_cdc", data, diagnostics=[{
+            "severity": "WARNING", "code": "E092", "path": "cdc.crossings",
+            "message": (f"{len(unsynced)} crossing(s) sample another clock domain "
+                        f"with a single register stage (sync_chain_depth=1): "
+                        + ", ".join(f"{c['source_reg']}({c['source_clk']})->"
+                                    f"{c['dff']}({c['dest_clk']})" for c in unsynced[:3])
+                        + ". No synchronizer chain detected; confirm this is safe."),
+        }])
+    return ok_result("detect_cdc", data)

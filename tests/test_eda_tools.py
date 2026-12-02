@@ -986,9 +986,59 @@ def test_suggest_mutations_old_matches_raw_bytes_on_crlf() -> None:
         assert all("line " in m["desc"] for m in muts), muts
 
 
+def test_eda_subpackage_split_keeps_facade_contract() -> None:
+    """P0-2 拆分后，`eda_campaign.py` 门面必须与实现是**同一对象**。
+
+    `eda_campaign.py` 曾是 2,360 行的单文件，混杂 UVM/DC/PT/Vivado/Yosys 解析、
+    网表清理、远程脚本生成、CDC 分析与 SAT 形式验证。现在拆成 `eda/` 子包
+    （parsers / yosys / formal / cdc / netlist / remote），原文件退化为门面。
+
+    为什么要专门测这个：门面最容易出的问题是「各留一份副本」—— 那样副本会
+    随时间漂移，调用方和实现看到的就不是同一个东西了。所以断言的是
+    **对象同一性**（`is`），不是「能导入」。
+    """
+    print("contract: eda_campaign facade re-exports the same objects")
+    import fpga_toolbox.eda.cdc as cdc
+    import fpga_toolbox.eda.formal as formal
+    import fpga_toolbox.eda.netlist as netlist
+    import fpga_toolbox.eda.parsers as parsers
+    import fpga_toolbox.eda.remote as remote
+    import fpga_toolbox.eda.yosys as yosys
+    import fpga_toolbox.eda_campaign as facade
+
+    pairs = [
+        ("tool_run_formal", formal),
+        ("parse_formal_result", formal),
+        ("tool_detect_cdc", cdc),
+        ("tool_run_yosys_lint", yosys),
+        ("_safe_yosys_top", yosys),
+        ("parse_uvm_log", parsers),
+        ("parse_vivado_qor", parsers),
+        ("parse_dc_pt_qor", parsers),
+        ("clean_netlist_for_pt", netlist),
+        ("verify_paired_baseline_reproducibility", netlist),
+        ("generate_remote_run_script", remote),
+    ]
+    for name, mod in pairs:
+        assert hasattr(facade, name), f"facade lost {name}"
+        assert getattr(facade, name) is getattr(mod, name), (
+            f"facade.{name} is NOT the same object as {mod.__name__}.{name} — "
+            "a copy would drift from the implementation over time")
+    # 原文件应显著变薄（拆分的实际效果），但不强制具体行数
+    from pathlib import Path as _P
+    facade_lines = len(_P(facade.__file__).read_text(encoding="utf-8").splitlines())
+    assert facade_lines < 300, (
+        f"eda_campaign.py is still {facade_lines} lines; the split did not happen")
+    # 注册表里的函数也必须是拆分后的对象（registry 直接 import 了它们）
+    from fpga_toolbox.registry import TOOL_REGISTRY
+    assert TOOL_REGISTRY["run_formal"]["fn"] is formal.tool_run_formal
+    assert TOOL_REGISTRY["detect_cdc"]["fn"] is cdc.tool_detect_cdc
+
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
+    test_eda_subpackage_split_keeps_facade_contract()
     test_suggest_mutations_old_matches_raw_bytes_on_crlf()
     test_doc_tool_count_gate_catches_drift()
     test_parse_uvm_log_fixtures()

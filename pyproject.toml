@@ -12,7 +12,11 @@ license = "MIT"
 dependencies = ["pyyaml>=6.0"]
 
 [project.optional-dependencies]
-dev = ["ruff>=0.6"]
+# pytest 是测试的**实际**运行器：tests/ 下全是顶层 `def test_*()` 函数（配合
+# `python tests/x.py` 自己调 main()），不是 unittest.TestCase —— 因此
+# `python3 -m unittest discover` 会显示 "Ran 0 tests"（实测）。
+# 把它列进 dev 依赖，避免「以为有测试框架、实际跑 0 条」的假绿。
+dev = ["ruff>=0.6", "pytest>=7.0"]
 
 [project.scripts]
 fpga-toolbox = "fpga_toolbox.cli:main"
