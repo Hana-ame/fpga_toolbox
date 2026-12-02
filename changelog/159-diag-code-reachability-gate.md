@@ -130,3 +130,66 @@ NEVER MENTIONED IN ANY TEST (1):
 加强版（运行时追踪每个码是否真被 emit）需要给 90 个码逐个做故障注入，
 成本远高于收益，暂不做。当前判据能抓住最重要的那类问题：**码完全没被测试提及**，
 这正是 W112 死代码的成因。
+
+
+---
+
+## 补记：CI 首次红 —— 打桩层级太低
+
+`88a858a` push 后 **6 个 test job 全红**：
+
+```
+test_regression.py:1906 in test_diag_codes_validator_and_gates_are_exercised
+  assert "E021" in {d["code"] for d in r["diagnostics"]}
+AssertionError: E021 (required EDA binary missing) must fire when slang is absent
+```
+
+### 根因
+
+我为 E021 打桩的是 `shutil.which`（隐藏 slang）。但 `run_sim` 里 E021 检查
+**不在最前面**：
+
+```python
+if backend == "verilator" and not env_info["verilator"]["meets_min_version"]:
+    return err_result(..., E020)          # <- 先命中这里
+...
+if require_slang and not env_info["slang"]["available"]:
+    return err_result(..., E021)          # <- 走不到
+```
+
+`backend` 由脚本形态自动推断。本地有 verilator → 推断成功 → 走到 E021；
+CI 的 zero-EDA job 没有 verilator → 先报 **E020**。**打桩 hides slang 但没
+hide verilator，所以本地能过、CI 不能。**
+
+### 修法：打桩提升到 `probe_eda_env`
+
+`probe_eda_env()` 是 `run_sim` 唯一的环境探测入口。直接打桩它、只把
+`slang.available` 置为 False，其余保持真实 —— 这样无论 backend 推断成什么，
+verilator 检查都按真实环境走，一定能命中 E021。
+
+### 又是同一个模式（第三次）
+
+| 轮次 | 打桩的问题 |
+|---|---|
+| changelog/147 | 整个测试挂 `shutil.which("yosys")`，纯解析函数零覆盖 |
+| changelog/150 | 同上（cdc 辅助函数） |
+| 本轮 | 打桩 `shutil.which` 但**目标分支前面还有别的工具检查** |
+
+这次的形态是新的：**打桩了正确的函数，但打桩层级太低** —— 目标代码在
+另一个更早的检查之后，而那个检查也依赖工具存在性。
+
+### 验证方法
+
+修完后我在本地**模拟 CI 的 zero-EDA 环境**（打桩 `shutil.which` 隐藏所有
+EDA 工具）跑这条测试：
+
+```
+PASS in simulated CI (all EDA tools absent)
+  (skipped E052: yosys not installed)
+```
+
+这次先模拟再 push。这已经是 changelog/150 的教训，第三次强调：
+**本地环境比 CI 更全，任何依赖环境存在的测试都必须模拟 CI 条件验证。**
+
+（顺带发现 E052 在 zero-EDA 下会跳过 —— 但诊断码覆盖门禁是**静态**判据，
+看的是源码里有没有该码，不受运行时跳过影响。这个局限已在本文档开头声明。）

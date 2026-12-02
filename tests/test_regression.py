@@ -1893,20 +1893,39 @@ def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
         print("  (skipped E052: yosys not installed)")
 
     # ---- E021：require_slang=true 但 slang 不可用 ----
-    # 用 shutil.which 打桩隐藏 slang（不需要真的卸载它）。
-    _real_which = shutil.which
-    shutil.which = lambda c, *a, **k: (None if c == "slang"
-                                       else _real_which(c, *a, **k))
+    # 直接打桩 `probe_eda_env`（run_sim 唯一的环境探测入口），把 slang 置为
+    # 不可用、其余保持真实。
+    #
+    # **为什么不能只打桩 shutil.which**（第一版就这么写，CI 上红了）：
+    # run_sim 会按 backend 先做别的检查 —— 自动推断可能选中 verilator，而
+    # zero-EDA job 里没有 verilator，于是先返回 E020，根本走不到 require_slang。
+    # 打桩更上层的东西，才能稳定命中目标分支。
+    import fpga_toolbox.sim_runner as _sim_mod
+    _real_probe = _sim_mod.probe_eda_env
+
+    def _probe_no_slang():
+        info = _real_probe()
+        # 深拷贝后只改 slang，避免污染其它字段
+        new_info = {k: (dict(v) if isinstance(v, dict) else v)
+                    for k, v in info.items()}
+        new_info["slang"] = dict(info.get("slang") or {})
+        new_info["slang"]["available"] = False
+        new_info["slang"]["message"] = "slang not found on PATH (test-injected)"
+        return new_info
+
+    _sim_mod.probe_eda_env = _probe_no_slang     # type: ignore[assignment]
     try:
         script = tmp / "noop_run.sh"
         script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-        r = call_tool("run_sim",
-                      {"sim_script": str(script), "require_slang": True})
+        r = call_tool("run_sim", {"sim_script": str(script),
+                                  "require_slang": True})
         assert r["ok"] is False, r
         assert "E021" in {d["code"] for d in r["diagnostics"]}, (
-            "E021 (required EDA binary missing) must fire when slang is absent")
+            f"E021 (required EDA binary missing) must fire when slang is "
+            f"unavailable; got codes={[d['code'] for d in r['diagnostics']]} "
+            f"error={r.get('error')!r}")
     finally:
-        shutil.which = _real_which
+        _sim_mod.probe_eda_env = _real_probe    # type: ignore[assignment]
 
     # ---- E040：自审计发现护栏失效 ----
     # 把一个被审计的工具打桩成"永远通过"，A1 检查会因此失败 -> E040。
