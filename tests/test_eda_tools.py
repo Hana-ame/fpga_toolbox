@@ -1176,6 +1176,13 @@ def test_emit_icarus_script_pcie_params_and_path_quoting() -> None:
         f"loop that exited 0 having run nothing); got {len(suites)}")
 
     # --- 3) paths must be shlex-quoted (bash injection surface) ---
+    # **POSIX-only**：这一段验证的是 bash `shlex.quote` 语义 —— 用 `$`/双引号/空格
+    # 构造注入面。Windows 上 `Path('/tmp/a$b"x/dut.sv')` 的 str() 会把 `/` 转成
+    # `\`，生成的脚本内容与断言假设不同（真实 CI 抓到）。脚本本身是 `#!/bin/bash`，
+    # Windows 上不会执行，故跳过这一段而不是伪造一个 Windows 版断言。
+    if sys.platform == "win32":
+        print("  (skipped POSIX shlex-quoting assertion on Windows)")
+        return
     script3 = pp._emit_icarus_script(
         proto="uart", mod="tb",
         rtl_abs=_P('/tmp/a$b"x/dut.sv'), tb_abs=_P('/tmp/y tb/tb.sv'))
