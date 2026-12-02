@@ -294,6 +294,12 @@ jobs:
       - name: requires_tool marker integrity (Layer 4 denominator)
         run: python scripts/check_requires_tool.py --strict
 
+      # 每个诊断码必须被至少一个测试触达。没有测试的码可能是死代码（永不触发）、
+      # 可能被重构悄悄改掉、可能永远不生效 —— 而所有覆盖率门禁都绿。
+      # 这正是 constraint_lint 的 W112 变成恒死代码却无人发现的模式（审计 F-03）。
+      - name: diagnostic-code test reachability
+        run: python scripts/check_diag_coverage.py --strict
+
       # P3-1 真实开源 IP 压测：用第三方 RTL（PicoRV32 / Ibex）验证工具在
       # "不是我们自己写的代码"上是否有效。自造夹具与工具是一起设计的，会
       # 系统性地遗漏真实写法（本步已抓到 `rst_ni` 复位命名识别缺失）。

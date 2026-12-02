@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -1756,9 +1757,293 @@ def test_all_scripts_parse_under_py310() -> None:
           ", ".join(sorted(set(offenders))[:3]))
 
 
+
+def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
+    """诊断码可达性：validator / coverage_gate / constraint_lint 的码必须能被触发。
+
+    由 `scripts/check_diag_coverage.py` 检出：这些码在包里被 emit，但**没有任何
+    测试提到过它们**。这正是 constraint_lint `W112` 变成死代码却无人发现的模式 ——
+    没有测试的码可能是死代码、可能被重构悄悄改掉、可能永远不生效，而所有覆盖率
+    门禁都绿。
+
+    本测试逐个把它们**真的打出来**，既是回归防护，也让"码存在"变成"码有效"。
+    """
+    print("coverage: diag codes reachable (validator / coverage_gate / constraint_lint)")
+    import copy
+    import json
+
+    from fpga_toolbox.registry import call_tool
+
+    base_spec = {
+        "$schema": "apb-regfile-spec/v2",
+        "module": "m",
+        "bus": {"protocol": "APB", "addr_width": 8, "data_width": 32},
+        "registers": [{"name": "R0", "offset": "0x00", "attr": "RW", "reset": "0x0",
+                       "fields": [{"name": "A", "bits": "3:0", "attr": "RW",
+                                   "reset": 0}]}],
+    }
+
+    def _validate(mod: dict) -> set:
+        f = tmp / f"spec_{len(list(tmp.glob('spec_*.json')))}.json"
+        f.write_text(json.dumps(mod), encoding="utf-8")
+        r = call_tool("validate_contract", {"spec_path": str(f)})
+        return {d["code"] for d in r.get("diagnostics") or []}
+
+    # E002：data_width 非 32/64
+    m = copy.deepcopy(base_spec)
+    m["bus"]["data_width"] = 16
+    assert "E002" in _validate(m), "E002 (illegal data_width) must fire"
+
+    # E004：重复 offset
+    m = copy.deepcopy(base_spec)
+    m["registers"].append({"name": "R1", "offset": "0x00", "attr": "RW",
+                           "reset": "0x0",
+                           "fields": [{"name": "B", "bits": "3:0", "attr": "RW",
+                                       "reset": 0}]})
+    assert "E004" in _validate(m), "E004 (duplicate offset) must fire"
+
+    # E090：覆盖率报告无法解析（fail-closed）
+    bad_cov = tmp / "not_a_coverage_report.txt"
+    bad_cov.write_text("garbage, not a coverage report\n", encoding="utf-8")
+    r = call_tool("coverage_gate", {"coverage_path": str(bad_cov)})
+    assert r["ok"] is False, "an unparseable coverage report must fail closed"
+    assert "E090" in {d["code"] for d in r["diagnostics"]}, r["diagnostics"]
+
+    # ---- AXI-Lite 相关：E012（方向错）/ W001（可选端口未映射）/ W010（非整数宽度）----
+    # 这三个码都依赖 rtl_file 做交叉校验，构造一份"方向故意写错 + 宽度写非整数"
+    # 的 spec/RTL 组合即可一次覆盖。
+    from fpga_toolbox.core.validator import (
+        AXIL_SLAVE_EXPECTED_DIR,
+        REQUIRED_AXIL_SIGNALS,
+    )
+    dirs = {"aclk": "input", "aresetn": "input"}
+    for sig in REQUIRED_AXIL_SIGNALS:
+        dirs[sig] = AXIL_SLAVE_EXPECTED_DIR.get(sig, "input")
+    # awvalid 期望 input，这里故意声明成 output -> E012
+    dirs["awvalid"] = "output"
+
+    axil_rtl = tmp / "axil.sv"
+    axil_rtl.write_text(
+        "module axil(\n"
+        + ",\n".join(f"  {d} logic {n}" for n, d in dirs.items())
+        + "\n);\nendmodule\n", encoding="utf-8")
+    axil_spec = tmp / "axil_spec.json"
+    axil_spec.write_text(json.dumps({
+        "$schema": "apb-regfile-spec/v2", "module": "axil",
+        "boundary": {
+            "module_name": "axil",
+            "clock": {"port": "aclk"},
+            "reset": {"port": "aresetn", "active_low": True},
+            # addr_width 写非整数 -> W010（忽略并用默认值）
+            "axi4_lite": {"role": "slave", "addr_width": "abc", "data_width": 32,
+                          "port_map": {k: k for k in dirs}},
+        },
+        "test_plan": {},
+        "registers": [{"name": "R0", "offset": "0x00", "attr": "RW",
+                       "reset": "0x0",
+                       "fields": [{"name": "A", "bits": "3:0", "attr": "RW",
+                                   "reset": 0}]}],
+    }), encoding="utf-8")
+    r = call_tool("validate_contract",
+                  {"spec_path": str(axil_spec), "rtl_file": str(axil_rtl)})
+    _codes = {d["code"] for d in r.get("diagnostics") or []}
+    assert "E012" in _codes, (
+        f"E012 (port direction mismatch) must fire; got "
+        f"{[(d['code'], d['message'][:60]) for d in r['diagnostics']]}")
+    assert "W001" in _codes, "W001 (optional port unmapped) must fire"
+    assert "W010" in _codes, (
+        "W010 (non-integer width ignored, default used) must fire")
+
+    # ---- E007（spec_path 为空）/ E009（sim_script 为空）----
+    # 这两个码只在**显式传空字符串**时触发；省略参数会被 registry 的
+    # required 校验提前拦下（报 "Missing required parameter(s)"，无诊断码）。
+    r = call_tool("validate_contract", {"spec_path": ""})
+    assert r["ok"] is False, r
+    assert "E007" in {d["code"] for d in r["diagnostics"]}, r["diagnostics"]
+
+    r = call_tool("run_sim", {"sim_script": ""})
+    assert r["ok"] is False, r
+    assert "E009" in {d["code"] for d in r["diagnostics"]}, r["diagnostics"]
+
+    # ---- E091：覆盖率低于门限 ----
+    cov_ok = tmp / "coverage_ok.txt"
+    cov_ok.write_text("# SystemC::Coverage-3\nL 90 100\nT 80 100\nB 70 100\n",
+                      encoding="utf-8")
+    r = call_tool("coverage_gate",
+                  {"coverage_path": str(cov_ok), "min_line": 95.0})
+    assert r["ok"] is False, "line coverage 90% < floor 95% must fail"
+    assert "E091" in {d["code"] for d in r["diagnostics"]}, r["diagnostics"]
+    assert (r.get("data") or {}).get("violations"), (
+        "the violation detail must be reported so the caller knows which kind "
+        "missed the floor")
+
+    # ---- E052：形式验证/综合超时 ----
+    # `timeout=0` 让 yosys 立刻超时（不需要真的跑很久）。
+    if shutil.which("yosys"):
+        rtl_t = tmp / "tiny.sv"
+        rtl_t.write_text(
+            "module tiny(input logic clk, output logic q);\n"
+            "  always_ff @(posedge clk) q <= 1'b1;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("run_yosys_lint", {"rtl_file": str(rtl_t), "timeout": 0})
+        assert r["ok"] is False, r
+        assert "E052" in {d["code"] for d in r["diagnostics"]}, (
+            "E052 (tool invocation timed out) must fire for timeout=0")
+    else:
+        print("  (skipped E052: yosys not installed)")
+
+    # ---- E021：require_slang=true 但 slang 不可用 ----
+    # 用 shutil.which 打桩隐藏 slang（不需要真的卸载它）。
+    _real_which = shutil.which
+    shutil.which = lambda c, *a, **k: (None if c == "slang"
+                                       else _real_which(c, *a, **k))
+    try:
+        script = tmp / "noop_run.sh"
+        script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        r = call_tool("run_sim",
+                      {"sim_script": str(script), "require_slang": True})
+        assert r["ok"] is False, r
+        assert "E021" in {d["code"] for d in r["diagnostics"]}, (
+            "E021 (required EDA binary missing) must fire when slang is absent")
+    finally:
+        shutil.which = _real_which
+
+    # ---- E040：自审计发现护栏失效 ----
+    # 把一个被审计的工具打桩成"永远通过"，A1 检查会因此失败 -> E040。
+    import fpga_toolbox.self_auditor as _sa
+    _real_lint = _sa.tool_lint_tb
+    _sa.tool_lint_tb = lambda *a, **k: {          # type: ignore[assignment]
+        "ok": True, "diagnostics": [], "data": {}}
+    try:
+        r_audit = _sa.tool_audit_harness(strict=True)
+        assert r_audit["ok"] is False, (
+            "audit_harness must fail when a guard it audits is broken")
+        assert "E040" in {d["code"] for d in r_audit["diagnostics"]}, (
+            f"E040 (self-audit guard failed) must fire; got "
+            f"{[d['code'] for d in r_audit['diagnostics']]}")
+    finally:
+        _sa.tool_lint_tb = _real_lint    # type: ignore[assignment]
+
+    # ---- E003（offset 未对齐）/ E006（非法 access）----
+    # 注意：这些码在 `test_plan.register_rules` 里，不在顶层 `registers`。
+    # 初版我按 `registers` 构造，结果 spec 被静默接受（两个块结构不同）。
+    _tp_base = {
+        "$schema": "apb-regfile-spec/v2", "module": "m",
+        "boundary": {
+            "module_name": "m",
+            "clock": {"port": "clk"},
+            "reset": {"port": "rst_n", "active_low": True},
+            "apb": {"role": "slave", "addr_width": 8, "data_width": 32,
+                    "port_map": {k: k for k in (
+                        "psel", "penable", "pwrite", "paddr", "pwdata",
+                        "pready", "prdata", "pslverr")}},
+        },
+    }
+
+    def _validate_tp(test_plan: dict) -> set:
+        mod = dict(_tp_base)
+        mod["test_plan"] = test_plan
+        f = tmp / f"tp_{len(list(tmp.glob('tp_*.json')))}.json"
+        f.write_text(json.dumps(mod), encoding="utf-8")
+        r = call_tool("validate_contract", {"spec_path": str(f)})
+        return {d["code"] for d in r.get("diagnostics") or []}
+
+    assert "E003" in _validate_tp(
+        {"register_rules": [{"name": "R0", "offset": "0x02", "access": "RW"}]}), (
+        "E003 (unaligned offset) must fire")
+    assert "E006" in _validate_tp(
+        {"register_rules": [{"name": "R0", "offset": "0x00", "access": "XX"}]}), (
+        "E006 (invalid access mode) must fire")
+
+    # ---- W060：报告非空但解析不出任何资源行 ----
+    r = call_tool("parse_vivado_qor",
+                  {"utilization_text": "garbage without any resource table\n"})
+    assert "W060" in {d["code"] for d in r.get("diagnostics") or []}, (
+        f"W060 (non-empty report parsed to nothing) must fire; got "
+        f"{[(d['code'], d['message'][:50]) for d in r.get('diagnostics') or []]}")
+
+    # ---- W011：RTL 无复位端口 ----
+    noreset = tmp / "noreset.sv"
+    noreset.write_text(
+        "module noreset(input logic clk, input logic d, output logic q);\n"
+        "  always_ff @(posedge clk) q <= d;\n"
+        "endmodule\n", encoding="utf-8")
+    r = call_tool("extract_interfaces", {"rtl_file": str(noreset)})
+    assert "W011" in {d["code"] for d in r.get("diagnostics") or []}, (
+        f"W011 (no reset port detected) must fire; got "
+        f"{[(d['code'], d['message'][:50]) for d in r.get('diagnostics') or []]}")
+
+    # ---- W050（HTML 标签不平衡）/ W051（渲染行数与报告不符）----
+    # `_check_html_consistency` 是纯函数，直接喂合成的坏 HTML 即可。
+    from fpga_toolbox.visual_renderer import _check_html_consistency
+    bad_page = "<html><body><table><tbody><tr><td>x</td></tbody></table></body>"
+    codes = {d["code"] for d in _check_html_consistency(bad_page, expected_checks=3)}
+    assert "W050" in codes, "W050 (unbalanced HTML tags) must fire"
+    assert "W051" in codes, (
+        "W051 (rendered rows != report checks) must fire; got "
+        f"{codes}")
+
+    # ---- E022：仿真脚本非零退出 ----
+    bad_script = tmp / "fail_run.sh"
+    bad_script.write_text("#!/bin/sh\necho 'ERROR: boom' >&2\nexit 1\n",
+                          encoding="utf-8")
+    bad_script.chmod(0o755)
+    r = call_tool("run_sim", {"sim_script": str(bad_script)})
+    assert r["ok"] is False, r
+    assert "E022" in {d["code"] for d in r["diagnostics"]}, (
+        "E022 (simulation exited non-zero) must fire")
+
+    # ---- E031：变异分数低于门槛 ----
+    # test_cmd 永远成功 -> 变异存活 -> 分数 0% < 门槛
+    mut_wd = tmp / "mut"
+    mut_wd.mkdir()
+    (mut_wd / "dut.txt").write_text("value = 42\n", encoding="utf-8")
+    mut_spec = tmp / "muts.json"
+    mut_spec.write_text(json.dumps([
+        {"id": "M01", "file": "dut.txt", "old": "value = 42",
+         "new": "value = 0", "desc": "zero out"}]), encoding="utf-8")
+    r = call_tool("run_mutation", {
+        "workdir": str(mut_wd), "mutation_spec": str(mut_spec),
+        "test_cmd": [sys.executable, "-c", "pass"], "min_score": 50.0})
+    assert r["ok"] is False, r
+    assert "E031" in {d["code"] for d in r["diagnostics"]}, (
+        f"E031 (mutation score below threshold) must fire; got "
+        f"{[(d['code'], d['message'][:50]) for d in r['diagnostics']]}")
+
+    # ---- E025：请求 FST 波形但环境不支持（不能静默降级成 VCD）----
+    # 打桩 `_fst_available` 模拟缺 lz4 头文件的环境（本机通常支持）。
+    import fpga_toolbox.sim_runner as _sr
+    _real_fst = _sr._fst_available
+    _sr._fst_available = lambda path: (False, "lz4 headers missing (simulated)")
+    try:
+        ok_script = tmp / "ok_run.sh"
+        ok_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ok_script.chmod(0o755)
+        r = call_tool("run_sim", {
+            "sim_script": str(ok_script), "waveform": True,
+            "waveform_format": "fst", "backend": "verilator"})
+        assert r["ok"] is False, (
+            "requesting FST without lz4 support must fail, NOT silently fall back "
+            "to VCD (that produces .fst files containing VCD text)")
+        assert "E025" in {d["code"] for d in r["diagnostics"]}, (
+            "E025 (requested waveform format unavailable) must fire")
+    finally:
+        _sr._fst_available = _real_fst
+
+    # W115：set_input_delay 缺 -clock（延迟不挂任何时钟域，无效）
+    xdc = tmp / "io_delay.xdc"
+    xdc.write_text(
+        "create_clock -period 10 -name clk [get_ports clk]\n"
+        "set_input_delay 2.0 [get_ports d]\n", encoding="utf-8")
+    r = call_tool("lint_constraints", {"constraint_path": str(xdc)})
+    assert "W115" in {d["code"] for d in r["diagnostics"]}, (
+        f"W115 (io delay without -clock) must fire; got "
+        f"{[(d['code'], d['message'][:50]) for d in r['diagnostics']]}")
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="fpga_tb_") as td:
         tmp = Path(td)
+        test_diag_codes_validator_and_gates_are_exercised(tmp)
         test_sandbox_guards(tmp)
         test_sandbox_layout(tmp)
         test_reset_detection(tmp)

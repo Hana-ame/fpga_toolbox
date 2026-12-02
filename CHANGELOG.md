@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **159** · [补上「诊断码可达性」门禁：13 个码从未被任何测试触达](changelog/159-diag-code-reachability-gate.md)
 - **158** · [补上「Layer 4 分母完整性」检查：4 个纯函数被误标 `@_requires_tool`](changelog/158-layer4-denominator-integrity.md)
 - **157** · [代码审查 F-06 / F-11 / F-12：MCP 死锁面、诊断码表缺行、代码卫生](changelog/157-audit-f06-f11-f12.md)
 - **156** · [外部代码审查 12 项缺陷：4 项 P0 全部复现并修复](changelog/156-audit-12-defects-fixed.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **150** · [CI 真实失败（第二次同类）：P2-3 的辅助函数在 zero-EDA job 打红 Layer 4](changelog/150-again-tests-depended-on-yosys.md)
 - **149** · [P2-3：`detect_cdc` 识别逐 bit 同步的多 bit 总线（E093）](changelog/149-cdc-multibit-bus.md)
 - **148** · [P2-2：新增 `parse_quartus_qor` + `parse_openlane_qor`（第 28、29 个工具）](changelog/148-quartus-openlane-qor.md)
-- **147** · [CI 真实失败记录：新增 `cex.py` 在 zero-EDA job 打红 Layer 4（6 个 test job 全红）](changelog/147-l4-cex-zeroda-coverage.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
