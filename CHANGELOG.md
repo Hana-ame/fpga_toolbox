@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **163** · [用 20 个 Verilog 变体探测：CDC 两个静默漏检](changelog/163-verilog-variants-cdc-blindspots.md)
 - **162** · [P2-2 深化：Quartus 默认表格排版 + OpenLane 真实字段](changelog/162-quartus-table-and-openlane-fields.md)
 - **161** · [MCP P2：协作式取消 + progressToken 归属修正](changelog/161-mcp-cancel-and-progress-token.md)
 - **160** · [PyPI 元数据补齐 + 打包配置门禁（P3-2 可逆部分）](changelog/160-pypi-metadata-and-packaging-gate.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **154** · [CI 真实失败（仅 windows-latest）：`.py` 转换器无法直接执行（WinError 193）](changelog/154-win-py-converter-exec.md)
 - **153** · [P1-2：协议事务级摘要 + FST 透明回退](changelog/153-p1-2-protocol-txn-and-fst.md)
 - **152** · [P2-3 收尾：`detect_cdc` 识别异步复位跨时钟域（E094 / W116）](changelog/152-cdc-reset-synchronizer.md)
-- **151** · [把「隐藏 EDA 工具跑测试」做成门禁：`scripts/check_zero_eda.py`](changelog/151-zero-eda-preflight-gate.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

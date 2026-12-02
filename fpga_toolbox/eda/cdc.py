@@ -45,6 +45,13 @@ from ..core.types import err_result, ok_result
 # `$dffsr`（置位/复位）等。实测一个教科书式双时钟设计（两个 always_ff 带
 # 异步复位）在 Yosys 0.33 下产出 2 个 `$adff`，旧正则一个都匹配不到，
 # 于是 detect_cdc 报告 multi_clock=False / crossing_count=0 —— **完全盲**。
+# RTLIL 端口声明行。**必须容忍 `width N`**：Yosys 只给**多位**端口加 width，
+# 单 bit 端口写作 `wire input 1 \clk`，多位端口写作 `wire width 8 input 3 \data`。
+# 旧正则 `wire\s+input\s+\d+\s+(\S+)` 只匹配前者，**所有总线型输入端口全部漏掉**
+# （实测：8bit `ext_bus` 不被识别为端口 -> 该端口直接跨域采样静默漏检）。
+# 复位检测此前没暴露这个问题，因为复位几乎总是 1 bit。
+_RTLIL_INPUT_RE = re.compile(r"\s*wire(?:\s+width\s+\d+)?\s+input\s+\d+\s+(\S+)")
+
 _DFF_CELL_RE = re.compile(
     r"cell\s+\$(?:adff|sdff|dffe|adffe|sdffe|dffsr|dff)\s+\S+")
 
@@ -125,9 +132,16 @@ def _parse_rtlil_derived_clocks(rtlil_text: str) -> Dict[str, set]:
             continue
         if cur is None:
             continue
-        mc = re.match(r"connect\s+\\(\S+)\s+\\(\S+)", st)
+        # 端口连接的右侧**不一定**以反斜杠开头：`opt_expr` 会把组合单元的输出
+        # 落到自动生成的中间线名上（`connect \Y $and$/path:4$1_Y`），随后再用
+        # `connect \gclk $and$/path:4$1_Y` 接回真实信号。旧正则要求右侧也是
+        # `\name`，这类间接连接全部匹配不上 -> 门控时钟的 A/B 输入丢失 ->
+        # 同源判定失效 -> gclk 被当成独立时钟域（实测回归：
+        # test_detect_cdc_ignores_gated_clock_derived_from_same_source 报
+        # "门控时钟不该报跨域"）。
+        mc = re.match(r"connect\s+\\(\S+)\s+(\S+)", st)
         if mc:
-            cur[mc.group(1)] = mc.group(2)
+            cur[mc.group(1)] = _rtlil_bare(mc.group(2))
         if st == "end":
             if cur_kind in comb:
                 out_port, in_ports = comb[cur_kind]
@@ -137,6 +151,17 @@ def _parse_rtlil_derived_clocks(rtlil_text: str) -> Dict[str, set]:
                     if ins:
                         drv.setdefault(y, set()).update(ins)
             cur = None
+    # 间接连接：`connect \real_name $auto_line`。
+    # 把 `$auto_line -> {ins}` 的驱动关系转发给 `real_name`，否则从真名出发
+    # 上溯不到 A/B（门控时钟的 `gclk` 正是这种形态）。
+    for line in (rtlil_text or "").splitlines():
+        st = line.strip()
+        ma = re.match(r"connect\s+\\(\S+)\s+(\$\S+)", st)
+        if not ma:
+            continue
+        real, alias = ma.group(1), _rtlil_bare(ma.group(2))
+        if alias in drv:
+            drv.setdefault(real, set()).update(drv[alias])
     return drv
 
 def _rtlil_bare(sig: str) -> str:
@@ -540,7 +565,7 @@ def _analyze_reset_crossings(
 
     input_ports: set = set()
     for line in rtlil_text.splitlines():
-        mp = re.match(r"\s*wire\s+input\s+\d+\s+(\S+)", line)
+        mp = _RTLIL_INPUT_RE.match(line)
         if mp:
             input_ports.add(_rtlil_bare(mp.group(1)))
 
@@ -689,7 +714,22 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
 
     import subprocess
     top_cmd = f"hierarchy -check -top {shlex_quote(top)};" if top else "hierarchy -check;"
-    script = f"read_verilog -sv {shlex_quote(str(p))}; {top_cmd} proc; opt; write_rtlil"
+    # **CDC 缺陷（实测）**：这里原本是 `proc; opt`。`opt` 包含 `opt_clean`，
+    # 会**删掉输出未被使用的寄存器**（死寄存器）。于是任何一个「clk_a 域只有
+    # 死寄存器」的设计，Yosys 会把 clk_a 域整个消掉 -> `clk_a` 不出现在
+    # clock_domains 里 -> 该域信号的跨域采样**完全不检测**（实测：
+    # `always_ff @(posedge clk_a) perf_cnt <= perf_cnt+1;` 死寄存器 +
+    # `always_ff @(posedge clk_b) cnt_b <= cnt_a;` 8bit 跨域 ->
+    # clock_domains=['clk_b'], crossings=0, 无任何诊断）。
+    #
+    # 这种漏检最危险的地方是**它不报错**：ok=true、multi_clock=false，
+    # 调用方会以为这是个单时钟的干净设计。
+    #
+    # 换成 `opt_expr`：只做常量折叠/简单化简，**不删 cell**。实测
+    # 「proc; opt_expr」能保留 clk_a 域（`proc` 单独也行，但保留 opt_expr
+    # 可以消掉明显的常量表达式，减少后续误判）。
+    script = (f"read_verilog -sv {shlex_quote(str(p))}; {top_cmd} "
+              f"proc; opt_expr; write_rtlil")
     try:
         proc = subprocess.run(["yosys", "-p", script], capture_output=True, text=True,
                               timeout=120, check=False)
@@ -820,6 +860,50 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
                 "(glitch hazard): the crossing reaches the first flop through a "
                 "mux/and/or output, so the 2-stage chain depth does NOT make it safe.")
 
+    # **P2-3 深化（实测缺陷）**：输入端口直接跨域采样此前**完全漏检**。
+    #
+    # 上面的循环只看 DFF：`d_domain` 必须来自某个寄存器的 Q。若 D 直接是
+    # 一个**输入端口**（`always_ff @(posedge clk_b) dout <= ext_bus;`），
+    # `d_domain` 为空且组合回溯也找不到源寄存器 -> `continue` -> 静默丢弃。
+    #
+    # 实测：多时钟域设计里 `always_ff @(posedge clk_b) cnt_b <= cnt_a;`
+    # （cnt_a 是 8bit 输入端口）得到 crossings=0、无任何诊断。这种漏检最
+    # 危险的地方是**不报错**：ok=true，调用方以为设计干净。
+    #
+    # 为什么不直接报 E092/E093：端口的时钟域**无法从 RTL 推断**（由顶层
+    # 例化方决定）。绝大多数单域设计都是「输入端口直接采样」，若一律报错
+    # 会产生海量误报、把工具变成噪音源。
+    #
+    # 折中且诚实的做法：**只在设计已被确认是多时钟域时**，把未同步的端口
+    # 输入采样放进 `port_input_crossings` 并以 **INFO** 呈现。信息给到，
+    # 判断权交给调用方 —— 与「解析器如实报告、门禁由调用方声明」同一分层。
+    port_input_crossings: List[Dict[str, Any]] = []
+    if len(set(domain.values())) > 1:
+        # 本函数作用域内重新解析 input 端口集合（`input_ports` 只在上面的
+        # `_analyze_reset_crossings` 里定义，不能跨函数引用）。
+        _in_ports = {_rtlil_bare(m.group(1)) for m in
+                     (_RTLIL_INPUT_RE.match(ln) for ln in rtlil.splitlines()) if m}
+        # 已知寄存器 Q 之外的 D 来源里，哪些是 input 端口
+        for f in ffs:
+            d, d_domain, clk = f.get("d"), f.get("d_domain"), f.get("clk")
+            if not clk or d_domain:
+                continue          # 已由上面的寄存器路径处理
+            base = _rtlil_bare(d or "")
+            if base not in _in_ports:
+                continue
+            port_input_crossings.append({
+                "dff": f.get("q", ""),
+                "port": base,
+                "dest_clk": clk,
+                "note": ("An input port is sampled directly into the destination "
+                         "clock domain with no synchronizer. The port's own clock "
+                         "domain cannot be inferred from this module, so this is "
+                         "reported as INFO rather than an error: if the port is "
+                         "driven asynchronously (or from a different clock "
+                         "domain), this is an unsynchronized CDC path."),
+                "risk": "INFO",
+            })
+
     clocks = sorted(set(domain.values()))
 
     # 门控/派生时钟识别：`assign gclk = clk & enable` 这类信号在 RTLIL 里是
@@ -914,6 +998,8 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         "same_source_clock_crossings": same_source,
         "multibit_bus_crossings": multibit_buses,
         "multibit_bus_count": len(multibit_buses),
+        "port_input_crossings": port_input_crossings,
+        "port_input_crossing_count": len(port_input_crossings),
         "reset_crossings": reset_crossings,
         "reset_crossing_count": len(reset_crossings),
         "unsynchronized_reset_count": sum(

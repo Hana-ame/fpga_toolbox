@@ -2749,6 +2749,124 @@ def test_openlane_real_metrics_fields_and_corner_suffix() -> None:
         f"精确裸名应优先; got {exact['data']['metrics'].get('wns_ns')}")
 
 
+def test_detect_cdc_dead_register_and_bus_ports() -> None:
+    r"""用不同风格的 RTL 变体探测 detect_cdc：两个真实漏检（实测）。
+
+    方法：拿 20 个风格差异很大的 Verilog 变体（组合/时序/CDC/总线协议/
+    SVA/旧式 Verilog-2001/参数化/generate/接口/结构体/三态/门控时钟）逐个跑
+    所有工具，再对照手写期望。**大部分"不一致"是我期望写错**（AXI-Lite 我
+    数了 21 个端口实际 18、APB 数了 9 实际 10、层次化顶层我误以为无时钟），
+    真正站得住的是下面两个。
+
+    缺陷 1：**死寄存器让整个时钟域消失**
+        Yosys 脚本原本是 `proc; opt`，`opt` 含 `opt_clean` 会删掉输出未被使用
+        的寄存器。若 clk_a 域只有死寄存器（如未接出的性能计数器），clk_a
+        整个域被消掉 -> clock_domains 只剩 clk_b -> 该域的跨域采样完全不检测。
+        实测：死寄存器 + `always_ff @(posedge clk_b) cnt_b <= cnt_a;`（8bit）
+        -> clock_domains=['clk_b']、crossings=0、**无任何诊断**。
+        最危险的是它不报错：ok=true、multi_clock=false，调用方以为设计干净。
+        修法：`opt` -> `opt_expr`（只做常量折叠，不删 cell）。
+
+    缺陷 2：**总线型输入端口不被识别**
+        RTLIL 只给多位端口加 `width N`：
+            单 bit : wire input 1 \clk
+            多位   : wire width 8 input 3 \data
+        旧正则 `wire\s+input\s+\d+\s+(\S+)` 只匹配前者，**所有总线输入端口
+        都识别不到**。复位检测没暴露它（复位几乎总是 1 bit）。后果是「输入端
+        口直接跨域采样」这类路径静默丢弃。
+        修法：容忍可选的 `width N`，两处用法统一到 `_RTLIL_INPUT_RE`。
+
+    顺带一个新增能力（不是修 bug，是补盲区）：设计确认为**多时钟域**时，把
+    未经同步的端口输入采样放进 `port_input_crossings`，以 **INFO** 呈现。
+    不直接报 E092/E093 —— 端口的时钟域无法从 RTL 推断（由例化方决定），
+    单域设计里「端口直接采样」是常态，一律报错会制造海量噪音。
+
+    边界说明（故意不修的）：`v05` 那种「clk_a 声明了但从未使用、cnt_a 只是
+    普通输入端口」属于**合理边界** —— 工具无从知道 cnt_a 属于 clk_a 域。
+    我最初把它当成 bug，是期望写错了。
+    """
+    print("coverage: detect_cdc 死寄存器 + 总线端口跨域")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        D = Path(td)
+
+        # --- 缺陷 1: 死寄存器不得让时钟域消失 ---
+        dead = D / "dead_reg.sv"
+        dead.write_text(
+            "module dead_reg(input logic clk_a, clk_b, input logic [7:0] cnt_a,\n"
+            "                output logic [7:0] cnt_b);\n"
+            "  logic [7:0] perf_cnt;\n"
+            "  always_ff @(posedge clk_a) perf_cnt <= perf_cnt + 8'd1;\n"
+            "  always_ff @(posedge clk_b) cnt_b <= cnt_a;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(dead)})
+        d = r["data"]
+        assert "clk_a" in d["clock_domains"], (
+            f"死寄存器所在时钟域不能消失（opt 会删死 DFF）; "
+            f"got clock_domains={d['clock_domains']}")
+        assert d["multi_clock"] is True, (
+            f"两个时钟域必须识别为多域; got {d['clock_domains']}")
+
+        # --- 缺陷 2: 总线型输入端口的跨域采样必须可见 ---
+        bus_port = D / "bus_port.sv"
+        bus_port.write_text(
+            "module bus_port(input logic clk_a, clk_b, input logic [7:0] ext_bus,\n"
+            "                input logic [7:0] din, output logic [7:0] dout,\n"
+            "                output logic [7:0] q_a);\n"
+            "  logic [7:0] bus_a;\n"
+            "  always_ff @(posedge clk_a) bus_a <= din;\n"
+            "  always_ff @(posedge clk_a) q_a <= bus_a;\n"
+            "  always_ff @(posedge clk_b) dout <= ext_bus;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("detect_cdc", {"rtl_file": str(bus_port)})
+        d2 = r2["data"]
+        pc = d2.get("port_input_crossings") or []
+        assert d2.get("port_input_crossing_count", 0) >= 1, (
+            f"多域设计中 8bit 输入端口的直接采样必须被记录; got {d2.get('port_input_crossing_count')}")
+        assert any(p["port"] == "ext_bus" for p in pc), (
+            f"ext_bus（wire width 8 input）必须被识别为输入端口; got {pc}")
+        # INFO 级，不是错误 —— 端口时钟域无法从本模块推断
+        assert all(p["risk"] == "INFO" for p in pc), pc
+
+        # 寄存器->寄存器的 8bit 跨域仍然必须报 E092/E093（不能被新逻辑吞掉）
+        reg_bus = D / "reg_bus.sv"
+        reg_bus.write_text(
+            "module reg_bus(input logic clk_a, clk_b, input logic [7:0] din,\n"
+            "               output logic [7:0] dout);\n"
+            "  logic [7:0] bus_a;\n"
+            "  always_ff @(posedge clk_a) bus_a <= din;\n"
+            "  always_ff @(posedge clk_b) dout <= bus_a;\n"
+            "endmodule\n", encoding="utf-8")
+        r3 = call_tool("detect_cdc", {"rtl_file": str(reg_bus)})
+        codes3 = {x["code"] for x in r3.get("diagnostics", [])}
+        assert "E093" in codes3, f"8bit 寄存器跨域必须报 E093; got {codes3}"
+        assert r3["data"]["multibit_bus_count"] >= 1, r3["data"]
+
+        # 单域设计不能因端口采样产生噪音
+        single = D / "single.sv"
+        single.write_text(
+            "module single(input logic clk, input logic [7:0] d,\n"
+            "              output logic [7:0] q);\n"
+            "  always_ff @(posedge clk) q <= d;\n"
+            "endmodule\n", encoding="utf-8")
+        r4 = call_tool("detect_cdc", {"rtl_file": str(single)})
+        assert r4["data"].get("port_input_crossing_count", 0) == 0, (
+            f"单域设计不该报端口跨域（端口就是普通输入）; got {r4['data'].get('port_input_crossings')}")
+        assert r4["data"]["multi_clock"] is False, r4["data"]["clock_domains"]
+
+    # --- 缺陷 1 的正则根因：单 bit 与多位端口都要识别 ---
+    from fpga_toolbox.eda.cdc import _RTLIL_INPUT_RE
+    assert _RTLIL_INPUT_RE.match(r"  wire input 1 \clk"), "单 bit 端口"
+    assert _RTLIL_INPUT_RE.match(r"  wire width 8 input 3 \ext_bus"), (
+        "多位端口带 width，旧正则漏掉它们")
+    assert _RTLIL_INPUT_RE.match(r"  wire width 32 input 7 \data").group(1) == (
+        "\\data"), "捕获组必须是信号名"
+
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -2757,6 +2875,7 @@ def main() -> int:
     test_doc_tool_count_gate_catches_drift()
     test_parse_uvm_log_fixtures()
     test_quartus_table_format_and_key_normalization()
+    test_detect_cdc_dead_register_and_bus_ports()
     test_openlane_real_metrics_fields_and_corner_suffix()
     test_parse_dc_pt_qor_trap_detection()
     test_aggregate_seed_medians_tool()
