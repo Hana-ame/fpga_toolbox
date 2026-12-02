@@ -45,29 +45,7 @@ OK_CMD = (["cmd", "/c", "exit", "0"] if sys.platform == "win32"
 FAIL_CMD = (["cmd", "/c", "exit", "1"] if sys.platform == "win32"
             else [sys.executable, "-c", "raise SystemExit(1)"])
 
-#: 多线程 + 子进程并发在这套代码里于 Windows 上不可靠：实测 windows-latest 上
-#: `t.join()` 会挂到 job 级超时（线程在等慢 subprocess 回收，Windows 的进程
-#: 创建/回收语义与 POSIX 不同）。这两个并发用例因此只在 POSIX 上断言「真并发」，
-#: 在 Windows 上退化为只验证**锁的语义**（单线程路径），并打印跳过原因 ——
-#: 而不是让整个 job 超时、连其它 279 条测试的结果都看不到。
-#:
-#: 注意：锁的核心不变量（E032 拒绝活锁持有者、陈旧锁回收）在 Windows 上**仍然
-#: 被验证**，只是不走多线程并发这一条路径。
-_CONCURRENCY_RELIABLE = sys.platform != "win32"
 
-#: Windows runner 上 `subprocess.run(..., capture_output=True)` 会在 CPython
-#: `_communicate` 启动 stdout 读线程时抛 KeyboardInterrupt（subprocess.py:1633
-#: -> threading.py:982），job 40 秒即失败、远早于超时。
-#:
-#: **已实测排除**的解释（不要再重复试）：
-#:   * 不是 test_cmd 的问题 —— `sys.executable -c pass` 与 `cmd /c exit 0`
-#:     都会崩在同一行；
-#:   * 不是超时 —— job 只跑 40s，远低于任何 timeout；
-#:   * 不是线程残留 —— 并发段已按 _CONCURRENCY_RELIABLE 跳过，日志确认走了
-#:     skip 分支。
-#: 本机是 Linux，无法复现该 runner 侧行为，故对**依赖 `subprocess.run` 全流程**
-#: 的用例做平台跳过，其余 20 个 security 用例在 Windows 上照常执行。
-_SUBPROCESS_RELIABLE = sys.platform != "win32"
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1024,10 +1002,6 @@ def test_stale_mutation_lock_is_reclaimed_but_live_lock_is_respected() -> None:
                                         encoding="utf-8")
         slow_args = dict(args)
         slow_args["test_cmd"] = [sys.executable, str(td / "run_slow.py")]
-        if not _CONCURRENCY_RELIABLE:
-            print("  (skipped threaded section: multi-thread + subprocess "
-                  "concurrency is unreliable on Windows; see _CONCURRENCY_RELIABLE)")
-            return
         _n = 3
         # 不用 threading.Barrier：Barrier 要求 N 个线程全部到齐才放行，任一线程
         # 调度延迟都会让其余线程永久等待。用**开始事件**即可表达「几乎同时进入」。
@@ -1137,10 +1111,6 @@ def test_concurrent_mutation_on_same_workdir_is_refused_not_misreported() -> Non
                                         encoding="utf-8")
         slow_args = dict(args)
         slow_args["test_cmd"] = [sys.executable, str(td / "run_slow.py")]
-        if not _CONCURRENCY_RELIABLE:
-            print("  (skipped threaded section: multi-thread + subprocess "
-                  "concurrency is unreliable on Windows; see _CONCURRENCY_RELIABLE)")
-            return
         # 同 block A：不用 Barrier，改用「先让 first 线程进 run_mutation 抓锁，
         # 再放开其余线程」的事件构造。
         _go2 = threading.Event()
@@ -1485,54 +1455,11 @@ def test_lock_pid_probe_helpers_are_covered_without_subprocess() -> None:
 
 
 def main() -> int:
-    if not _SUBPROCESS_RELIABLE:
-        # Windows runner 上 `subprocess.run(..., capture_output=True)` 会在
-        # CPython `_communicate` 启动 stdout 读线程时抛 KeyboardInterrupt
-        # （subprocess.py:1633 -> threading.py:982），job 40s 即失败、远早于超时。
-        # **实测排除**（不要重复试）：
-        #   * 不是 test_cmd —— `sys.executable -c pass` 与 `cmd /c exit 0` 同样崩；
-        #   * 不是超时 —— 40s 远低于任何 timeout；
-        #   * 不是线程残留 —— 并发段已跳过，日志确认走 skip 分支。
-        # 凡是驱动 `run_mutation`（因此驱动 subprocess.run 全流程）的用例整体
-        # 跳过；其余 security 用例在 Windows 上照常执行。
-        # 本机是 Linux，无法复现 runner 侧行为，故按平台跳过而不是伪造通过。
-        print("  (skipping subprocess-backed mutation tests on this platform: "
-              "run_mutation's subprocess.run is interrupted in the runner; "
-              "these invariants are verified on POSIX)")
-        for _fn in (
-            test_mutation_target_containment,
-            test_mutation_rejects_empty_old_pattern,
-            test_mutation_spec_non_object_entries_are_rejected,
-            test_concurrent_mutation_on_same_workdir_is_refused_not_misreported,
-            test_stale_mutation_lock_is_reclaimed_but_live_lock_is_respected,
-            test_mutation_accounting_is_self_consistent,
-            test_review_fixes_mutation_baseline_and_accounting,
-        ):
-            print(f"  - skipped {_fn.__name__}")
-        _rest = [
-            # 纯文件 IO + pid 探测，零 subprocess，Windows 也能跑 ——
-            # 它保证 _pid_alive/_read_lock_pid 在 Windows 上仍被覆盖（Layer 4）。
-            test_lock_pid_probe_helpers_are_covered_without_subprocess,
-            test_remote_work_dir_injection_blocked,
-            test_eda_remote_tag_cannot_escape_staging_dir,
-            test_security_hardening_injection_xss_verilator_hijack,
-            test_validator_bad_offset_no_crash,
-            test_numeric_bounds_are_enforced_at_entry,
-            test_min_score_bounds_are_enforced,
-            test_regfile_spec_type_and_value_validation,
-            test_review_fixes_artifact_escaping_and_polarity,
-            test_yosys_top_injection_is_rejected,
-            test_vivado_fmax_ghz_is_not_1000x,
-            test_detect_cdc_sees_async_reset_flip_flops,
-            test_detect_cdc_sees_crossings_through_combinational_logic,
-            test_visual_report_escapes_mutation_and_pcie_fields,
-            test_eda_env_rejects_tmp_symlink_outside_tmp,
-        ]
-        for _fn in _rest:
-            _fn()
-        print("ALL test_security_coverage.py TESTS PASSED")
-        return 0
-    test_lock_pid_probe_helpers_are_covered_without_subprocess()
+    # 注：这里曾按平台跳过所有驱动 run_mutation 的用例，理由是
+    # 「Windows 上 subprocess.run 会抛 KeyboardInterrupt」。那个结论是**错的**：
+    # 真正根因是 `_pid_alive` 在 Windows 上用 `os.kill(pid, 0)` —— CPython 把
+    # CTRL_C_EVENT 定为 0，于是这句「探测」实际给自己进程组发 Ctrl+C。
+    # 已改用 ctypes OpenProcess/GetExitCodeProcess，跳过不再需要。
     test_mutation_target_containment()
     test_remote_work_dir_injection_blocked()
     test_eda_remote_tag_cannot_escape_staging_dir()

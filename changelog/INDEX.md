@@ -211,3 +211,4 @@
 - [140 · slang 后端多维 unpacked 端口位宽错误（两后端不一致）](140-slang-multidim-unpacked-width.md)
 - [141 · 波形诊断新增 APB 握手死锁检测](141-apb-handshake-deadlock.md)
 - [142 · 波形诊断的跨通道误配与 READY 前缀漏配](142-waveform-cross-channel-pairing.md)
+- [143 · CI 首次真实运行暴露的问题全集（12 个）](143-ci-first-real-run-issues.md) — 本仓库此前从未 push 过，GitHub Actions 一次都没执行。首次真跑暴露 12 个问题：lint 长期红（89 个 ruff）、`Path` 未导入致 `get_type_hints()` 崩、autofix 删掉刻意的再导出、零 EDA 节点 Layer 4 失败、Windows 的 POSIX 命令/`/tmp`/cp1252/`bash` 依赖、目录 mtime 不可靠致缓存漏文件、`import _utf8` 在 runpy 下 ModuleNotFound、以及最难的 `os.kill(pid,0)` 在 Windows 等于给自身发 Ctrl+C

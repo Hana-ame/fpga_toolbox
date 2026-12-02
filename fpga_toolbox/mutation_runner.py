@@ -89,10 +89,34 @@ def _pid_alive(pid: int) -> Optional[bool]:
 
     返回 None 与 False 必须区别对待：None 表示「不知道」，调用方必须按
     存活处理（**宁可不回收，也不能误删别人正持有的锁**）。只有确定的
-    ProcessLookupError / ESRCH 才算「已死」。
+    «不存在» 证据才算「已死」。
+
+    ## Windows 上绝不能用 `os.kill(pid, 0)`
+
+    这是一个**真实的、会杀死调用进程**的陷阱：
+
+        CPython 在 Windows 上把 `CTRL_C_EVENT == 0`，
+        而 os.kill 的实现是：
+            case CTRL_C_EVENT:
+                GenerateConsoleCtrlEvent(CTRL_C_EVENT, pid);
+
+    也就是说 `os.kill(pid, 0)` 在 Windows 上**不是**「探测是否存在」，
+    而是「给进程组 `pid` 发 Ctrl+C」。当被探测的 pid 恰好落在自己的控制台
+    进程组里（锁文件里写的往往就是自己的 pid，或者同组进程），这句调用会
+    把 SIGINT 打到自己身上 —— 表现为莫名的 `KeyboardInterrupt`，栈停在
+    `tempfile.gettempdir()` / `threading.start()` 之类完全无关的地方。
+
+    实测来源：windows-latest 上 `run_mutation` 稳定崩在该调用之后，且失败点
+    随机漂移（subprocess 内部线程、tempfile 路径展开…），排查多轮才定位到
+    这里。POSIX 上 `os.kill(pid, 0)` 的语义才是正确的（ESRCH = 不存在）。
+
+    Windows 正确做法：`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
+    + `GetExitCodeProcess`，全程 ctypes（标准库，无新依赖）。
     """
     if pid <= 0:
         return None
+    if os.name == "nt":
+        return _pid_alive_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:      # POSIX: ESRCH, 确定不存在
@@ -100,10 +124,46 @@ def _pid_alive(pid: int) -> Optional[bool]:
     except PermissionError:         # 存在但属于别的用户 -> 存活
         return True
     except (OSError, AttributeError, ValueError):
-        # Windows 没有 os.kill(pid, 0) 语义；AttributeError/通用 OSError 都
-        # 不能作为「已死」的证据。
         return None
     return True
+
+
+#: `STILL_ACTIVE`：GetExitCodeProcess 对「仍在运行」的进程返回的退出码。
+_STILL_ACTIVE = 259
+
+
+def _pid_alive_windows(pid: int) -> Optional[bool]:
+    """Windows 专用存活探测（ctypes，无外部依赖）。
+
+    为什么不用 `os.kill(pid, 0)`：见 `_pid_alive` 的 docstring —— 在 Windows
+    上它等价于给进程组发 Ctrl+C，会打断调用者自己。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    ERROR_INVALID_PARAMETER = 87
+    ERROR_ACCESS_DENIED = 5
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION, False, wintypes.DWORD(pid))
+    if not handle:
+        err = ctypes.get_last_error()
+        if err == ERROR_INVALID_PARAMETER:
+            # pid 不存在（OpenProcess 对不存在的 pid 返回 ERROR_INVALID_PARAMETER）
+            return False
+        if err == ERROR_ACCESS_DENIED:
+            # 进程存在但无权访问 -> 存活（与 POSIX 的 PermissionError 同义）
+            return True
+        return None
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return None
+        return code.value == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _read_lock_pid(lock: Path) -> Optional[int]:
