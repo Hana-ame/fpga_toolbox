@@ -214,3 +214,71 @@ POSIX 仍用 `os.kill(pid, 0)`（语义正确：ESRCH = 不存在）。
 | test (ubuntu-latest, py3.11, zero EDA tools) | ✅ |
 | test (ubuntu-latest, py3.13) | ✅ |
 | test (windows-latest, py3.13) | 修复 #11 后待验证 |
+
+---
+
+## 补充 · 修复 #11 后新暴露的 2 个问题
+
+### 13 · Linux 节点全红：`_pid_alive_windows` 未被覆盖
+
+**现象**：修完 #11（Windows 通过，首次！）后，**5 个 Linux 节点同时红**：
+
+    [FAIL] Layer 4: Coverage 277/278;
+    uncovered: mutation_runner.py:_pid_alive_windows
+
+**根因**：该函数是 Windows 专用分支（依赖 `ctypes.WinDLL`），Linux 上没有任何
+执行路径。门禁的工具门控机制基于 `shutil.which(tool)`，无法表达「平台门控」。
+
+**修复**：测试里断言「在 POSIX 上它必须因缺 WinDLL 而不可用」：
+```python
+if sys.platform == "win32":
+    assert _pid_alive_windows(os.getpid()) is True
+    assert _pid_alive_windows(999999) is False
+else:
+    try:
+        _pid_alive_windows(os.getpid())
+    except (AttributeError, OSError):
+        pass          # 预期：POSIX 上 ctypes 无 WinDLL
+    else:
+        raise AssertionError("must be Windows-only")
+```
+既覆盖函数体，又锁住它的平台专属属性（防止有人改成在 POSIX 静默生效）。
+
+### 14 · 测试定义了但从不执行（main() 注册被误删）
+
+**现象**：上面那个修复没生效，`_pid_alive_windows` 仍未被覆盖。
+
+**根因**：`test_lock_pid_probe_helpers_are_covered_without_subprocess` 在
+**test_security_coverage.py 里定义了，但 main() 里的注册行在撤回平台跳过时被我
+一起删掉了** —— 文件里有函数、却从不执行，所以连它本该覆盖的
+`_pid_alive` / `_read_lock_pid` 也丢了。
+
+**检测方法**（可复用）：
+```python
+names = re.findall(r'^def (test_\w+)', src, re.M)
+inmain = re.findall(r'^    (test_\w+)\(\)', src, re.M)
+missing = [n for n in names if n not in inmain]
+```
+
+**修复**：补回 main() 注册。
+
+> 这类「测试静默消失」很危险：pytest 收集到它、单跑也能过，但 CI 用的是
+> `python tests/x.py`（走 main()），于是它**根本不执行**，覆盖率静默下降。
+> 值得考虑加一个「所有 test_* 都必须在 main() 注册」的门禁。
+
+---
+
+## 最终 CI 结果（8 job 全绿）
+
+| Job | 结果 |
+|---|---|
+| lint | ✅ |
+| build distributions | ✅ |
+| test (ubuntu-24.04, py3.10) | ✅ |
+| test (ubuntu-latest, py3.11) | ✅ |
+| test (ubuntu-latest, py3.11, no slang) | ✅ |
+| test (ubuntu-latest, py3.11, zero EDA tools) | ✅ |
+| test (ubuntu-latest, py3.13) | ✅ |
+| test (windows-latest, py3.13) | ✅ |
+
+Run: https://github.com/Hana-ame/fpga_toolbox/actions/runs/46799017363
