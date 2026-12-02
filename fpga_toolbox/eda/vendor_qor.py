@@ -41,8 +41,22 @@ from .parsers import _read_text_arg
 #   ; Total pins ; 42 ;
 #   ; Total block memory bits ; 16,384 ;
 # 也支持 `ALMs needed 1234` 这种无分号变体（--report 文本里两种都出现过）。
+# **代码审查 F-02（P0）**：旧模式以 `\s*(?:;|$)` 结尾，只能匹配
+# `; ALMs needed ; 1,234 ;` 这种纯分隔符格式。真实 Quartus `.fit.summary`
+# 的主流行是「已用 / 总量（百分比）」：
+#   Logic utilization (in ALMs) : 1,234 / 41,910 ( 3 % )
+#   Total registers              : 5,678
+#   Total pins                   : 42 / 484 ( 9 % )
+# 旧模式对这种行**完全匹配不上** -> resources={} -> parsed=False（实测复现）。
+# 现在同时接受三种形态：
+#   ... ; NAME ; 1,234 ;
+#   ... NAME : 1,234
+#   ... NAME : 1,234 / 41,910 ( 3 % )
+# 只取**已用量**（第二个捕获组），不取总量/百分比 —— 取错会把资源总量当已用，
+# 门禁形同虚设。
 _QR_RES_RE = re.compile(
-    r"^[\s;]*([A-Za-z][A-Za-z0-9 ()/_.,'-]*?)\s*[;:]\s*([\d,]+)\s*(?:;|$)",
+    r"^[\s;]*([A-Za-z][A-Za-z0-9 ()/_.,'-]*?)\s*[;:]\s*([\d,]+)"
+    r"(?:\s*/\s*[\d,]+)?(?:\s*\(\s*[\d.]+\s*%\s*\))?\s*;?\s*$",
     re.MULTILINE)
 # Fmax 行：`; Slow 1100mV 100C Model Fmax ; 123.45 MHz ;`
 _QR_FMAX_RE = re.compile(
@@ -193,6 +207,18 @@ def parse_quartus_qor(
                            if timing_clean is None else "")),
         })
 
+    # **代码审查 F-02（P0）**：旧条件要求 `fmax_mhz is not None` 才比较，
+    # 于是「调用方明确要求 min_fmax_mhz 但报告里没有 Fmax」时**整段静默跳过**
+    # 并返回 ok=True —— 与同文件 parse_openlane_qor 的行为完全相反
+    # （那里 wns 缺失会报 E060）。缺失证据不是通过。
+    if min_fmax_mhz is not None and fmax_mhz is None:
+        diags.append({
+            "severity": "ERROR", "code": "E060", "path": "quartus.fmax",
+            "message": (f"min_fmax_mhz={min_fmax_mhz} was requested but no Fmax was "
+                        f"found in the Quartus report. Missing evidence is not a "
+                        f"pass: the report must contain a "
+                        f"'<corner> Model Fmax' line."),
+        })
     if min_fmax_mhz is not None and fmax_mhz is not None and fmax_mhz < min_fmax_mhz:
         diags.append({
             "severity": "ERROR", "code": "E060", "path": "quartus.fmax",
@@ -237,7 +263,11 @@ _OL_METRIC_ALIASES: Dict[str, tuple] = {
     "synthesis_area": ("synthesis__cell_area", "synthesis_area"),
 }
 
-_OL_JSON_METRIC_RE = re.compile(r'"?([A-Za-z_][A-Za-z0-9_]*)"?\s*[:=]\s*(-?[0-9.]+)')
+# **代码审查 F-10（P2）**：旧模式 `(-?[0-9.]+)` 没有指数段，`1.5e-3` 会被
+# 截断成 `1.5`（放大 1000 倍，实测确认）。补上科学计数法指数部分。
+_OL_JSON_METRIC_RE = re.compile(
+    r'"?([A-Za-z_][A-Za-z0-9_]*)"?\s*[:=]\s*'
+    r'(-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)')
 
 
 def _ol_extract_metrics(text: str) -> Dict[str, Any]:

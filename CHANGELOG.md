@@ -1040,6 +1040,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **156** · [外部代码审查 12 项缺陷：4 项 P0 全部复现并修复](changelog/156-audit-12-defects-fixed.md)
 - **155** · [P3-1：真实开源 IP 压测 —— 当场抓到 `rst_ni` 复位命名识别缺失](changelog/155-real-ip-stress-p3-1.md)
 - **154** · [CI 真实失败（仅 windows-latest）：`.py` 转换器无法直接执行（WinError 193）](changelog/154-win-py-converter-exec.md)
 - **153** · [P1-2：协议事务级摘要 + FST 透明回退](changelog/153-p1-2-protocol-txn-and-fst.md)
@@ -1051,6 +1052,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **147** · [CI 真实失败记录：新增 `cex.py` 在 zero-EDA job 打红 Layer 4（6 个 test job 全红）](changelog/147-l4-cex-zeroda-coverage.md)
 - **146** · [P1-1 反例闭环：`run_formal` 证伪时给出「首个违规拍 + 前一拍寄存器快照」](changelog/146-formal-counterexample-loop.md)
 - **145** · [新增第 27 个工具 `lint_constraints`：XDC/SDC 约束防静默通过 lint（P1-3）](changelog/145-lint-constraints.md)
-- **144** · [P0 路线图落地：slang CST 接通 / eda_campaign 拆分 / 文档漂移门禁](changelog/144-p0-roadmap.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

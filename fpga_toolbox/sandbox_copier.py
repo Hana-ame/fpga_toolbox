@@ -58,8 +58,18 @@ def _missing_included_files(dst_root: Path, copied: List[Dict[str, Any]], root: 
             # 对「include 与被 include 文件同处一个子目录」的常见布局会误报缺失
             # （实测 `rtl/sub/top.sv` include `defs.svh`、两者都已 staged，仍报警）。
             # 正确判据：按 staged 文件的**同目录相对布局**拼出候选路径再看是否 staged。
+            # **代码审查 F-09（P1）**：`Path("rtl/sub") / "../common/x.svh"`
+            # 得到的 `rtl/sub/../common/x.svh` **不会**自动折叠 `..`，
+            # 于是它无法匹配 staged 集合里的 `rtl/common/x.svh` —— 即使两个
+            # 文件都已复制，也会误报「exists in project but not staged」。
+            # 用 posixpath.normpath 显式折叠。
+            import posixpath
             staged_rel_dir = str(Path(c["staged_rel"]).parent)
-            cand_staged = (Path(staged_rel_dir) / inc).as_posix() if staged_rel_dir not in (".", "") else inc
+            if staged_rel_dir in (".", ""):
+                cand_staged = inc
+            else:
+                cand_staged = posixpath.normpath(
+                    posixpath.join(staged_rel_dir.replace("\\", "/"), inc))
             if inc in staged or cand_staged in staged:
                 continue
             # 项目里是否存在这个被 include 的文件（按 staged 文件的相对布局找）

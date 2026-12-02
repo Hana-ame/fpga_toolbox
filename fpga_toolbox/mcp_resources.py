@@ -32,10 +32,20 @@ _CODE_ROW = re.compile(r"^\|\s*`([EW]\d{3})`\s*\|\s*(.+?)\s*\|\s*$")
 
 
 def _features_source() -> Path:
-    """选 FEATURES.md 的事实源：包内快照优先（安装态可用），源码树兜底。"""
-    if _PKG_FEATURES.is_file():
-        return _PKG_FEATURES
-    return _FEATURES
+    """选 FEATURES.md 的事实源：**源码树优先**，包内快照兜底。
+
+    **代码审查 F-05（P1）**：旧实现把包内快照设为第一优先级，理由是
+    「pip install 后源码树的 docs/ 不在包里」。但开发态下这让 `_data/` 里
+    一份**过期的**快照永久遮蔽真实文档 —— 实测 `_data/FEATURES.md` 停在 26 个
+    工具的 851 行（67 个诊断码），而 `docs/FEATURES.md` 已到 906 行（86 个码），
+    MCP 客户端因此**丢失 19 个诊断码**（E093/E094/E095/E100–E108 等）。
+
+    正确优先级：源码树存在就用源码树（开发态与 CI 都是最新），
+    只有安装态（源码树不存在）才退回快照。
+    """
+    if _FEATURES.is_file():
+        return _FEATURES
+    return _PKG_FEATURES
 
 
 def diagnostic_codes() -> List[Dict[str, str]]:

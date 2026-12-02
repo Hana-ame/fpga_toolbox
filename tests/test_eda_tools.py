@@ -1721,9 +1721,13 @@ def test_detect_cdc_multibit_bus_bit_by_bit_sync() -> None:
             "NOT be counted as unsynchronized -- that is exactly why E093 has to "
             "exist as a separate signal")
 
-        # 反证 1：向量整体同步（WIDTH 4）是安全的，不该报 E093
-        good = Path(td) / "vector_bus.sv"
-        good.write_text(
+        # 反证 1（**F-01 修正后语义翻转**）：向量整体两级同步（WIDTH 4）
+        # **也必须报 E093**。初版把这种写法当"正确设计"，那个假设是错的：
+        # 综合到 LUT/FF 或标准单元后它就是 4 个独立触发器，位间偏斜行为与
+        # "拆成 4 个 WIDTH 1" 完全一样。最常见的 Verilog CDC 错误恰恰就是
+        # 直接对向量打两拍（`s1 <= src; s2 <= s1;`）。
+        vector_bus = Path(td) / "vector_bus.sv"
+        vector_bus.write_text(
             "module vector_bus(input logic clk_a, clk_b, rst_n,\n"
             "  input logic [3:0] data_a, output logic [3:0] data_b);\n"
             "  logic [3:0] src, s1, s2;\n"
@@ -1731,11 +1735,15 @@ def test_detect_cdc_multibit_bus_bit_by_bit_sync() -> None:
             "  always_ff @(posedge clk_b) begin s1 <= src; s2 <= s1; end\n"
             "  assign data_b = s2;\n"
             "endmodule\n", encoding="utf-8")
-        r2 = call_tool("detect_cdc", {"rtl_file": str(good)})
-        assert r2["data"]["multibit_bus_count"] == 0, (
-            f"a vector-wide synchronizer is the CORRECT design and must not be "
-            f"flagged; got {r2['data']['multibit_bus_crossings']}")
-        assert "E093" not in [x["code"] for x in r2["diagnostics"]], r2["diagnostics"]
+        r2 = call_tool("detect_cdc", {"rtl_file": str(vector_bus)})
+        assert r2["data"]["multibit_bus_count"] == 1, (
+            f"a WIDTH>1 vector crossing must be flagged (F-01): synthesis maps it "
+            f"to independent flops regardless of how it is written; got "
+            f"{r2['data']['multibit_bus_crossings']}")
+        assert "E093" in [x["code"] for x in r2["diagnostics"]], r2["diagnostics"]
+        _vb = r2["data"]["multibit_bus_crossings"][0]
+        assert _vb["bit_count"] == 4 and _vb["form"] == "vector", _vb
+        assert _vb["safe"] is False, _vb
 
         # 反证 2：单个 bit 的跨域采样不是"总线"，不该报 E093
         scalar = Path(td) / "scalar.sv"
@@ -1881,13 +1889,17 @@ def test_cdc_multibit_helpers_without_yosys() -> None:
     assert "gray" in b["note"].lower(), (
         f"the note must tell the user what to do instead; got {b['note']!r}")
 
-    # 向量整体同步：width==2 且 d_bit 为 None -> 不属于逐 bit 分组 -> 不检出
+    # 向量整体跨域（width==2、无位选）**也必须检出**（F-01）：
+    # 综合后就是 2 个独立 FF，与拆开写等价。
     vec_crossings = [
         {"dff": "s1", "source_reg": "src", "source_clk": "clk_a",
          "dest_clk": "clk_b", "sync_chain_depth": 1},
     ]
-    assert _analyze_multibit_bus(vec, {"src": "clk_a"}, vec_crossings) == [], (
-        "a vector-wide synchronizer is the correct design and must not be flagged")
+    _vbuses = _analyze_multibit_bus(vec, {"src": "clk_a"}, vec_crossings)
+    assert len(_vbuses) == 1, (
+        f"a WIDTH>1 vector crossing must be flagged (F-01); got {_vbuses}")
+    assert _vbuses[0]["form"] == "vector" and _vbuses[0]["bit_count"] == 2, _vbuses[0]
+    assert _vbuses[0]["safe"] is False, _vbuses[0]
 
     # 单个 bit 的跨域采样不是总线（>=2 才构成总线）
     one_bit = dict(ff)
@@ -2082,6 +2094,201 @@ def test_detect_cdc_reset_crossing_end_to_end() -> None:
             f"{[x['code'] for x in r2['diagnostics']]}")
         assert "E094" not in [x["code"] for x in r2["diagnostics"]], r2["diagnostics"]
 
+
+# ---------------------------------------------------------------------------
+# 代码审查（audit）回归测试：F-01 / F-02 / F-03 / F-10
+# ---------------------------------------------------------------------------
+
+def test_audit_f02_quartus_missing_fmax_and_standard_rows() -> None:
+    """代码审查 F-02（P0）：Quartus 门禁静默放行 + 标准报告行解析失败。
+
+    两个独立缺陷：
+
+    1. `min_fmax_mhz` 门禁写成 `... and fmax_mhz is not None and ...`，
+       于是「要求门禁但报告无 Fmax」时**整段跳过**返回 ok=True。与同文件
+       OpenLane 侧行为相反（那里 wns 缺失报 E060）。缺失证据不是通过。
+    2. 资源正则要求行尾是 `;` 或换行，匹配不上真实 Quartus 的主流行
+       `Logic utilization (in ALMs) : 1,234 / 41,910 ( 3 % )`。
+    """
+    print("coverage: F-02 Quartus missing-Fmax gate + standard used/total rows")
+    from fpga_toolbox.eda.vendor_qor import parse_quartus_qor
+
+    # 1) 要求 Fmax 门禁但报告没有 Fmax -> 必须失败
+    r = parse_quartus_qor(fit_summary_text="; ALMs needed ; 1,234 ;",
+                          min_fmax_mhz=500.0)
+    assert r["ok"] is False, (
+        f"requesting min_fmax_mhz with no Fmax in the report must fail closed, "
+        f"got {r}")
+    assert "E060" in {d["code"] for d in r["diagnostics"]}, r["diagnostics"]
+
+    # 2) 标准 used/total ( % ) 行必须能解析出**已用量**
+    r2 = parse_quartus_qor(
+        fit_summary_text=(
+            "Logic utilization (in ALMs) : 1,234 / 41,910 ( 3 % )\n"
+            "Total registers              : 5,678\n"
+            "Total pins                   : 42 / 484 ( 9 % )\n"))
+    res = r2["data"]["resources"]
+    assert r2["data"]["parsed"] is True, (
+        f"standard Quartus used/total rows must parse; got {res}")
+    assert res.get("logic_utilization_in_alms") == 1234, (
+        f"must take the USED value (1234), not the total (41910); got {res}")
+    # 注意 key 名经过 `_QR_RES_KEY_MAP` 归一（total_registers -> registers）
+    assert res.get("registers") == 5678, res
+    assert res.get("pins") == 42, (
+        f"must take USED (42) not total (484); got {res}")
+
+
+def test_audit_f03_constraint_lint_regressions() -> None:
+    """代码审查 F-03（P0）：constraint_lint 四处规则失效/误报。
+
+    * W112 是死代码（`"-datapath_only" in sw` 恒假，sw 已剥前导 `-`）
+    * `create_generated_clock -source [get_pins ...]` 误报 E102
+    * `always_ff @(posedge clk or negedge rst_n)` 把 rst_n 当时钟 -> 误报 W114
+    * `create_clock -name sys_clk [get_ports clk]` 的目标端口 clk 未计入已覆盖
+    """
+    print("coverage: F-03 constraint_lint W112/E102/W114 regressions")
+    import tempfile
+
+    from fpga_toolbox.constraint_lint import tool_lint_constraints
+
+    with tempfile.TemporaryDirectory() as td:
+        # W112：-datapath_only 缺时钟组声明 -> 必须告警
+        datapath = Path(td) / "dp.xdc"
+        datapath.write_text(
+            "create_clock -period 10 -name sys_clk [get_ports clk]\n"
+            "set_max_delay 5 -datapath_only -from [get_clocks sys_clk] "
+            "-to [get_clocks sys_clk]\n", encoding="utf-8")
+        r = tool_lint_constraints(str(datapath))
+        assert "W112" in {d["code"] for d in r["diagnostics"]}, (
+            f"W112 must fire for -datapath_only without clock groups; got "
+            f"{[(d['code'], d['message'][:60]) for d in r['diagnostics']]}")
+
+        # E102 误报：-source [get_pins ...] 不是时钟名
+        gen = Path(td) / "gen.xdc"
+        gen.write_text(
+            "create_clock -period 10 -name clk [get_ports clk]\n"
+            "create_generated_clock -name gen_clk -source [get_pins u_div/Q] "
+            "-divide_by 2 [get_pins u_div/q_out]\n", encoding="utf-8")
+        r2 = tool_lint_constraints(str(gen))
+        assert "E102" not in {d["code"] for d in r2["diagnostics"]}, (
+            f"[get_pins ...] must not be treated as a clock name: "
+            f"{[(d['code'], d['message'][:70]) for d in r2['diagnostics']]}")
+
+        # W114 误报：negedge rst_n 不是时钟；且 clk 已被 create_clock 覆盖
+        rtl = Path(td) / "dut.sv"
+        rtl.write_text(
+            "module dut(input logic clk, input logic rst_n, input logic d,\n"
+            "  output logic q);\n"
+            "  always_ff @(posedge clk or negedge rst_n)\n"
+            "    if (!rst_n) q <= 0; else q <= d;\n"
+            "endmodule\n", encoding="utf-8")
+        r3 = tool_lint_constraints(str(datapath), rtl_file=str(rtl))
+        w114 = [d for d in r3["diagnostics"] if d["code"] == "W114"]
+        assert not w114, (
+            f"negedge rst_n is an async RESET, not a clock, and `clk` IS covered "
+            f"by create_clock -name sys_clk [get_ports clk]; got {w114}")
+
+
+def test_audit_f10_openlane_scientific_notation() -> None:
+    """代码审查 F-10（P2）：OpenLane 文本回退不支持科学计数法 -> 放大 1000 倍。
+
+    `design__power__total = 1.5e-3` 被旧正则 `(-?[0-9.]+)` 截断成 `1.5`。
+    """
+    print("coverage: F-10 OpenLane scientific notation not truncated")
+    from fpga_toolbox.eda.vendor_qor import parse_openlane_qor
+
+    r = parse_openlane_qor(metrics_text="design__power__total = 1.5e-3")
+    got = r["data"]["metrics"].get("total_power_mw")
+    assert got == 0.0015, (
+        f"1.5e-3 must not be truncated to 1.5 (a 1000x error); got {got!r}")
+
+
+def test_audit_f01_vector_two_stage_sync_is_flagged() -> None:
+    """代码审查 F-01（P0）：**向量整体两级同步必须报 E093**。
+
+    初版的核心假设是错的：它认为「向量整体同步（`WIDTH N` + `D <向量名>`）
+    安全，只有拆成多个 `WIDTH 1` + `D <名> [i]` 才危险」。
+
+    实际上综合到 LUT/FF 或标准单元后，`WIDTH 8` 的 `$dff` 就是 **8 个独立
+    触发器**，位间偏斜与亚稳态窗口和"拆开写"完全一样。而
+
+        always_ff @(posedge clk_b) begin s1 <= cnt_a; s2 <= s1; end
+
+    恰恰是 Verilog 里**最常见的错误多 bit CDC 写法**，却被判成 risk=LOW。
+    """
+    print("coverage: F-01 vector-wide 2-stage CDC is flagged as unsafe")
+    if not shutil.which("yosys"):
+        print("  (skipped: yosys not installed)")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        rtl = Path(td) / "vbus.sv"
+        rtl.write_text(
+            "module vbus(input logic clk_a, clk_b, rst_n,\n"
+            "  input logic [7:0] din, output logic [7:0] dout);\n"
+            "  logic [7:0] cnt_a, s1, s2;\n"
+            "  always_ff @(posedge clk_a) cnt_a <= din;\n"
+            "  always_ff @(posedge clk_b) begin s1 <= cnt_a; s2 <= s1; end\n"
+            "  assign dout = s2;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("detect_cdc", {"rtl_file": str(rtl)})
+        d = r["data"]
+        assert d["multibit_bus_count"] == 1, (
+            f"a WIDTH>1 vector crossing is the most common CDC bug and must be "
+            f"flagged; got multibit={d['multibit_bus_count']}, "
+            f"crossings={[(c['dff'], c['risk']) for c in d['crossings']]}")
+        bus = d["multibit_bus_crossings"][0]
+        assert bus["bit_count"] == 8, bus
+        assert bus["safe"] is False and bus["risk"] == "HIGH", bus
+        assert bus["form"] == "vector", bus
+        assert "E093" in [x["code"] for x in r["diagnostics"]], r["diagnostics"]
+        # 单 bit 跨域不能被误报成总线（否则是另一种假阳性）
+        single = Path(td) / "sbit.sv"
+        single.write_text(
+            "module sbit(input logic clk_a, clk_b, input logic d, output logic q);\n"
+            "  logic a, s1, s2;\n"
+            "  always_ff @(posedge clk_a) a <= d;\n"
+            "  always_ff @(posedge clk_b) begin s1 <= a; s2 <= s1; end\n"
+            "  assign q = s2;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("detect_cdc", {"rtl_file": str(single)})
+        assert r2["data"]["multibit_bus_count"] == 0, (
+            f"a 1-bit synchronizer is NOT a bus; got "
+            f"{r2['data']['multibit_bus_crossings']}")
+
+
+def test_audit_f05_packaged_features_snapshot_in_sync() -> None:
+    """代码审查 F-05（P1）：包内 `_data/FEATURES.md` 快照必须与 docs 一致。
+
+    该快照是随 wheel 发布、被 `mcp_resources.diagnostic_codes()` 读取的
+    **诊断码事实源**。它曾长期停在 26 工具的旧版（67 码），而 docs 已到 86 码
+    —— MCP 客户端静默丢失 19 个错误码定义（E093/E094/E095/E100–E108 等）。
+
+    两件事都要锁：
+      1. 两份文件字节一致（防止再次漂移）
+      2. MCP 实际返回的码数 == docs 里的码数（端到端，而不只是文件比对）
+    """
+    print("coverage: F-05 packaged FEATURES.md snapshot stays in sync")
+    import re
+
+    from fpga_toolbox.mcp_resources import diagnostic_codes
+
+    doc = ROOT / "docs" / "FEATURES.md"
+    pkg = ROOT / "fpga_toolbox" / "_data" / "FEATURES.md"
+    assert pkg.is_file(), "the packaged snapshot must exist (wheels need it)"
+    assert pkg.read_text(encoding="utf-8") == doc.read_text(encoding="utf-8"), (
+        "fpga_toolbox/_data/FEATURES.md drifted from docs/FEATURES.md; "
+        "MCP clients would silently see a stale diagnostic-code table. "
+        "Copy docs/FEATURES.md over the snapshot.")
+    # 端到端：MCP 实际能返回的码数应覆盖 docs 里建表的码
+    doc_codes = set(re.findall(r"^\|\s*`([EW]\d{3})`", doc.read_text(encoding="utf-8"),
+                               re.MULTILINE))
+    mcp_codes = {c["code"] for c in diagnostic_codes()}
+    missing = sorted(doc_codes - mcp_codes)
+    assert not missing, (
+        f"MCP diagnostic_codes() is missing {len(missing)} code(s) documented in "
+        f"docs/FEATURES.md: {missing[:12]}")
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -2128,6 +2335,11 @@ def main() -> int:
     test_cdc_multibit_helpers_without_yosys()
     test_cdc_reset_crossing_helpers_without_yosys()
     test_detect_cdc_reset_crossing_end_to_end()
+    test_audit_f02_quartus_missing_fmax_and_standard_rows()
+    test_audit_f03_constraint_lint_regressions()
+    test_audit_f10_openlane_scientific_notation()
+    test_audit_f01_vector_two_stage_sync_is_flagged()
+    test_audit_f05_packaged_features_snapshot_in_sync()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 

@@ -151,22 +151,36 @@ def _parse_coverage_text(text: str) -> Dict[str, Dict[str, int]]:
 
 
 def _parse_coverage_dat(path: Path) -> Dict[str, Dict[str, int]]:
-    """Convert a binary ``coverage.dat`` via ``verilator_coverage`` and parse."""
+    """Convert a binary ``coverage.dat`` via ``verilator_coverage`` and parse.
+
+    **代码审查 F-08（P1）**：旧实现把中间文件写成 ``path.with_suffix(".txt")``
+    —— 也就是**源文件同目录**。两个后果：
+
+    * 只读目录（CI 检出、容器挂载）下写入失败 -> 静默返回 ``{}``，
+      覆盖率门禁看起来"没有数据"而不是"解析失败"，排查方向被带偏；
+    * 覆盖同目录里已存在的无关 ``coverage.txt``。
+
+    同文件的 ``extract_covered_lines()`` 早就改用 ``TemporaryDirectory``
+    规避了这个问题，这里漏改。现在统一。
+    """
     verilator_coverage = shutil.which("verilator_coverage")
     if not verilator_coverage:
         return {}
-    txt = path.with_suffix(".txt")
     import subprocess
-    try:
-        # 结果不使用，但 run 本身有副作用（生成 txt 供下面读取）。
-        subprocess.run(
-            [verilator_coverage, "--write", str(txt), str(path)],
-            capture_output=True, text=True, timeout=60, check=False,
-        )
-    except Exception:
-        return {}
-    if txt.is_file():
-        return _parse_coverage_text(txt.read_text(encoding="utf-8", errors="replace"))
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="fpga_cov_") as _td:
+        txt = Path(_td) / (path.stem + ".txt")
+        try:
+            # 结果不使用，但 run 本身有副作用（生成 txt 供下面读取）。
+            subprocess.run(
+                [verilator_coverage, "--write", str(txt), str(path)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+        except Exception:
+            return {}
+        if txt.is_file():
+            return _parse_coverage_text(
+                txt.read_text(encoding="utf-8", errors="replace"))
     return {}
 
 

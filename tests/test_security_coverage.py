@@ -1475,6 +1475,77 @@ def test_lock_pid_probe_helpers_are_covered_without_subprocess() -> None:
         assert _read_lock_pid(lock) is None
 
 
+
+def test_audit_f04_ssh_option_injection_rejected() -> None:
+    """代码审查 F-04（P0）：SSH/scp 选项注入必须被拒绝。
+
+    漏洞：`host="-Fevil.cfg"` 只含白名单字符，能通过校验；生成的
+    `ssh ... $HOST` 缺 `--` 终止符，OpenSSH 会把 `-F` 当成命令行选项，
+    加载攻击者指定的配置文件（其中 `ProxyCommand` 可执行任意命令）。
+    `local_script_name="-Sfoo.sh"` 同理劫持 scp 控制 socket。
+
+    同时 `tag="a..b"` 的拒绝逻辑 `".." in tag.split(".")` 是**恒假死代码**
+    —— 按 `.` 切分后的元素不可能含 `..`。
+    """
+    print("coverage: F-04 SSH option injection rejected")
+    from fpga_toolbox.registry import call_tool
+
+    bad_cases = [
+        ({"host": "-Fevil.cfg", "tag": "t", "local_script_name": "run.sh"},
+         "host starting with - would be parsed as an ssh option"),
+        ({"host": "h", "tag": "t", "local_script_name": "-Sfoo.sh"},
+         "script name starting with - would be parsed as an scp option"),
+    ]
+    for kwargs, why in bad_cases:
+        r = call_tool("generate_remote_run_script", kwargs)
+        assert r["ok"] is False, f"injection accepted ({why}): {kwargs}"
+
+    # 合法输入必须仍然可用，且生成的 ssh/scp 带 `--` 终止符
+    ok = call_tool("generate_remote_run_script",
+                   {"host": "myserver", "tag": "t1", "local_script_name": "run.sh"})
+    assert ok["ok"] is True, ok
+    script = (ok.get("data") or {}).get("script", "")
+    assert "ssh -- $HOST" in script, (
+        f"ssh must use a `--` option terminator as defence in depth; got:\n{script[:400]}")
+    assert "scp -- " in script, "scp must use a `--` option terminator"
+    # 不得**无条件**启用已弃用的 SHA-1 算法。`+ssh-rsa` 只允许出现在
+    # 「用户显式设置 FPGA_TOOLBOX_ALLOW_SSH_RSA=1」的条件分支里。
+    # 判据：默认的 `SSH_CMD="ssh -- $HOST"` 那行不能含 ssh-rsa。
+    _default_lines = [ln for ln in script.splitlines()
+                      if ln.startswith("SSH_CMD=") and "if " not in ln]
+    assert _default_lines, f"no default SSH_CMD line found:\n{script[:500]}"
+    assert all("+ssh-rsa" not in ln for ln in _default_lines), (
+        f"the DEFAULT ssh command must not re-enable ssh-rsa (only an opt-in "
+        f"branch may): {_default_lines}")
+    # 但必须提供 opt-in 逃生舱（老服务器仍需 SHA-1）
+    assert "FPGA_TOOLBOX_ALLOW_SSH_RSA" in script, (
+        "an opt-in escape hatch for legacy servers must be documented in the script")
+
+
+def test_audit_f07_nan_infinity_cannot_bypass_gates() -> None:
+    """代码审查 F-07（P1）：NaN/Inf 数值参数必须被拒绝。
+
+    Python 里 `actual < float("nan")` **恒为 False**，所以任何
+    `if actual < min_xxx` 形式的门禁比较在阈值是 NaN 时都恒假 ->
+    **静默通过**。实测 `min_fmax_mhz=NaN` 让 parse_quartus_qor 返回 ok=True。
+    `inf` 则相反（恒真），会让门禁永远失败。
+
+    修法必须落在**参数类型校验层**（对所有 number 参数生效），不能只在
+    「schema 声明了 minimum/maximum」的分支里做 —— min_fmax_mhz 没有声明边界。
+    """
+    print("coverage: F-07 NaN/Infinity rejected at parameter boundary")
+    from fpga_toolbox.registry import call_tool
+
+    payload = {"fit_summary_text": "; Slow 1100mV 100C Model Fmax ; 123.45 MHz ;"}
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        r = call_tool("parse_quartus_qor", {**payload, "min_fmax_mhz": bad})
+        assert r["ok"] is False, (
+            f"numeric gate bypassed with {bad!r}: {r}")
+        assert "finite" in (r.get("error") or "").lower(), r.get("error")
+    # 正常数值仍必须工作
+    okr = call_tool("parse_quartus_qor", {**payload, "min_fmax_mhz": 100.0})
+    assert okr["ok"] is True, okr
+
 def main() -> int:
     # 注：这里曾按平台跳过所有驱动 run_mutation 的用例，理由是
     # 「Windows 上 subprocess.run 会抛 KeyboardInterrupt」。那个结论是**错的**：
@@ -1503,6 +1574,8 @@ def main() -> int:
     test_detect_cdc_sees_crossings_through_combinational_logic()
     test_visual_report_escapes_mutation_and_pcie_fields()
     test_eda_env_rejects_tmp_symlink_outside_tmp()
+    test_audit_f04_ssh_option_injection_rejected()
+    test_audit_f07_nan_infinity_cannot_bypass_gates()
     print("ALL test_security_coverage.py TESTS PASSED")
     return 0
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from typing import Any, Callable, Dict, List, Optional
 
 from .constraint_lint import tool_lint_constraints
@@ -504,6 +505,25 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
         if expected is None:
             continue
         val = params[pname]
+        # **代码审查 F-07（P1）**：数值类型统一拒绝 NaN/Infinity。
+        # 这必须放在**类型校验**这一层（对所有 number 参数生效），不能只在
+        # 「schema 声明了 minimum/maximum」的分支里做 —— 实测 min_fmax_mhz
+        # 没有声明边界，走不到那里，NaN 依然绕过门禁。
+        # 危害：Python 里 `actual < float("nan")` 恒为 False，所以任何
+        # `x < NaN` 形式的门禁比较都恒假 -> 静默通过；`inf` 则恒真。
+        if ptype == "number" and isinstance(val, float) and not math.isfinite(val):
+            # 与同函数内其他校验一致：返回结构化 err_result，而不是抛裸异常
+            # （抛异常会让 MCP/CLI 调用方拿到 Python 堆栈而非统一信封）
+            return err_result(
+                tool_name,
+                f"Invalid value for parameter '{pname}' of tool '{tool_name}': "
+                f"expected a finite number, got {val!r}. NaN/Infinity silently "
+                f"bypass or invert every numeric gate (comparisons against NaN "
+                f"are always False).",
+                diagnostics=[{"severity": "ERROR", "code": "E010",
+                              "path": f"params.{pname}",
+                              "message": f"{pname} must be finite, got {val!r}"}],
+            )
         if val is None:
             continue  # Optional：显式 None 交给函数处理
         # bool 是 int 子类：integer 参数不接受 True/False
@@ -595,6 +615,14 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
         val = params[pname]
         num: Optional[float] = None
         if isinstance(val, (int, float)) and not isinstance(val, bool):
+            # **代码审查 F-07（P1）**：NaN/Inf 必须拒绝。Python 里
+            # `actual < float("nan")` 恒为 False，所以 `min_fmax_mhz=NaN`
+            # 能**静默绕过所有数值门禁**（实测 parse_quartus_qor 返回 ok=True）。
+            # Inf 同理（`actual < inf` 恒真，会让门禁永远失败而非按预期工作）。
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(
+                    f"parameter {pname!r} must be a finite number, got {val!r}. "
+                    "NaN/Infinity silently bypass or invert every numeric gate.")
             num = float(val)
         elif isinstance(val, str):
             try:

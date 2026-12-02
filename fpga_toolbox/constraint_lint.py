@@ -79,14 +79,20 @@ def _strip_comments(text: str) -> str:
         depth = 0
         in_str = False
         cut = len(line)
-        for i, ch in enumerate(line):
+        # **代码审查 F-03（P0）**：旧实现在反斜杠处 `continue` 后，下一轮循环
+        # 会**重新检查被转义的字符** —— `\"` 里的 `"` 仍会被当成字符串边界，
+        # `\#` 里的 `#` 仍会被当成注释起点。必须跳过下一个字符。
+        # 用 while 循环显式推进索引。
+        i = 0
+        while i < len(line):
+            ch = line[i]
             if ch == "\\" and i + 1 < len(line):
+                i += 2          # 跳过被转义的字符
                 continue
             if in_str:
                 if ch == '"':
                     in_str = False
-                continue
-            if ch == '"':
+            elif ch == '"':
                 in_str = True
             elif ch == "{":
                 depth += 1
@@ -95,6 +101,7 @@ def _strip_comments(text: str) -> str:
             elif ch == "#" and depth == 0:
                 cut = i
                 break
+            i += 1
         out.append(line[:cut])
     return "\n".join(out)
 
@@ -169,7 +176,13 @@ def _rtl_clock_names(rtl_file: Path) -> Set[str]:
     except OSError:
         return set()
     names: Set[str] = set()
-    for m in re.finditer(r"\b(?:posedge|negedge)\s+([A-Za-z_][A-Za-z0-9_]*)", text):
+    # **代码审查 F-03（P0）**：旧实现把 `always_ff @(posedge clk or negedge rst_n)`
+    # 里的 `rst_n` 也当成时钟端口（因为它出现在 negedge 后面）—— 这是标准 RTL
+    # 写法，于是带异步复位的设计全部误报 `W114: clock port(s) ['clk','rst_n']`。
+    # 判据：只有出现在 **posedge** 后面的才是时钟；negedge 通常是异步复位。
+    # （negedge 也可能是时钟下降沿，但那种情况会同时有 posedge 或显式 clk 命名，
+    #  下面的命名启发式能补上。）
+    for m in re.finditer(r"\bposedge\s+([A-Za-z_][A-Za-z0-9_]*)", text):
         names.add(m.group(1))
     # 也认 `input logic clk` / `input wire aclk` 这类显式声明
     ports = _rtl_port_names(rtl_file) or set()
@@ -178,6 +191,14 @@ def _rtl_clock_names(rtl_file: Path) -> Set[str]:
         if (low.startswith(("clk", "clock")) or low.endswith(("clk", "clock"))
                 or low in {"clk", "aclk", "pclk", "sclk", "hclk", "fclk"}):
             names.add(p)
+    # 再排除看起来像复位的（`rst*` / `*_n` / `reset*`），双保险：
+    # 万一 RTL 里写成 `negedge` 之外的形态混进了时钟集合。
+    names = {n for n in names
+             if not re.match(r"^(?:.*_)?(?:rst|reset|arst|nrst|por)(?:_|$)", n.lower())
+             and not n.lower().endswith(("_n", "_b"))}
+    # 只保留**真实端口**：内部信号不该让 W114 报"时钟端口未被约束"
+    if ports:
+        names &= ports
     return names
 
 
@@ -265,6 +286,13 @@ def scan_constraint_file(
             for t in targets:
                 created_objects[t] = created_objects.get(t, 0) + 1
             stats["created_clocks"].append(clk_name)
+            # 记录**目标端口**：W114 问的是「RTL 的时钟端口有没有被约束」，
+            # 而不是「有没有一个同时钟名的 -name」。标准写法
+            #   create_clock -period 10 -name sys_clk [get_ports clk]
+            # 里时钟名是 sys_clk、端口是 clk，只看 created_clocks 会误判 clk 未覆盖
+            # （代码审查 F-03，实测 `W114: clock port(s) ['clk']`）。
+            stats.setdefault("clock_target_ports", [])
+            stats["clock_target_ports"].extend(targets)
 
         elif name == "create_generated_clock":
             if "-source" not in cmd:
@@ -278,9 +306,13 @@ def scan_constraint_file(
                 created[clk_name] = {"period": None, "generated": True}
                 stats["created_clocks"].append(clk_name)
             src = _switch_value(cmd, "source")
-            if src:
+            # **代码审查 F-03（P0）**：`-source` 的值常写成 `[get_pins u/Q]`，
+            # `_switch_value` 只看第一个 token，于是把字面量 `[get_pins` 塞进
+            # referenced -> 误报 `E102: references clock '[get_pins'`（实测复现）。
+            # 过滤所有以 `[` 开头的值（那是 Tcl 命令，不是时钟名）。
+            if src and not src.strip().startswith("["):
                 referenced.append((src.strip("{}"), 0, cmd))
-            # -source 也可能写成 `[get_pins clk]`
+            # `[get_clocks ...]` 展开的对象是时钟名；get_pins/get_ports 不是
             for obj in _objects_of(cmd, "clock"):
                 referenced.append((obj, 0, cmd))
 
@@ -302,7 +334,10 @@ def scan_constraint_file(
                                 f"not associated with any clock and has no effect."),
                 })
 
-        if "-datapath_only" in sw:
+        # **代码审查 F-03（P0）**：`_all_switches()` 返回的是**去掉前导 `-`**
+        # 的开关名，旧代码写成 `if "-datapath_only" in sw` 恒为假 -> W112 是死代码
+        # （实测带 `-datapath_only` 的 XDC 零告警）。
+        if "datapath_only" in sw:
             datapath_only_cmds.append(cmd)
 
         # 所有命令里出现过的 -clock / -source 都要登记，稍后对账
@@ -483,9 +518,13 @@ def tool_lint_constraints(
     # 避免纯文本模式下瞎猜。
     if rtl_clocks:
         all_created = [c for s in per_file for c in s.get("created_clocks", [])]
+        # `create_clock` 的**目标端口**也算已覆盖（见上方 stats 注释）
+        all_targets = [c for s in per_file
+                       for c in (s.get("clock_target_ports") or [])]
+        _referenced = set(sum([s.get("referenced_clocks", []) for s in per_file], []))
         uncovered = sorted(c for c in rtl_clocks
-                           if c not in all_created and c not in set(sum(
-                               [s.get("referenced_clocks", []) for s in per_file], [])))
+                           if c not in all_created and c not in all_targets
+                           and c not in _referenced)
         if uncovered:
             findings.append({
                 "severity": "WARNING", "code": "W114",

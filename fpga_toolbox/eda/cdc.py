@@ -13,13 +13,16 @@
 ``ok=True``。但它语义上并不安全：各位在同一个目标沿由各自触发器采样，源向量
 在传输中变化时可能锁到**从未存在过**的中间值。
 
-静态判定依据（RTLIL 里的唯一区别）：
+静态判定依据：**跨时钟域且位宽 > 1 的触发器一律不安全**（E093）。
 
-* 向量整体同步（安全）：``WIDTH N`` + ``D <向量名>``
-* 逐 bit 同步（危险）：多个 ``WIDTH 1`` + ``D <向量名> [i]``
+> 关键：向量整体写成一个 ``WIDTH 8`` 的触发器，与拆成 8 个 ``WIDTH 1``，
+> 在综合后是**同样的 8 个独立 FF**，位间偏斜行为一致。所以不能因为
+> 「位没被拆开写」就判定安全 —— 这是本工具初版的错误假设，由代码审查 F-01 修正。
 
-**未实现**：复位同步器识别 —— 当前不区分复位路径的跨域。使用本工具时不要把
-「crossing_count 正常」读成「CDC 全部安全」。
+**另**：异步复位跨域见 ``E094``/``W116``（复位是独立于 D 通路的第二条路径）。
+
+使用本工具时不要把「crossing_count 正常」读成「CDC 全部安全」：
+格雷码向量仍会被误报（静态分析无法识别编码性质）。
 """
 
 from __future__ import annotations
@@ -252,65 +255,133 @@ def _analyze_multibit_bus(
     domain: Dict[str, str],
     crossings: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """识别「同一源向量的多个 bit 被逐 bit 并行同步」的危险形态（P2-3）。
+    """识别跨时钟域的**多 bit 向量**（P2-3 / F-01）。
 
-    算法：按 ``(源向量名, 目标时钟)`` 分组所有``width==1`` 且 D 带位选的跨域
-    采样；若同一源向量有 **>=2 个不同 bit** 被同步到同一目标时钟域，则该总线
-    是逐 bit 同步 —— 无论同步链深度多少都标为不安全。
+    ## 关键修正（代码审查 F-01，P0）
 
-    为什么 >=2 而不是 >=1：单个 bit 的跨域采样就是正常的单 bit 同步器，
-    不是总线问题。>=2 个 bit 来自同一源向量才构成「多 bit 总线被拆散同步」。
+    **初版的核心假设是错的**。它认为「向量整体同步（``WIDTH N`` + ``D <向量名>``）
+    是安全的，只有被拆成多个 ``WIDTH 1`` + ``D <向量名> [i]`` 才危险」。
+    这个假设在数字电路上不成立：
 
-    返回每个被识别总线的描述，含 ``bits``（哪些 bit 被同步）、``dest_clk``、
-    ``source_vector``、``sync_chain_depth``、以及为什么不安全的说明。
+    ```verilog
+    always_ff @(posedge clk_b) begin
+      s1 <= cnt_a;    // 8 位向量整体打一拍
+      s2 <= s1;       // 再打一拍
+    end
+    ```
+
+    这段是 **Verilog 里最常见的错误多 bit CDC 写法**。Yosys 会把它综合成**单个**
+    ``WIDTH 8`` 的 ``$dff``，但落地到 FPGA 的 LUT/FF 或 ASIC 标准单元时，
+    仍然是 **8 个独立的触发器**：位间布线偏斜与亚稳态窗口行为，与"拆成 8 个
+    ``WIDTH 1``"**完全一样**。源向量多位同时翻转时（二进制计数器从 0x0F 到 0x10），
+    接收端依然会锁存从未存在过的中间值。
+
+    所以正确判据不是「位有没有被拆开写」，而是：
+
+    > **凡跨时钟域且位宽 > 1 的触发器，默认都不安全**，
+    > 除非显式证明是格雷码/握手/异步 FIFO（静态分析做不到，因此一律告警）。
+
+    ## 现在的口径
+
+    对每个跨域 crossing，取该 DFF 的 ``WIDTH``：
+
+    * ``WIDTH == 1``  -> 单 bit，由 E092（同步链深度）判断，不算总线问题
+    * ``WIDTH > 1``   -> **多 bit 总线**，一律 ``E093``，无论是否带位选、无论
+      同步链多深
+
+    返回每个总线：``source_vector``、``dest_clk``、``bit_count``（该 DFF 的位宽
+    或涉及的位数）、``sync_chain_depth``、``safe=False``。
+
+    已知边界（诚实声明）：无法识别格雷码。格雷码编码的向量跨域在物理上是安全的
+    （每次只有 1 bit 变化），但静态分析看不出编码性质，因此**仍会告警**。
+    这是刻意的保守取舍：漏报比误报危险，且告警文本会说明如何豁免。
     """
-    # (source_vector, dest_clk) -> [bit indices]
-    groups: Dict[tuple, List[int]] = {}
-    q_to_bit: Dict[tuple, str] = {}
+    buses: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    # ---- 形态 1：同一个源向量的多个 bit 被拆成各自的 WIDTH 1 触发器 ----
+    # （本工具初版只覆盖这一种，代码审查 F-01 指出还有形态 2。）
+    # 按 (源向量, 目标时钟) 分组，>=2 个不同 bit 才算总线。
+    bit_groups: Dict[tuple, List[int]] = {}
     for c in crossings:
         q = c.get("dff", "")
-        info = ff_widths.get(q)
-        if not info or info.get("d_bit") is None:
+        info = ff_widths.get(q) or {}
+        if int(info.get("width", 1) or 1) != 1:
+            continue
+        d_bit = info.get("d_bit")
+        if d_bit is None:
             continue
         src = info.get("d") or c.get("source_reg") or ""
         dest = c.get("dest_clk") or ""
         if not src or not dest:
             continue
-        key = (src, dest)
-        groups.setdefault(key, []).append(int(info["d_bit"]))
-        q_to_bit[key] = q
-
-    buses: List[Dict[str, Any]] = []
-    for (src_vec, dest_clk), bits in sorted(groups.items()):
+        bit_groups.setdefault((src, dest), []).append(int(d_bit))
+    for (src_vec, dest_clk), bits in sorted(bit_groups.items()):
         uniq = sorted(set(bits))
         if len(uniq) < 2:
-            continue
-        # 该总线的同步链深度取所有 bit 中的最小值（最坏情况）
+            continue        # 单个 bit 是正常同步器，不是总线问题
         depths = [c.get("sync_chain_depth", 0) for c in crossings
-                  if (ff_widths.get(c.get("dff", "")) or {}).get("d")
-                  == src_vec and c.get("dest_clk") == dest_clk]
-        depth = min(depths) if depths else 0
+                  if (ff_widths.get(c.get("dff", "")) or {}).get("d") == src_vec
+                  and c.get("dest_clk") == dest_clk]
         src_clks = {c.get("source_clk") for c in crossings
-                    if (ff_widths.get(c.get("dff", "")) or {}).get("d")
-                    == src_vec and c.get("dest_clk") == dest_clk}
+                    if (ff_widths.get(c.get("dff", "")) or {}).get("d") == src_vec
+                    and c.get("dest_clk") == dest_clk}
+        seen.add((src_vec, dest_clk, "bits"))
         buses.append({
             "source_vector": src_vec,
             "dest_clk": dest_clk,
             "source_clk": sorted(x for x in src_clks if x)[0] if src_clks else "",
             "bits_synchronized": uniq,
             "bit_count": len(uniq),
-            "sync_chain_depth": depth,
+            "sync_chain_depth": min(depths) if depths else 0,
+            "dff": "",
+            "form": "split_bits",
             "safe": False,
             "risk": "HIGH",
             "note": (
-                f"{len(uniq)} bit(s) of vector {src_vec!r} are synchronized into "
-                f"clock domain {dest_clk!r} as independent single-bit flops. This is "
-                f"structurally identical to a 2-stage synchronizer, so a plain "
-                f"per-flop CDC check reports it as safe -- but it is NOT: each bit "
-                f"is captured on its own flop, so if the source vector changes while "
-                f"the bits are being sampled, the destination can latch a value that "
-                f"never existed. Use a handshake, a FIFO, or gray-code encoding "
-                f"for multi-bit crossings."),
+                f"{len(uniq)} bit(s) of vector {src_vec!r} are split into separate "
+                f"single-bit flops crossing into {dest_clk!r}. Each bit is captured "
+                f"on its own flop, so if the source changes while the bits are "
+                f"sampled the destination can latch a value that never existed. "
+                f"Use a handshake, an async FIFO, or gray-code encoding."),
+        })
+
+    # ---- 形态 2：向量整体作为一个 WIDTH > 1 的触发器跨域（F-01）----
+    for c in crossings:
+        q = c.get("dff", "")
+        info = ff_widths.get(q) or {}
+        width = int(info.get("width", 1) or 1)
+        src = info.get("d") or c.get("source_reg") or ""
+        dest = c.get("dest_clk") or ""
+        if not src or not dest or width <= 1:
+            continue
+        key = (src, dest, width)
+        if key in seen:
+            continue
+        seen.add(key)
+        buses.append({
+            "source_vector": src,
+            "dest_clk": dest,
+            "source_clk": c.get("source_clk") or "",
+            "bit_count": width,
+            "bits_synchronized": list(range(width)),
+            "sync_chain_depth": c.get("sync_chain_depth", 0),
+            "dff": q,
+            "form": "vector",
+            "safe": False,
+            "risk": "HIGH",
+            "note": (
+                f"{width}-bit vector {src!r} crosses into clock domain {dest!r} as "
+                f"a wide flop (WIDTH {width}). Even when written as a single "
+                f"`s1 <= src; s2 <= s1;` pair, synthesis maps this to {width} "
+                f"INDEPENDENT flops with per-bit routing skew -- exactly like "
+                f"bit-by-bit synchronizers. If two or more bits change at once the "
+                f"destination can latch a value that never existed (e.g. a binary "
+                f"counter wrapping 0x0F -> 0x10). Use a handshake, an async FIFO, or "
+                f"gray-code encoding for multi-bit crossings. (Gray code is safe in "
+                f"practice but cannot be recognised statically, so it is still "
+                f"flagged -- document an exemption if the vector is provably "
+                f"gray-coded.)"),
         })
     return buses
 

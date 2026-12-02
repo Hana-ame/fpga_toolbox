@@ -1,6 +1,6 @@
 # fpga_toolbox 功能手册
 
-面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。26 个原子工具，统一信封、
+面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。29 个原子工具，统一信封、
 统一错误码、可直接从 MCP / CLI / Python 三处调用。
 
 ---
@@ -35,7 +35,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
-                    │  26 个原子工具（纯函数）      │
+                    │  29 个原子工具（纯函数）      │
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，26 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，29 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -717,6 +717,10 @@ python3 -m fpga_toolbox audit_harness
 | `W063` | `parse_dc_pt_qor` | QoR 报告非空但未解析出任何时序/面积指标（格式可能不匹配；返回 ok=False，timing_clean 为 None 表示未知而非「时序脏」） |
 | `W064` | `run_formal` | 有界模型检查通过，但结论**只覆盖最初 `depth` 个周期**，不是完整时序证明。`run_formal` 用 `sat -seq <depth> -set-init-zero -prove-asserts` 展开设计：缺 `-seq` 时任何含寄存器的断言都会失败在 `Failed to import cell $dff to SAT database`（时序设计事实上完全无效）；缺 `-set-init-zero` 时寄存器初值被当作任意值，等于从不可达状态检查，会**假失败**（实测真不变量「计数器 0→3 循环、永不超过 3」被误报 FAIL）。但展开深度有限：实测 8 位自增计数器上的 `assert cnt != 200`（第 201 拍才翻转）在 `depth=10` 与 `depth=50` 下都报 SUCCESS（漏报），`depth=210` 才抓到，故通过时必须提示这不是全时序证明 |
 | `E092` | `detect_cdc`：检测到**未同步**的跨时钟域采样（`sync_chain_depth == 1`，即目标时钟域只打了一拍就使用）。已沿同域下游寄存器回溯同步链深度：`depth>=2` 视为两级同步器形态（`synchronized=True, risk=LOW`）不告警；本码仅对单级跨域采样告警，提示人工确认是否需要加同步器。判定**会穿透组合逻辑**：跨域信号经 `$mux` / `$and` / `$or` 等纯组合单元中转时，仍会回溯到真正的跨域源寄存器并归属到它 —— 旧实现只在 FF 的 `\D` 恰好等于另一寄存器的 `\Q` 时才判跨域，中间隔一层组合逻辑就整条消失（实测 `wire muxed = sel ? src_q : 1'b0`、`s1 <= src_q & en`、`s1 <= src_q \| x` 三种写法全部得到 `crossing_count=0`，即「无 CDC 风险」的假阴性，而组合毛刺进另一时钟域正是 CDC 最危险的形态）。另需注意 Yosys 自动生成线名形如 `$0\s1[0:0]`，其 `\s` 在正则里是空白类，解析 `connect \D` 时必须用 `(\S+)` 而非 `\\(\S+)`，否则同样漏检 |
+| `E093` | `detect_cdc`：**多 bit 总线被逐 bit 并行同步**。同一源向量的多个 bit 各自由独立触发器同步到目标域 —— 结构上与安全的两级同步器**完全一样**（`synchronized=True`、`unsynchronized_count=0`，故 `E092` 不会报），但语义不安全：各位在同一目标沿由各自触发器采样，源向量在传输中变化时接收端可能锁到**从未存在过**的中间值（典型：二进制计数器回绕）。静态判定依据是 RTLIL 里的 `WIDTH`/位选：向量整体同步为 `WIDTH N` + `D <向量名>`，逐 bit 同步为多个 `WIDTH 1` + `D <向量名> [i]`。修法：握手 / 异步 FIFO / 格雷码 |
+| `E094` | `detect_cdc`：**异步复位跨时钟域**（复位由另一时钟域的寄存器驱动，却直接作用于本域触发器的 `ARST`/`RST`/`SET` 端）。D 通路可能完全正常，故 `E092`/`E093` 都看不见它。复位撤销相对目标时钟异步 -> 触发器可能在不同拍退出复位并进入亚稳态。修法：在目标域加两级复位同步器 |
+| `W116` | `detect_cdc`：异步复位未经本域同步（多为**直接来自输入端口**的电源/按键复位）。这是标准 `async assert / sync deassert` 写法本身正常，但若该端口实际由**另一时钟域**驱动，撤销就是异步的，必须先同步 |
+| `E095` | 波形格式无法处理：输入是二进制格式（FST/LXT2/WLF）且**找不到** `fst2vcd` 转换器，或转换器执行失败。设 `FPGA_TOOLBOX_FST2VCD=/path/to/fst2vcd` 可启用透明转换；FST 是 Verilator `--trace-fst` 的推荐格式 |
 | `E082` | `aggregate_seed_medians`：`runs` 为空列表。对 0 个 run 求种子中位数不构成结论，返回 ok=False（避免把「没有运行数据」当成「聚合成功」） |
 | `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
 | `E061` | `parse_vivado_qor` | 时序门禁失败：`require_timing_clean=true` 但 WNS<0 或有 failing endpoints；fail-closed |
@@ -740,6 +744,42 @@ python3 -m fpga_toolbox audit_harness
 | `E090` | 覆盖率报告无法解析（不是 `# SystemC::Coverage` 报告且 `verilator_coverage` 不可用）；fail-closed，绝不隐式通过 |
 | `E091` | 覆盖率门禁失败：line/toggle/branch 覆盖率低于配置下限（`min_line`/`min_toggle`/`min_branch`） |
 
+### `parse_quartus_qor` / `parse_openlane_qor` 专用（厂商与开源 QoR 失败面）
+
+这两个工具的重点**不是解析数字，是识别失败的构建**。Quartus 在 fit 失败时、
+OpenLane 在 DRC/LVS 失败时，都会写出一份字段齐全的报告；只看「能解析出资源」
+会把失败的构建当成成功。
+
+| 码 | 含义 |
+|---|---|
+| `E106` | Quartus Fitter 报错/失败（`Error (N)`、`Fitter failed`）；fit_summary 仍完整，资源数字不可当作成功证据 |
+| `E107` | OpenLane 流程失败：`flow_errors > 0` 或 `lvs_errors > 0`（版图与网表不一致） |
+| `E108` | OpenLane DRC 不干净，或在 `--require-drc-clean` 下找不到 DRC 字段（缺失证据 ≠ 通过） |
+
+`E060`（Fmax/WNS 低于门限）/ `E061`（时序不干净）与 Vivado 侧共用语义。
+
+### `lint_constraints` 专用（XDC/SDC 约束防静默通过）
+
+约束文件是「静默通过」重灾区：端口名拼错时 Vivado/DC 只报
+`WARNING: No ports matched` 然后**继续跑完**，时序报告里所有路径
+unconstrained、WNS/TNS 全为 0，看起来完美。本工具只查**语法合法但语义空转**
+的写法：
+
+| 码 | 含义 |
+|---|---|
+| `E100` | `create_clock` 指向 RTL 顶层不存在的端口（给 `--rtl-file` 时启用；附最接近候选名） |
+| `E101` | `create_clock` 缺 `-period`，或 `-period` 非正数（该时钟被忽略） |
+| `E102` | `-clock`/`-source`/`[get_clocks]` 引用从未 `create_clock` 的时钟（约束被静默丢弃） |
+| `E103` | 同一对象被多次 `create_clock`（后者静默覆盖前者） |
+| `E104` | `create_generated_clock` 缺 `-source`（无法推导，通常被忽略） |
+| `E105` | **整个被扫描集合**无任何 `create_clock`；全部路径 unconstrained —— fail-closed |
+| `W110` | 单个文件内无 `create_clock`（把一个设计拆到多个 xdc 是合法写法，故仅 warning） |
+| `W111` | `set_false_path` 两端都用 `all_clocks`/`all_registers`（几乎放过整个设计） |
+| `W112` | `set_max_delay -datapath_only` 掩码 CDC 却没有任何时钟组/false path 声明 |
+| `W113` | 目录模式下没找到任何约束文件（「没检查」≠「检查通过」） |
+| `W114` | RTL 里的时钟端口未被任何 `create_clock` 覆盖 |
+| `W115` | `set_input_delay`/`set_output_delay` 缺 `-clock`（延迟不挂任何时钟域，无效） |
+
 ### `parse_yosys_lint` 专用（综合侧 Lint 门禁）
 
 | 码 | 含义 |
@@ -750,6 +790,21 @@ python3 -m fpga_toolbox audit_harness
 | `E072` | Yosys 前端非零退出（语法/结构错误，没综合成）—— 不能算「综合干净」通过 |
 | `E080` | `run_formal`：断言被证伪（Yosys 日志 `model found: FAIL`）。**注意 Yosys 此时退出码仍为 0**，所以必须从日志判定，不能看 returncode |
 | `E081` | `run_formal`：无法判定证明结果（日志既无 SUCCESS 也无 FAIL），或 RTL 里**没有任何 assert**（Yosys 对零断言也打印 SUCCESS = 空洞真）。验证了 0 条性质不是通过 |
+
+**反例闭环（P1-1）**：断言被证伪时，`run_formal` 用 `sat -dump_vcd` 导出 SAT
+模型并解析成 `data.counterexample`：
+
+| 字段 | 含义 |
+|---|---|
+| `violation_time` | assert 首次求值为假的那一拍（`EN=1` 且 `CHECK=0`） |
+| `snapshot_time` | 违规拍的**前一拍** —— 时钟沿断言采样沿之前的值，取违规拍本身会看到更新后的值 |
+| `snapshot` | 该拍的全体寄存器取值，向量附 `decimal` |
+| `asserts` | 每条断言的 `$formal$<file>:<line>$<col>` 名与首个违规时刻 |
+| `trace` | 翻转过（非常量）的信号时间线，常量信号已过滤 |
+
+实现细节（含踩过的坑）：`-dump_vcd` 必须配 `-show-all`，否则 VCD 里只有 `#0`
+和 `#1` 两拍、时间线被截断。信号极性是 `CHECK=1 表示断言成立`（0 才违规），
+最初按相反理解写，把每个通过的拍都报成违规。
 
 ---
 
@@ -800,7 +855,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 26 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 29 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

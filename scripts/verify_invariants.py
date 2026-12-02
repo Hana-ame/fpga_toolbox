@@ -491,6 +491,22 @@ def _check_layer5_intent_and_docs() -> Tuple[bool, str]:
             return False, (f"pyproject.toml version {m_pp.group(1)} != package "
                            f"__version__ {actual_version} (stale release version)")
 
+    # 6b. 包内 FEATURES.md 快照必须与 docs/FEATURES.md 一致（代码审查 F-05）。
+    # 这个漂移在 CI 里全程绿灯：`_data/FEATURES.md` 是随 wheel 发布的诊断码
+    # 事实源，曾长期停在 26 工具的旧版（67 码），而 docs 已到 86 码，
+    # MCP 客户端因此静默丢失 19 个错误码定义（E093/E094/E095/E100–E108 等）。
+    # 两者的唯一职责就是"内容相同"，不一致必然是忘记同步。
+    _pkg_features = ROOT / "fpga_toolbox" / "_data" / "FEATURES.md"
+    _doc_features = ROOT / "docs" / "FEATURES.md"
+    if _pkg_features.is_file() and _doc_features.is_file():
+        if _pkg_features.read_text(encoding="utf-8", errors="ignore") != \
+                _doc_features.read_text(encoding="utf-8", errors="ignore"):
+            return False, (
+                "fpga_toolbox/_data/FEATURES.md (the snapshot shipped inside the "
+                "wheel and read by mcp_resources.diagnostic_codes) differs from "
+                "docs/FEATURES.md. MCP clients would silently see a stale "
+                "diagnostic-code table. Copy docs/FEATURES.md over the snapshot.")
+
     # 7. changelog/ 数字前缀唯一性（转发文件豁免）
     cl_ok, cl_detail = _check_changelog_numbering()
     if not cl_ok:

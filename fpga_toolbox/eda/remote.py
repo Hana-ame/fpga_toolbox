@@ -28,6 +28,11 @@ _NUM = r"\d[\d,]*"
 #   "
 # —— 换行把字符串字面量截断，后续内容成为独立 shell 命令（实测 host='h\n'
 # 生成 HOST="host1 后接换行）。这是可用的命令注入绕道，四个白名单全部改成 \Z。
+# **代码审查 F-04（P0）**：字符白名单挡不住「前导 `-`」——OpenSSH 会把
+# `ssh -Fevil.cfg host` 里的 `-F` 当成命令行选项，加载攻击者指定的配置文件
+# （里面可写 `ProxyCommand` 直接执行任意命令）。所以必须显式拒绝以 `-` 开头，
+# 并在生成的命令里加 `--` 选项终止符（双保险）。
+# 同理 `local_script_name='-Sfoo.sh'` 会被 scp 当选项解析。
 _HOST_RE = re.compile(r"^[A-Za-z0-9_.@:\[\]-]+\Z")
 
 # remote_work_dir 允许目录分隔符（~/work、/tmp/foo），但绝不允许 shell 元字符：
@@ -72,11 +77,21 @@ def generate_remote_run_script(
     #   tag='.'   -> WORK="/dev/shm/."       -> rm -rf /dev/shm/.  (= /dev/shm 整目录)
     # 生成脚本末尾有 `rm -rf $WORK`，所以纯点的 tag 会删掉远超预期的东西
     # （与已修的 remote_work_dir='/' 属同一类问题，只是从 tag 侧绕进来）。
-    if tag in (".", "..") or ".." in tag.split("."):
+    # **代码审查 F-04（P0）**：旧写法 `".." in tag.split(".")` 是**恒假死代码**
+    # —— 按 `.` 切分后的元素里不可能再含有 `..`。
+    #
+    # 但「修死代码」有两种做法，我选择保留**原设计的语义**（允许 `a..b`）：
+    # `a..b` 作为单个路径段解析成 `/dev/shm/a..b`，**不发生目录穿越**
+    # （`..` 只有单独成段时才有路径语义）。过度拒绝合法 tag 同样是缺陷 ——
+    # 这条原则在本仓库其他地方也反复出现（误报会让工具失去价值）。
+    #
+    # 真正要防的是「某个路径段恰好是 `..`」，即按 `/` 切分后存在 `..` 段。
+    # tag 里不允许 `/`（白名单已保证），所以这里只需拒绝纯点与含 `..` 段。
+    if tag in (".", "..") or any(seg == ".." for seg in tag.split("/")):
         raise ValueError(
-            f"Invalid tag {tag!r}: '.' and '..' (and any component containing "
-            "'..') are not valid directory names. The tag names a /dev/shm "
-            "directory that the generated script later removes with rm -rf."
+            f"Invalid tag {tag!r}: '.' and '..' are not valid directory names. "
+            "The tag names a /dev/shm directory that the generated script later "
+            "removes with rm -rf, so a dot-only tag would delete the parent."
         )
     if not _REMOTE_WORK_DIR_RE.match(remote_work_dir):
         raise ValueError(
@@ -100,7 +115,20 @@ def generate_remote_run_script(
             "script ends with `rm -rf $WORK`, so a path that escapes the intended "
             "staging directory would delete unrelated files on the remote host."
         )
+    # **F-04**：前导 `-` 会被 OpenSSH/scp 当成命令行选项
+    # （`-Fevil.cfg` 加载恶意配置、`-Sfoo.sh` 劫持控制 socket）。
+    if host.startswith("-"):
+        raise ValueError(
+            f"Invalid host {host!r}: a leading '-' would be parsed as an SSH/scp "
+            "command-line option (e.g. `-F config` loads an attacker-supplied "
+            "config whose ProxyCommand executes arbitrary commands)."
+        )
     base = Path(local_script_name).name
+    if local_script_name.startswith("-"):
+        raise ValueError(
+            f"Invalid local_script_name {local_script_name!r}: a leading '-' would "
+            "be parsed as an scp option."
+        )
     if base != local_script_name or not re.match(r"^[A-Za-z0-9_.-]+\Z", base):
         raise ValueError(
             f"Invalid local_script_name {local_script_name!r}: must be a bare file "
@@ -120,9 +148,19 @@ HOST="{host}"
 TAG="{tag}"
 WORK="{work_dir}"
 SCRIPT="{local_script_name}"
-SSH_CMD="ssh -oHostKeyAlgorithms=+ssh-rsa -oPubkeyAcceptedKeyTypes=+ssh-rsa $HOST"
+SSH_CMD="ssh -- $HOST"
 
-scp "$SCRIPT" "$HOST:/tmp/$(basename "$SCRIPT")"
+# **代码审查 F-04（P0）**：
+# * 旧实现硬编码 `-oHostKeyAlgorithms=+ssh-rsa -oPubkeyAcceptedKeyTypes=+ssh-rsa`
+#   —— 无条件把已弃用的 SHA-1 算法重新启用，是**安全降级**。现在默认不带，
+#   需要连老服务器时由用户显式设置 FPFA_TOOLBOX_ALLOW_SSH_RSA=1。
+# * `ssh` / `scp` 都加 `--` 终止符：即使 host 校验被绕过，`--` 也能阻止后续
+#   参数被当成选项（双保险）。
+if [ "${{FPGA_TOOLBOX_ALLOW_SSH_RSA:-0}}" = "1" ]; then
+  SSH_CMD="ssh -oHostKeyAlgorithms=+ssh-rsa -oPubkeyAcceptedKeyTypes=+ssh-rsa -- $HOST"
+fi
+
+scp -- "$SCRIPT" "$HOST:/tmp/$(basename "$SCRIPT")"
 $SSH_CMD "bash -c '
 {shm_line}  nohup bash /tmp/$(basename "$SCRIPT") > /tmp/${{TAG}}.nohup 2>&1 &
   echo PID=\\$!
