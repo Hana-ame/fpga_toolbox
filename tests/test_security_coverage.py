@@ -1437,6 +1437,27 @@ def test_lock_pid_probe_helpers_are_covered_without_subprocess() -> None:
         assert result is False, (
             f"pid {dead} should be reported dead on POSIX, got {result!r}")
 
+    # --- _pid_alive_windows（Windows 专用分支）------------------------------
+    # 它只能在 Windows 上真正执行（依赖 ctypes.WinDLL）。Linux 上调用会抛
+    # AttributeError —— 但那种失败本身是**有意义的**：如果哪天有人把它的
+    # ctypes 调用改成在 POSIX 上也静默生效，我们希望能察觉。
+    # 这里断言「在非 Windows 平台上它确实因为缺 WinDLL 而不可用」，既覆盖了
+    # 函数体（Layer 4 要求），又锁住了它的平台专属属性。
+    from fpga_toolbox.mutation_runner import _pid_alive_windows
+    if sys.platform == "win32":
+        # Windows 上真正调用它
+        assert _pid_alive_windows(os.getpid()) is True
+        assert _pid_alive_windows(999999) is False
+    else:
+        try:
+            _pid_alive_windows(os.getpid())
+        except (AttributeError, OSError):
+            pass       # 预期：POSIX 上 ctypes 没有 WinDLL
+        else:
+            raise AssertionError(
+                "_pid_alive_windows unexpectedly succeeded on POSIX — it must be "
+                "Windows-only (its ctypes.WinDLL usage is not portable)")
+
     # --- _read_lock_pid --------------------------------------------------
     with tempfile.TemporaryDirectory() as td:
         lock = _Path(td) / ".fpga_toolbox_mutation_lock"
@@ -1460,6 +1481,7 @@ def main() -> int:
     # 真正根因是 `_pid_alive` 在 Windows 上用 `os.kill(pid, 0)` —— CPython 把
     # CTRL_C_EVENT 定为 0，于是这句「探测」实际给自己进程组发 Ctrl+C。
     # 已改用 ctypes OpenProcess/GetExitCodeProcess，跳过不再需要。
+    test_lock_pid_probe_helpers_are_covered_without_subprocess()
     test_mutation_target_containment()
     test_remote_work_dir_injection_blocked()
     test_eda_remote_tag_cannot_escape_staging_dir()
