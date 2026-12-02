@@ -1040,6 +1040,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **151** · [把「隐藏 EDA 工具跑测试」做成门禁：`scripts/check_zero_eda.py`](changelog/151-zero-eda-preflight-gate.md)
 - **150** · [CI 真实失败（第二次同类）：P2-3 的辅助函数在 zero-EDA job 打红 Layer 4](changelog/150-again-tests-depended-on-yosys.md)
 - **149** · [P2-3：`detect_cdc` 识别逐 bit 同步的多 bit 总线（E093）](changelog/149-cdc-multibit-bus.md)
 - **148** · [P2-2：新增 `parse_quartus_qor` + `parse_openlane_qor`（第 28、29 个工具）](changelog/148-quartus-openlane-qor.md)
@@ -1051,6 +1052,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **142** · [缺陷修复 · 波形诊断的跨通道误配与 READY 前缀漏配](changelog/142-waveform-cross-channel-pairing.md)
 - **141** · [功能增强 · 波形诊断新增 APB 握手死锁检测](changelog/141-apb-handshake-deadlock.md)
 - **140** · [缺陷修复 · slang 后端对**多维 unpacked** 端口的位宽错误（两后端不一致）](changelog/140-slang-multidim-unpacked-width.md)
-- **139** · [重构 · 编排层后处理拆分（orchestrator 729 → 518 行）](changelog/139-postprocess-split.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

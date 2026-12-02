@@ -723,6 +723,10 @@ def main() -> int:
     test_mcp_progress_notifications()
     test_mcp_jsonrpc_edge_cases()
     test_mcp_http_transport()
+    # 被定义但从未登记 —— 由 scripts/check_zero_eda.py 对账发现。
+    # 覆盖 serve-mcp 的 --host/--port 边界校验（旧实现在 --host 缺值时会抛
+    # IndexError、非数字 port 抛未捕获 ValueError）。
+    test_mcp_cli_flag_boundary()
     print("\nALL MCP SERVER TESTS PASSED")
     return 0
 

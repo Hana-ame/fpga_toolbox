@@ -278,6 +278,14 @@ jobs:
       - name: Six-layer invariant gate (full, zero-EDA)
         run: python scripts/verify_invariants.py --full
 
+      # 这个 job 是唯一「没有任何 EDA 工具」的环境，也是历史上两次 CI 失败
+      # （changelog/147、150）唯一暴露问题的位置：纯解析测试被
+      # `shutil.which("yosys")` 提前 return，导致模块函数零覆盖、Layer 4 红。
+      # 上面的 --full 会报「哪个函数未覆盖」，但不会告诉你「是因为测试被跳过」。
+      # 本步直接把「哪些测试声明零依赖却仍然跳过」指出来，省掉一轮排查。
+      - name: Zero-EDA test-scoping pre-flight
+        run: python scripts/check_zero_eda.py --strict
+
       - name: Self-audit gate
         run: python -m fpga_toolbox audit_harness
 

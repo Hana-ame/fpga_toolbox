@@ -318,6 +318,19 @@ def main() -> int:
         test_reset_window_detected(_tdp)
         test_vcd_gz_streaming(_tdp)
         test_signal_slice_markdown_ascii(_tdp)
+
+        # 以下 8 个测试被定义但**从未登记进 main()** —— 意味着从未在 CI 或本地
+        # 执行过。由 scripts/check_zero_eda.py 的「定义数 vs 登记数」对账发现。
+        # 它们覆盖的都是真实修过的 bug（握手死锁 channel 前缀配对、stuck 信号
+        # 检测永久返回 0、scope 截断等），不跑等于把回归防护丢掉。
+        test_handshake_deadlock_real_case_still_detected(_tdp)
+        test_handshake_deadlock_always_ready_not_false_positive(_tdp)
+        test_handshake_deadlock_uppercase_prefix_not_missed(_tdp)
+        test_apb_deadlock_channel_prefix_pairing(_tdp)
+        test_ahb_non_idle_then_idle_not_deadlock(_tdp)
+        test_ahb_real_deadlock_reports_signal_name_not_vcd_id(_tdp)
+        test_stuck_signals_detects_never_toggling_signal(_tdp)
+        test_scope_full_chain_not_truncated(_tdp)
     print("\nALL WAVEFORM DIAG TESTS PASSED")
     return 0
 
