@@ -11,7 +11,6 @@ from pathlib import Path
 from shlex import quote as shlex_quote
 from typing import Any, Dict, Optional
 
-from ..core.slang_backend import _requires_tool
 from ..core.types import err_result
 from .parsers import parse_yosys_lint
 
@@ -28,9 +27,9 @@ from .parsers import parse_yosys_lint
 _SV_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 
 
-@_requires_tool("yosys")
-
-
+# **不应加 `@_requires_tool("yosys")`**（由 scripts/check_requires_tool.py 检出）：
+# 这是一个纯正则校验（防 Yosys 脚本注入），不启动任何子进程。
+# 安全相关的校验函数尤其必须被测试覆盖 —— 把它移出覆盖率分母是反效果。
 def _safe_yosys_top(top: str) -> Optional[str]:
     """校验并返回可用于 Yosys 脚本的 top 名；非法返回 None。
 

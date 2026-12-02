@@ -286,6 +286,14 @@ jobs:
       - name: Zero-EDA test-scoping pre-flight
         run: python scripts/check_zero_eda.py --strict
 
+      # Layer 4 的 100% 覆盖率依赖 `@_requires_tool(...)` 把工具相关函数移出分母。
+      # 误标一个纯函数就能缩小分母让数字好看，而"它到底有没有被测到"从此不可见
+      # （parse_formal_result 曾因此在 6 轮"100% 覆盖率"里从未被执行过）。
+      # 本步校验：每个标记的函数体必须真的调用外部工具（subprocess / which /
+      # 或调用另一个同样带标记的函数）。
+      - name: requires_tool marker integrity (Layer 4 denominator)
+        run: python scripts/check_requires_tool.py --strict
+
       # P3-1 真实开源 IP 压测：用第三方 RTL（PicoRV32 / Ibex）验证工具在
       # "不是我们自己写的代码"上是否有效。自造夹具与工具是一起设计的，会
       # 系统性地遗漏真实写法（本步已抓到 `rst_ni` 复位命名识别缺失）。

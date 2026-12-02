@@ -50,7 +50,10 @@ _DFF_CELL_RE = re.compile(
 
 
 
-@_requires_tool("yosys")
+# **不应加 `@_requires_tool("yosys")`**（由 scripts/check_requires_tool.py 检出）：
+# 输入是**已经由 yosys 产出的** RTLIL 字符串，本函数只做文本解析，不启动
+# 子进程。加标记会让它在 zero-EDA 下被移出 Layer 4 分母，而 RTLIL 文本解析
+# 正是 CDC 检测的核心逻辑（曾经因为漏匹配 `$adff` 导致整个检测器对真实 RTL 全盲）。
 def _parse_rtlil_dff_domains(rtlil_text: str) -> Dict[str, str]:
     """从 Yosys write_rtlil 输出提取每个寄存器 -> 驱动它的时钟。
 
@@ -86,7 +89,7 @@ def _parse_rtlil_dff_domains(rtlil_text: str) -> Dict[str, str]:
             cur = None
     return domain
 
-@_requires_tool("yosys")
+# 同上：纯 RTLIL 文本解析，不碰 yosys 二进制。
 def _parse_rtlil_derived_clocks(rtlil_text: str) -> Dict[str, set]:
     """从 RTLIL 提取「派生时钟」-> 其源时钟集合。
 

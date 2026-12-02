@@ -407,7 +407,10 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
     return targets
 
 
-@_requires_tool("slang")
+# **不应加 `@_requires_tool("slang")`**（由 scripts/check_requires_tool.py 检出）：
+# 本函数接收的是**已经解析好的** Python dict/list，是纯粹的树遍历，
+# 完全不碰 slang 二进制。加标记会让它在 zero-EDA 下被移出 Layer 4 覆盖率
+# 分母 —— 而这个递归遍历恰恰是换行符/嵌套结构 bug 的高发处，必须被测到。
 def _iter_cst_nodes(node: Any, kind: Optional[str] = None):
     """递归产出 CST/AST 里的 dict 节点（可选按 kind 过滤）。"""
     if isinstance(node, dict):

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import shutil
 import sys
@@ -2436,6 +2437,159 @@ def test_parse_formal_result_pure_text_without_yosys() -> None:
     r6 = parse_formal_result("")
     assert r6["ok"] is False and r6["data"]["undetermined"] is True, r6
 
+
+# ---------------------------------------------------------------------------
+# Layer 4 分母完整性：被移除误标装饰器的纯函数必须真的被测到
+# （由 scripts/check_requires_tool.py 检出误标，这些测试补上零 EDA 覆盖）
+# ---------------------------------------------------------------------------
+
+def test_pure_helpers_no_longer_marked_as_requiring_tools() -> None:
+    """曾误标 `@_requires_tool` 的 4 个纯函数必须能在**无工具**环境下被调用。
+
+    背景（changelog/158）：`@_requires_tool(...)` 的作用是「工具缺失时把函数
+    从 Layer 4 覆盖率分母剔除」。误标一个纯函数，就等于**把分母缩小让数字
+    好看**，而"它到底有没有被测到"从此不可见 —— `parse_formal_result` 曾因此
+    在 6 轮"100% 覆盖率"里从未被执行过。
+
+    `scripts/check_requires_tool.py` 现在会扫描每个标记、检查函数体是否真的调用
+    外部工具，报出 4 处滥用：
+
+    * `_iter_cst_nodes` —— 纯 dict/list 递归
+    * `_parse_rtlil_dff_domains` / `_parse_rtlil_derived_clocks` —— 纯 RTLIL 文本解析
+    * `_safe_yosys_top` —— 纯正则校验（防 Yosys 脚本注入）
+
+    标记已移除，它们重新进入覆盖率分母。本测试用**文本夹具**直接调用它们，
+    保证 zero-EDA 环境下也真的被执行（否则 Layer 4 会红）。
+    """
+    print("coverage: pure helpers formerly mis-marked as tool-dependent")
+    from fpga_toolbox.core.slang_backend import _iter_cst_nodes
+    from fpga_toolbox.eda.cdc import (
+        _parse_rtlil_derived_clocks,
+        _parse_rtlil_dff_domains,
+    )
+    from fpga_toolbox.eda.yosys import _safe_yosys_top
+
+    # --- _iter_cst_nodes：必须真的遍历整棵树 ---
+    # 历史 bug：`node.get("kind") == kind` 在 kind=None 时只命中顶层无 kind
+    # 的根节点，整棵树被漏掉（实测只返回 1 个节点）。
+    tree = {"kind": "root", "children": [{"kind": "a"}, {"kind": "a", "v": 1}]}
+    all_nodes = list(_iter_cst_nodes(tree))
+    assert len(all_nodes) == 3, (
+        f"kind=None must traverse the WHOLE tree (3 nodes), got {len(all_nodes)}")
+    only_a = list(_iter_cst_nodes(tree, "a"))
+    assert len(only_a) == 2, f"kind filter must select the 2 'a' nodes, got {len(only_a)}"
+    # list 入参与空输入
+    assert len(list(_iter_cst_nodes([{"kind": "x"}]))) == 1
+    assert list(_iter_cst_nodes("not a node")) == []
+
+    # --- _parse_rtlil_dff_domains：纯 RTLIL 文本 -> Q 到 CLK 的映射 ---
+    rtlil = (
+        "  cell $adff $procdff$5\n"
+        "    parameter \\CLK_POLARITY 1\n"
+        "    connect \\CLK \\clkB\n"
+        "    connect \\D \\q1\n"
+        "    connect \\Q \\q2\n"
+        "  end\n")
+    dom = _parse_rtlil_dff_domains(rtlil)
+    assert dom.get("q2") == "clkB", (
+        f"must map Q -> its driving clock; got {dom}. Note it must match $adff "
+        f"(plain $dff-only regex was blind to real RTL, see the cell regex comment)")
+    assert _parse_rtlil_dff_domains("") == {}
+
+    # --- _parse_rtlil_derived_clocks：门控/派生时钟的依赖关系 ---
+    derived = _parse_rtlil_derived_clocks(
+        "  cell $and $and$x\n"
+        "    connect \\A \\clk\n"
+        "    connect \\B \\en\n"
+        "    connect \\Y \\gclk\n"
+        "  end\n")
+    assert derived, "a $and producing gclk must be recorded as a derived clock"
+    assert "gclk" in derived, derived
+    assert _parse_rtlil_derived_clocks("") == {}
+
+    # --- _safe_yosys_top：**安全**校验（防 Yosys -p 脚本注入）---
+    assert _safe_yosys_top("") == "", "empty top means 'unspecified' -> empty string"
+    assert _safe_yosys_top("  dut  ") == "dut", "surrounding whitespace is stripped"
+    assert _safe_yosys_top("dut") == "dut"
+    # 以下都必须拒绝（None），否则能注入 Yosys -p 脚本
+    for bad in ("1bad", "a; rm -rf /", "a b", "a\nb", "-x", "a b; prep", "a.b"):
+        assert _safe_yosys_top(bad) is None, (
+            f"{bad!r} must be rejected: it is injected into a Yosys -p script")
+    # 合法 SV 标识符（含 $ 与 _）
+    # 合法 SV 标识符：首字符 [A-Za-z_$]，后续 [A-Za-z0-9_$]。
+    # 注意 `$` 在 SV 里是**合法**标识符字符，所以 `dut$` 必须被接受 ——
+    # 我初版把它写进"必须拒绝"列表，实测才发现是错的。
+    for good in ("_a", "a_b", "top$1", "A1", "dut$", "$auto$thing"):
+        assert _safe_yosys_top(good) == good, f"{good!r} is a valid SV identifier"
+
+
+def test_check_requires_tool_script_flags_unjustified_markers() -> None:
+    """`scripts/check_requires_tool.py` 必须能检出「纯函数被误标」。
+
+    这是防止 Layer 4 分母被稀释的机制本身要有测试 —— 否则它自己也会腐化。
+    用一段合成源码喂它内部的 AST 分析逻辑（不需要跑整个仓库）。
+    """
+    print("coverage: check_requires_tool detects unjustified markers")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "check_requires_tool", ROOT / "scripts" / "check_requires_tool.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1) 纯函数（无任何外部调用）被标 -> 应判为无依据
+    pure_src = (
+        "@_requires_tool('yosys')\n"
+        "def pure_helper(text: str) -> dict:\n"
+        "    \"\"\"Parse RTLIL text.\"\"\"\n"
+        "    return {'a': 1}\n")
+    tree = ast.parse(pure_src)
+    items = mod._collect_decorated(tree, pure_src)
+    assert len(items) == 1, items
+    body = mod._segment(pure_src.splitlines(), items[0]["node"])
+    assert "subprocess" not in body and "shutil.which" not in body, body
+
+    # 2) 真的调用 subprocess 的函数 -> 有依据
+    real_src = (
+        "@_requires_tool('yosys')\n"
+        "def runs_tool(path: str):\n"
+        "    import subprocess\n"
+        "    return subprocess.run(['yosys', '-p', 'help'], check=False)\n")
+    tree2 = ast.parse(real_src)
+    items2 = mod._collect_decorated(tree2, real_src)
+    assert len(items2) == 1, items2
+    body2 = mod._segment(real_src.splitlines(), items2[0]["node"])
+    assert "subprocess." in body2, (
+        f"a function that really runs a subprocess must be recognised as "
+        f"justified; got body={body2!r}")
+
+    # 3) 传递依赖：调用另一个带标记的函数也算有依据
+    chain_src = (
+        "@_requires_tool('slang')\n"
+        "def _run_tool(x):\n"
+        "    return x\n"
+        "\n"
+        "@_requires_tool('slang')\n"
+        "def wrapper(y):\n"
+        "    return _run_tool(y)\n")
+    tree3 = ast.parse(chain_src)
+    items3 = mod._collect_decorated(tree3, chain_src)
+    names = {i["name"] for i in items3}
+    assert names == {"_run_tool", "wrapper"}, names
+    wrapper = next(i for i in items3 if i["name"] == "wrapper")
+    calls = mod._called_names(wrapper["node"])
+    assert "_run_tool" in calls, (
+        f"a wrapper that delegates to another marked function is justified via "
+        f"transitive dependency; calls={calls}")
+
+    # 4) 真实仓库当前状态：全部标记都有依据
+    result = mod.analyze()
+    assert result["total"] > 0, "the audit must find the real markers"
+    assert not result["unjustified"], (
+        f"unjustified @_requires_tool markers found (they shrink the Layer 4 "
+        f"coverage denominator): "
+        f"{[(f['file'], f['function']) for f in result['unjustified']]}")
+
 def main() -> int:
     test_eda_tools_are_exposed_to_agents()
     test_suggest_mutations_uses_slang_cst_when_available()
@@ -2490,6 +2644,8 @@ def main() -> int:
     test_audit_f11_every_code_has_a_table_row()
     test_audit_f12_no_dead_constants_or_bare_assert_in_prod()
     test_parse_formal_result_pure_text_without_yosys()
+    test_pure_helpers_no_longer_marked_as_requiring_tools()
+    test_check_requires_tool_script_flags_unjustified_markers()
     print("\nALL EDA TOOL TESTS PASSED")
     return 0
 
