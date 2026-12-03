@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **199** · [`emit_harness` 的 `phases` 语义校验](changelog/199-phases-semantic-validation.md)
 - **198** · [切面回放的两个修复：`fscanf` 换行转义 + `module` 字段被覆盖成空](changelog/198-replay-boundary-and-module-field.md)
 - **197** · [大 VCD 扫描热点缓存（2.4 倍加速）](changelog/197-vcd-scan-hotpath-caching.md)
 - **196** · [`emit_harness` 支持声明式多阶段编排 `phases`](changelog/196-harness-declarative-phases-and-responder.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **190** · [`multi_port` 夹具接入 `clock_domains` 按接口分域驱动与监测](changelog/190-harness-per-interface-clock-domain.md)
 - **189** · [实例参数覆盖 `param_overrides` 全链路传播](changelog/189-param-override-propagation.md)
 - **188** · [`repo_indexer` 持久化磁盘增量索引缓存](changelog/188-repo-indexer-persistent-cache.md)
-- **187** · [`ProjectContext` 支持 `.xpr`/`.bd`/`.qsf`/`.core` 与 `emit_harness` VHDL 混合语言感知](changelog/187-project-context-build-systems-and-vhdl-harness.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

@@ -119,6 +119,12 @@ class HarnessPlan:
     param_overrides: Dict[str, Any] = field(default_factory=dict)
     #: 可选声明式多阶段编排（例如先配置、再并发跑流+Responder、最后检查状态）
     phases: List[Dict[str, Any]] = field(default_factory=list)
+    #: `phases` 语义校验的结果（见 `validate_phases`）。
+    #: 空 = 没有 phases 或全部合法；非空 = 有会被静默吞掉的错误。
+    phase_errors: List[str] = field(default_factory=list)
+    #: 每个 phase 实际绑定到的驱动 task 名（供回传，让调用方看到"这条 phase
+    #: 到底跑了什么"，而不是只有一个名字）。
+    phase_bindings: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def plan_harness(
@@ -375,7 +381,201 @@ def plan_harness(
     # 为每个接口标注解析出的所属时钟域（供诊断与渲染复用）
     for _iface in plan.interfaces:
         _iface["clock_domain"] = _iface_clock(_iface, plan)
+    # ---- phases 语义校验 ----
+    # **必须在生成前校验**：错的 phases 会产出"能编译、能跑、errs=0，但验证的
+    # 东西和调用方以为的不一样"的 harness —— 这是最坏的一类缺陷（假通过）。
+    if plan.phases:
+        plan.phase_errors, plan.phase_bindings = validate_phases(
+            plan.phases, plan.interfaces)
+        plan.warnings.extend(plan.phase_errors)
+
     return plan
+
+
+def validate_phases(
+    phases: Sequence[Dict[str, Any]],
+    interfaces: Sequence[Dict[str, Any]],
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """校验声明式 `phases` 的语义，返回 `(errors, bindings)`。
+
+    ## 为什么需要（用户审计第三部分 3.3 的延伸）
+
+    `phases` 让调用方（LLM）声明"先配置寄存器 → 再并发灌流并响应 DUT 的读
+    请求 → 最后读状态"，这是从"连通性烟雾"迈向"功能分段测试"的关键。
+    但**声明本身可能错**，而错的方式都非常隐蔽 —— 生成物依然能编译、能跑、
+    报 `errs=0`，只是它验证的东西和调用方以为的不一样。
+
+    实测确认的三类错（都是静默的，0 诊断）：
+
+    1. **阶段引用了不存在的接口名** → 该阶段匹配不到任何驱动，渲染成空阶段
+       （只有一行注释），用户以为"配置阶段跑过了"。
+    2. **同一接口被多个阶段引用** → 同一个 `drive_*` task 被调用多次。第二轮
+       驱动会覆盖第一轮的结果（寄存器被重写、流被重灌），时序完全错乱。
+    3. **阶段名重复** → 生成物里两个 `// Phase 0: config`，日志无法区分，
+       出问题无法定位是哪个阶段。
+
+    ## 校验口径
+
+    * `interfaces` 里每一项必须能**唯一**匹配某个已建模接口的
+      `iface_id` / `group` / `protocol`。匹配不到就报错（而不是静默跳过）。
+    * 同一接口不能被两个阶段同时引用（会重复驱动）。
+    * 阶段名不可重复。
+    * 不在任何 phase 里的接口会被"剩余接口"分支兜底并发执行 —— 这是**设计
+      行为**（不强迫调用方枚举全部），但要在 bindings 里如实标出来，让调用方
+      知道"这些接口不在我声明的编排里"。
+
+    返回的 `bindings` 每项形如：
+        {"phase": "config", "interfaces": ["apb:default"],
+         "unmatched": [], "drivers": ["drive_apb_default"]}
+    """
+    errors: List[str] = []
+    bindings: List[Dict[str, Any]] = []
+    if not phases:
+        return errors, bindings
+
+    # 建立"可匹配标识 -> iface_id"索引
+    aliases: Dict[str, List[str]] = {}
+    for i in interfaces:
+        iid = str(i.get("iface_id") or "")
+        if not iid:
+            continue
+        for key in (iid, str(i.get("group") or ""), str(i.get("protocol") or "")):
+            if not key:
+                continue
+            aliases.setdefault(key, [])
+            if iid not in aliases[key]:
+                aliases[key].append(iid)
+
+    claimed: Dict[str, int] = {}     # iface_id -> 首次出现的 phase 序号
+    seen_names: Dict[str, int] = {}
+    for idx, ph in enumerate(phases):
+        pname = str((ph or {}).get("name") or f"phase_{idx}")
+        if pname in seen_names:
+            errors.append(
+                f"phase name '{pname}' is used by both phase "
+                f"#{seen_names[pname]} and #{idx}; generated code emits "
+                f"`// Phase {idx}: {pname}` markers that become "
+                f"indistinguishable in the log, so a failure cannot be "
+                f"attributed to the right phase. Rename one of them.")
+        else:
+            seen_names[pname] = idx
+
+        targets = [str(x) for x in ((ph or {}).get("interfaces") or [])]
+        matched: List[str] = []
+        unmatched: List[str] = []
+        for t in targets:
+            cands = aliases.get(t) or []
+            if not cands:
+                unmatched.append(t)
+                continue
+            if len(cands) > 1:
+                errors.append(
+                    f"phase '{pname}' target '{t}' is AMBIGUOUS: it matches "
+                    f"{len(cands)} interfaces ({sorted(cands)}). The rendered "
+                    f"phase would drive ALL of them, which is almost certainly "
+                    f"not what you meant. Use the full `iface_id` instead.")
+            for c in cands:
+                if c not in matched:
+                    matched.append(c)
+        for t in unmatched:
+            errors.append(
+                f"phase '{pname}' references interface '{t}' which does not "
+                f"exist in this DUT. Modelled interfaces are: "
+                f"{sorted(set(i.get('iface_id') or '' for i in interfaces))}. "
+                f"The phase would silently degenerate into a no-op (it renders "
+                f"as a bare comment), so the config/check it was supposed to "
+                f"perform never happens - and nothing in the output says so.")
+        for iid in matched:
+            if iid in claimed and claimed[iid] != idx:
+                errors.append(
+                    f"interface '{iid}' is driven by BOTH phase "
+                    f"#{claimed[iid]} ('{phases[claimed[iid]].get('name')}') and "
+                    f"phase #{idx} ('{pname}'). The generated harness would "
+                    f"call the same drive_* task twice: the second round "
+                    f"overwrites registers / re-injects the stream, so the "
+                    f"timing is no longer what either phase intended.")
+            else:
+                claimed[iid] = idx
+        bindings.append({
+            "phase": pname,
+            "phase_index": idx,
+            "targets": targets,
+            "interfaces": matched,
+            "unmatched": unmatched,
+        })
+
+    # ---- 顺序语义陷阱：把"生产型"和"消费型"接口拆到两个 parallel 阶段 ----
+    # 实测（我自己的验证就踩了）：把 AXIS 输入放 phase 1、把下游自定义输出
+    # 放 phase 2（顺序执行），phase 2 开始时 tvalid 已被拉低，于是 out_valid
+    # 恒为 0 —— 生成物**照常 errs=0**，但那不是"DUT 没实现"，而是编排把
+    # 生产者与消费者串行化了。
+    #
+    # **只在"两个阶段都显式标了 parallel"时才报错**。理由：把"灌流"与"检查
+    # 输出"分成顺序阶段是完全合理的用法（先跑完激励再收结果）。真正危险的
+    # 只有一种形态：调用方把两个本该互相顶着的流接口拆到不同阶段、还都标了
+    # parallel —— 那说明他以为它们在并发，实际在串行。
+    #
+    # 我第一版写成"任何顺序的流接口组合都报错"，把自己的合法用例
+    # （stream 灌完再 check）也拦了 —— **过度校验和漏校验一样是缺陷**。
+    _stream_like = {"axi4_stream", "handshake"}
+    _kind_of: Dict[str, str] = {
+        str(x.get("iface_id") or ""): str(x.get("protocol") or "")
+        for x in interfaces}
+    _seen_pairs: set = set()
+    for _i, _a in enumerate(phases):
+        if not bool((_a or {}).get("parallel", False)):
+            continue
+        for _j in range(_i + 1, len(phases)):
+            _b = phases[_j]
+            if not bool((_b or {}).get("parallel", False)):
+                continue
+            _ka: set = set()
+            _kb: set = set()
+            for _ai in [str(x) for x in ((_a or {}).get("interfaces") or [])]:
+                for _iid in (aliases.get(_ai) or []):
+                    _k = _kind_of.get(_iid, "")
+                    if _k in _stream_like:
+                        _ka.add(_k)
+            for _bi in [str(x) for x in ((_b or {}).get("interfaces") or [])]:
+                for _iid in (aliases.get(_bi) or []):
+                    _k = _kind_of.get(_iid, "")
+                    if _k in _stream_like:
+                        _kb.add(_k)
+            if not (_ka and _kb) or _ka == _kb:
+                continue
+            if (_i, _j) in _seen_pairs:
+                continue          # 同一对阶段只报一次（内层循环会重复命中）
+            _seen_pairs.add((_i, _j))
+            errors.append(
+                f"phase '#{_i} ({(_a or {}).get('name')})' drives a "
+                f"streaming/valid-ready interface ({sorted(_ka)}) and "
+                f"phase '#{_j} ({(_b or {}).get('name')})' drives another "
+                f"({sorted(_kb)}), BOTH marked parallel but they run in "
+                f"SEQUENCE. The first phase de-asserts its valid/ready when it "
+                f"finishes, so the second sees an idle DUT - generated code "
+                f"still reports errs=0, but observers read all-zero/x. If these "
+                f"two must run against each other (producer feeding consumer), "
+                f"put them in the SAME phase. If you intentionally want them "
+                f"serialized (drive stream first, then check outputs), drop "
+                f"parallel=true so the intent is explicit.")
+
+    # 未分配接口：设计上会走"剩余接口"兜底分支，但要如实披露
+    unassigned = [str(i.get("iface_id") or "") for i in interfaces
+                  if str(i.get("iface_id") or "") and
+                  str(i.get("iface_id") or "") not in claimed]
+    if unassigned:
+        bindings.append({
+            "phase": "(remaining)",
+            "phase_index": -1,
+            "targets": [],
+            "interfaces": unassigned,
+            "unmatched": [],
+            "note": ("these interfaces are not assigned to any declared phase "
+                     "and will be driven CONCURRENTLY after the last phase "
+                     "(the 'remaining interfaces' fallback). If they must run "
+                     "before/after a specific phase, assign them explicitly."),
+        })
+    return errors, bindings
 
 
 def _decl(row: PortBinding) -> str:
@@ -1248,6 +1448,23 @@ def tool_emit_harness(
 
     plan = plan_harness(mod, param_overrides=param_overrides, phases=phases)
     notes: List[str] = []
+
+    # ---- phases 语义错误：显式拒绝，不生成"能跑但验证错东西"的 harness ----
+    # 这是本模块一贯的口径（同零悬空自检、同 V120 的后端切换说明）：宁可
+    # 显式失败，也不交付一个看起来成功、实际没验证调用方以为在验证的东西。
+    if plan.phase_errors:
+        return err_result(
+            "emit_harness",
+            f"invalid `phases` plan for {mname}: {len(plan.phase_errors)} "
+            f"problem(s).\n  - " + "\n  - ".join(plan.phase_errors) +
+            "\nRefusing to emit: a bad phase plan still compiles and still "
+            "reports errs=0, so the harness would silently verify something "
+            "other than what the plan describes.",
+            data={"module_name": mname,
+                  "phase_errors": list(plan.phase_errors),
+                  "modelled_interfaces": sorted(
+                      str(i.get("iface_id") or "")
+                      for i in plan.interfaces if i.get("iface_id"))})
     # **含 SV interface 端口时必须用 verilator 后端**（硬约束）。
     # 实测 Icarus 不支持 interface 的 modport 端口声明语法：
     #   dut_svif.sv:4: syntax error  (input  logic ... apb_if.slave apb;)
@@ -1420,6 +1637,10 @@ def tool_emit_harness(
             "bindings": [b.as_dict() for b in plan.bindings],
             "clocks": plan.clocks,
             "resets": plan.resets,
+            # 每个 phase 实际绑定到哪些接口/驱动。**空 phases 时为空列表**。
+            # 目的是让调用方能核对"我声明的编排"与"实际跑的东西"是否一致 ——
+            # 只看生成物里一行 `// Phase 0: config` 是不够的（它可能是空阶段）。
+            "phase_bindings": plan.phase_bindings,
             "resolved_deps": _ordered_deps,
             "include_dirs": inc_dirs,
             "stubbed_modules": stubbed_modules,

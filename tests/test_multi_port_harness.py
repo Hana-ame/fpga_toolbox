@@ -583,6 +583,176 @@ def test_compare_transactions_detects_payload_and_count_mismatch() -> None:
     assert r4["ok"] is True, f"只比 keys 里的字段时应当相等: {r4}"
 
 
+
+
+# ---------------------------------------------------------------------------
+# 13. phases 语义校验：错的编排必须被拒绝，不能静默生成"假通过"的 harness
+# ---------------------------------------------------------------------------
+def test_invalid_phase_plan_is_rejected() -> None:
+    """`phases` 引用不存在的接口必须**拒绝生成**，不能静默退化成空阶段。
+
+    实测确认的静默失败：`phases=[{'name':'config','interfaces':['typo_xyz']}]`
+    生成物里只有一行 `// Phase 0: config` 注释，后面什么都不跑，而工具报
+    `ok=True`、0 诊断。用户以为"配置阶段跑过了"，实际什么都没发生。
+
+    这类缺陷比编译失败危险得多：**生成物能编译、能跑、报 errs=0**，
+    只是它验证的东西和调用方以为的不一样。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = _write_dut(tdp)
+        r = call_tool("emit_harness", {
+            "rtl_file": str(f), "out_dir": str(tdp / "out"),
+            "phases": [{"name": "config", "interfaces": ["typo_xyz"]}],
+        })
+        assert r["ok"] is False, (
+            f"引用不存在的接口必须拒绝（否则静默生成空阶段）: {r.get('data')}")
+        err = r.get("error") or ""
+        assert "typo_xyz" in err, err
+        assert "does not exist" in err, err
+        # 必须告诉调用方**正确**的接口名有哪些，否则用户无从修正
+        data = r.get("data") or {}
+        assert data.get("modelled_interfaces"), data
+        # 不能落盘半成品
+        assert not (tdp / "out" / "tb_combo_top_harness.sv").exists(), (
+            "拒绝时不应产出 harness 文件")
+
+
+def test_duplicate_phase_interface_is_rejected() -> None:
+    """同一接口被两个 phase 引用必须拒绝 —— 否则同驱动被调用两次。
+
+    实测：`phases=[p1:[axi4_stream], p2:[axi4_stream]]` 生成物里
+    `drive_axi4_stream_s0_axis()` 出现 **2 次**。第二轮会重写寄存器、
+    重灌数据流，时序不再是任一 phase 想要的样子，而 `errs=0` 照旧。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = _write_dut(tdp)
+        r = call_tool("emit_harness", {
+            "rtl_file": str(f), "out_dir": str(tdp / "out"),
+            "phases": [
+                {"name": "p1", "interfaces": ["s0_axis"]},
+                {"name": "p2", "interfaces": ["s0_axis"]},
+            ],
+        })
+        assert r["ok"] is False, f"重复引用必须拒绝: {r.get('data')}"
+        err = r.get("error") or ""
+        assert "BOTH phase" in err or "both phase" in err.lower(), err
+        # 消息要说明后果（第二次覆盖）
+        assert "twice" in err or "overwrite" in err, err
+
+
+def test_ambiguous_phase_target_is_rejected() -> None:
+    """用 protocol 名匹配到多个接口时必须拒绝，不能"全都驱动"。
+
+    例如 `interfaces: ['axi4_stream']` 而 DUT 有 `s0_axis` 与 `s1_axis`
+    两路 —— 闘入两个都驱动几乎肯定不是调用方想要的，而生成物不会报错。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = _write_dut(tdp)
+        r = call_tool("emit_harness", {
+            "rtl_file": str(f), "out_dir": str(tdp / "out"),
+            "phases": [{"name": "all_stream", "interfaces": ["axi4_stream"]}],
+        })
+        assert r["ok"] is False, f"歧义匹配必须拒绝: {r.get('data')}"
+        err = r.get("error") or ""
+        assert "AMBIGUOUS" in err, err
+        assert "iface_id" in err, f"必须建议用完整 iface_id: {err}"
+
+
+def test_parallel_flagged_stream_phases_in_sequence_are_rejected() -> None:
+    """两个流接口都在**独立的 parallel 阶段**时必须拒绝（声明与实际矛盾）。
+
+    这是我**自己实测踩到的**：`phases=[in:[s0_axis], out:[handshake:out]]`
+    顺序执行时，phase 2 开始时 `tvalid` 已被拉低，`out_valid` 恒为 0。
+    生成物编译运行全绿（`errs=0`），但那不是"DUT 没实现"。
+
+    **但只在两阶段都标了 `parallel=true` 时才报错**：把"灌流"和"检查输出"
+    分成顺序阶段是**完全合理**的用法（先跑完激励再收结果），不该拦。
+    真正矛盾的是"标了 parallel 却在不同阶段"—— 那说明调用方以为它们在并发。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = _write_dut(tdp)
+        # (a) 两阶段都标 parallel -> 矛盾，应拒绝
+        r = call_tool("emit_harness", {
+            "rtl_file": str(f), "out_dir": str(tdp / "out"),
+            "phases": [
+                {"name": "in", "interfaces": ["s0_axis"], "parallel": True},
+                {"name": "out", "interfaces": ["out"], "parallel": True},
+            ],
+        })
+        assert r["ok"] is False, (
+            f"两阶段都标 parallel 却在不同阶段，必须拒绝: {r.get('error')}")
+        err = r.get("error") or ""
+        assert "BOTH marked parallel" in err or "SEQUENCE" in err, err
+        assert "SAME phase" in err, err
+
+        # (b) 显式不标 parallel（意图就是串行）-> 不该拦（避免过度校验）
+        r2 = call_tool("emit_harness", {
+            "rtl_file": str(f), "out_dir": str(tdp / "out2"),
+            "phases": [
+                {"name": "in", "interfaces": ["s0_axis"]},
+                {"name": "out", "interfaces": ["out"]},
+            ],
+        })
+        assert r2["ok"] is True, (
+            f"显式串行（未标 parallel）是合理用法，不该拒绝: {r2.get('error')}")
+
+
+def test_valid_phase_plan_binds_and_renders_correctly() -> None:
+    """合法的 phases 必须通过，且回传每阶段实际绑定的接口 + 渲染正确。
+
+    只拒绝错的、不保证对的，等于只做了一半。这里验证：
+    * `phase_bindings` 回传每个阶段的 iface_id（调用方能核对"声明的编排"
+      与"实际跑的东西"是否一致 —— 只看生成物一行注释不够，它可能是空阶段）；
+    * 渲染顺序正确（config 单跑 → stream 内并发 → check 单跑）；
+    * 每个驱动只被调用一次。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = _write_dut(tdp)
+        r = call_tool("emit_harness", {
+            "rtl_file": str(f), "out_dir": str(tdp / "out"),
+            "phases": [
+                {"name": "config", "interfaces": ["apb"]},
+                {"name": "stream",
+                 "interfaces": ["s0_axis", "s1_axis"], "parallel": True},
+                {"name": "check", "interfaces": ["handshake:out"]},
+            ],
+        })
+        assert r["ok"], r.get("error")
+        d = r["data"]
+        bindings = d.get("phase_bindings") or []
+        assert bindings, f"必须回传 phase_bindings: {sorted(d.keys())}"
+        by_name = {b["phase"]: b for b in bindings}
+        assert by_name["config"]["interfaces"] == ["apb:default"], by_name["config"]
+        assert sorted(by_name["stream"]["interfaces"]) == [
+            "axi4_stream:s0_axis", "axi4_stream:s1_axis"], by_name["stream"]
+        assert by_name["check"]["interfaces"] == ["handshake:out"], by_name["check"]
+        for b in bindings:
+            assert not b["unmatched"], b
+
+        src = Path(d["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+        import re as _re
+        m = _re.search(r"task automatic harness_run\(\);(.*?)endtask", src, _re.S)
+        body = m.group(1) if m else ""
+        # 顺序：apb 先，然后 fork 两路 stream，最后 handshake
+        i_apb = body.find("drive_apb_default")
+        i_s0 = body.find("drive_axi4_stream_s0")
+        i_s1 = body.find("drive_axi4_stream_s1")
+        i_out = body.find("drive_handshake_out")
+        assert 0 <= i_apb < i_s0 and 0 <= i_apb < i_s1, (
+            f"apb 应最先: {body}")
+        assert i_s0 < i_out and i_s1 < i_out, f"stream 应在 check 之前: {body}"
+        # 每驱动只调一次
+        for name in ("drive_apb_default", "drive_axi4_stream_s0_axis",
+                     "drive_axi4_stream_s1_axis", "drive_handshake_out"):
+            assert body.count(name) == 1, (
+                f"{name} 被调用 {body.count(name)} 次（应为 1）:\n{body}")
+
+
 def main() -> int:
     # **逐个显式登记**：scripts/check_zero_eda.py 用正则
     # `^[ \t]+(test_\w+)\s*\(` 静态扫描 main() 里的语句式调用，写成
@@ -611,6 +781,16 @@ def main() -> int:
     test_transaction_parser_tolerates_noise()
     print("== test_compare_transactions_detects_payload_and_count_mismatch ==")
     test_compare_transactions_detects_payload_and_count_mismatch()
+    print("== test_invalid_phase_plan_is_rejected ==")
+    test_invalid_phase_plan_is_rejected()
+    print("== test_duplicate_phase_interface_is_rejected ==")
+    test_duplicate_phase_interface_is_rejected()
+    print("== test_ambiguous_phase_target_is_rejected ==")
+    test_ambiguous_phase_target_is_rejected()
+    print("== test_parallel_flagged_stream_phases_in_sequence_are_rejected ==")
+    test_parallel_flagged_stream_phases_in_sequence_are_rejected()
+    print("== test_valid_phase_plan_binds_and_renders_correctly ==")
+    test_valid_phase_plan_binds_and_renders_correctly()
     print("ALL test_multi_port_harness.py TESTS PASSED")
     return 0
 

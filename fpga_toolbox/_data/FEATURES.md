@@ -407,6 +407,36 @@ result = compare_transactions(txns, expected)      # 顺序敏感、逐条比对
 「harness RECORDS transactions but has no reference model」，并附
 `scoreboard_hint` 给出调用示例。
 
+**声明式多阶段编排（`phases`）带语义校验**。真实分段模块普遍需要分阶段
+协同（先写配置并使能 → 再并发灌流并响应 DUT 的读请求 → 最后读状态），
+`phases` 让调用方用声明描述它：
+
+```json
+"phases": [
+  {"name": "config", "interfaces": ["apb:default"]},
+  {"name": "stream", "interfaces": ["s0_axis","s1_axis"], "parallel": true},
+  {"name": "check",  "interfaces": ["handshake:out"]}
+]
+```
+
+**编排声明本身会错，而错得非常隐蔽** —— 生成物依然编译、依然 `errs=0`，
+只是验证的东西和调用方以为的不一样。所以生成前做四类校验，**不合法直接拒绝**：
+
+| 校验 | 静默后果（不校验时） |
+|---|---|
+| 目标必须**唯一**匹配某接口 | 用裸协议名（`axi4_stream`）匹配到多路时"全都驱动"，几乎肯定不是本意 |
+| 同一接口不能被两个阶段引用 | 同一个 `drive_*` 被调两次，第二轮覆盖寄存器/重灌流，时序错乱 |
+| 阶段名不可重复 | 日志里两个 `// Phase 0: x` 无法区分，失败无法归因 |
+| 两个流接口都标 `parallel` 时不能分属不同阶段 | 它们实际串行执行，第二个阶段看到的是已空闲的 DUT |
+
+最后一条的判据刻意收窄：**只在两阶段都显式 `parallel=true` 时才报错**。把
+"灌流"与"检查输出"分成顺序阶段是合理用法（先跑完激励再收结果），不该被拦
+—— 过度校验和漏校验一样是缺陷。
+
+返回体带 `phase_bindings`，逐条给出每个阶段**实际**绑定到哪些 `iface_id`，
+以及一条 `(remaining)` 记录未被任何阶段显式分配的接口（设计上它们会在最后
+被并发兜底执行，但必须让调用方知道）。
+
 **SV interface 端口会被真正驱动**。DUT 端口若是 `apb_if.slave apb` 这种
 modport 形态，harness 会（1）实例化 `apb_if h_apb_if();` 并把它接到 DUT；
 （2）按 port_map 展开的真实成员名驱动请求侧成员（`h_apb_if.psel <= 1`），
