@@ -952,7 +952,6 @@ def tool_emit_harness(
             deps.extend(ProjectContext.rtl_file_strs(ctx))
         except Exception:      # noqa: BLE001 - filelist 坏不该阻断 harness
             pass
-    dep_args = " ".join(f'"{d}"' for d in deps)
     # interface/package 定义文件要**排在 DUT 之前**（Verilator 能自动处理，
     # 但显式顺序更可读也避免依赖它的隐式解析）。
     _svif_files = []

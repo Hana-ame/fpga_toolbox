@@ -439,7 +439,7 @@ endmodule
         assert ".apb(h_apb_if)" in src, src[:1500]
         # (2) 不能出现 `<port>.<member>` 形式的非法标识符声明
         assert "logic h_apb." not in src, (
-            f"成员路径被当成端口名了（语法错误）:\n"
+            "成员路径被当成端口名了（语法错误）:\n"
             + "\n".join(ln for ln in src.splitlines() if "h_apb." in ln))
         # (3) 驱动必须走 interface 实例的成员
         assert "h_apb_if.psel" in src, (
