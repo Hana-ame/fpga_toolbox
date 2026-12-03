@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import shlex
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from .pcie import _PCIE_GENS, _PCIE_LANES
 
@@ -97,6 +97,25 @@ def add_waveform_dump(tb_src: str, top_module: str) -> str:
     return out
 
 
+def _bash_path(p: Any) -> str:
+    """把路径转成 **bash 脚本里可用**的形式（正斜杠）。
+
+    生成的 run.sh 是 bash 脚本，在 WSL / git-bash / Linux 上执行。Windows 上
+    `pathlib.Path` 产出反斜杠（`D:\\a\\proj\\sub.sv`），直接拼进脚本后：
+      * 被 shlex.quote 包成单引号时不会破坏 shell 语法，但
+      * **verilator/iverilog 不认 Windows 反斜杠路径**（它们按 POSIX 解析），
+        报 `Cannot find file`。
+
+    这与仓库里既有的跨平台教训同源（changelog/154 的 `.py` 转换器 WinError
+    193、noexec /tmp）：**生成物是给目标平台用的，不能用宿主平台的路径表示**。
+    """
+    raw = str(p)
+    # 只在看起来像 Windows 路径时转换，避免破坏含反斜杠的合法 POSIX 文件名
+    if re.match(r"^[A-Za-z]:[\\/]", raw) or "\\" in raw:
+        return raw.replace("\\", "/")
+    return raw
+
+
 def _emit_run_script(
     proto: str,
     mod: str,
@@ -149,7 +168,7 @@ def _emit_run_script(
     # 必须在 importer **之前**编译。DUT 自身是 importer，所以 extra 排在
     # rtl_abs 之前。实测：顺序反了会报
     # `%Error-PKGNODECL: Package/class 'apb_pkg' not found`。
-    _extra_s = (" " + " ".join(shlex.quote(str(f)) for f in _extra)) if _extra else ""
+    _extra_s = (" " + " ".join(shlex.quote(_bash_path(f)) for f in _extra)) if _extra else ""
     # 编译参数（宏/include）：原样拼接，调用方负责保证每个 token 已安全
     # （`ProjectContext.compile_args()` 输出的是 `-D`/值成对的形式）。
     _cargs = [str(a) for a in (compile_args or []) if str(a)]
@@ -168,15 +187,15 @@ def _emit_run_script(
                     flags = f" -GGEN={mm.group(1)} -GLANES={mm.group(2)}"
             cases.append(
                 f'  {sname}) run_one {sname} {top}{flags}{_cargs_s} '
-                f'{_extra_s} {shlex.quote(str(rtl_abs))} '
-                f'{shlex.quote(str(tb_abs))} ;;')
+                f'{_extra_s} {shlex.quote(_bash_path(rtl_abs))} '
+                f'{shlex.quote(_bash_path(tb_abs))} ;;')
         all_s = " ".join(names)
     else:
         all_s = proto
         cases = [
             f'  {proto}) run_one {proto} {top}{_cargs_s} '
-            f'{_extra_s} {shlex.quote(str(rtl_abs))} '
-            f'{shlex.quote(str(tb_abs))} ;;']
+            f'{_extra_s} {shlex.quote(_bash_path(rtl_abs))} '
+            f'{shlex.quote(_bash_path(tb_abs))} ;;']
     cases_s = "\n".join(cases)
 
     return f"""#!/usr/bin/env bash
@@ -309,7 +328,7 @@ def _emit_icarus_script(
     _extra = [f for f in (extra_rtl_files or []) if f and str(f) != _self]
     _seen_f: set = set()
     _extra = [f for f in _extra if not (str(f) in _seen_f or _seen_f.add(str(f)))]
-    _extra_s = (" " + " ".join(shlex.quote(str(f)) for f in _extra)) if _extra else ""
+    _extra_s = (" " + " ".join(shlex.quote(_bash_path(f)) for f in _extra)) if _extra else ""
     # 调用方给的 compile_args 可能是 verilator 形式（+define+/+incdir+）；
     # iverilog 只认 `-D`/`-I`，必须转换，否则宏**静默不生效**。
     _cargs: List[str] = []
@@ -338,8 +357,8 @@ def _emit_icarus_script(
         # （bash 注入面）。shlex.quote 产出单引号安全形式。
         cases.append(
             f'  {sname}) run_one {sname} {top}{_cargs_s} '
-            f'{_extra_s} {shlex.quote(str(rtl_abs))} '
-            f'{shlex.quote(str(tb_abs))}{flags} ;;')
+            f'{_extra_s} {shlex.quote(_bash_path(rtl_abs))} '
+            f'{shlex.quote(_bash_path(tb_abs))}{flags} ;;')
     cases_s = "\n".join(cases)
     all_s = " ".join(names)
 

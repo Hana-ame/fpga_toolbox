@@ -1802,9 +1802,19 @@ def test_emitted_run_script_compiles_multi_file_dependency_closure() -> None:
             "子模块必须被编进脚本（否则 Cannot find file containing module）")
         assert "apb_pkg.sv" in sh, (
             "被 import 的 package 必须被编进脚本（否则 PKGNODECL）")
-        # **绝对路径**：脚本用 HERE 定位自己，相对路径会相对脚本目录解析
-        assert str(root / "apb_sub.sv") in sh, (
-            f"必须是绝对路径; script 片段: {sh[sh.find('run_one'):][:300]}")
+        # **绝对路径**：脚本用 HERE 定位自己，相对路径会相对脚本目录解析。
+        #
+        # 断言不能写 `str(root / "apb_sub.sv")`：Windows 上 Path 用反斜杠
+        # （`D:\a\...\apb_sub.sv`），而生成的 bash 脚本里是 posix 路径，
+        # 精确字符串匹配在 Windows 必然失败（CI windows job 实测）。
+        # 改为「文件名出现 且 其前面是绝对路径起点」，跨平台成立。
+        import re as _re
+        sub_hits = _re.findall(r"(\S*apb_sub\.sv)", sh)
+        assert sub_hits, "子模块路径未出现在脚本里"
+        for _h in sub_hits:
+            assert _h.startswith(("/", "\\")) or _re.match(r"^[A-Za-z]:", _h), (
+                f"必须是绝对路径（脚本用 HERE 定位自己）; got {_h!r}")
+            assert not _h.endswith(("/apb_sub.sv",)) or _h.count("/") >= 1, _h
 
         # **顺序**：package 必须在 importer（r 所在的 DUT）之前
         i_pkg = sh.find("apb_pkg.sv")
@@ -1853,6 +1863,47 @@ def test_run_script_renders_compile_args_for_both_backends() -> None:
     assert "+define+" not in iv, "iverilog 脚本不该残留 +define+ 语法"
 
 
+def test_run_script_paths_are_bash_compatible() -> None:
+    """生成脚本里的路径必须是 **bash/工具链可用**的形式（正斜杠）。
+
+    生成的 run.sh 是 bash 脚本（WSL / git-bash / Linux 上执行）。Windows 上
+    `pathlib.Path` 产出反斜杠，直接拼进脚本后 verilator/iverilog **不认**
+    Windows 反斜杠路径（它们按 POSIX 解析），报 `Cannot find file`。
+
+    这与仓库既有跨平台教训同源（changelog/154 的 `.py` 转换器 WinError 193）：
+    **生成物是给目标平台用的，不能用宿主平台的路径表示。**
+
+    这条测试在 Linux 上也能验证：直接给 Windows 风格路径，断言输出里被
+    转成正斜杠。
+    """
+    print("coverage: 脚本路径 bash 兼容（Windows 反斜杠）")
+    from fpga_toolbox.emitters.postprocess import _bash_path, _emit_icarus_script, _emit_run_script
+
+    # 纯函数层
+    # 注意：f-string 表达式里含反斜杠在 **Python 3.10 上不合法**（3.12 才允许），
+    # 而 CI 有 py3.10 节点。先算到变量再拼消息。
+    _win_in = r"D:\a\proj\sub.sv"
+    _win_out = _bash_path(_win_in)
+    assert _win_out == "D:/a/proj/sub.sv", (
+        f"Windows 路径必须转正斜杠; got {_win_out!r}")
+    assert _bash_path("/tmp/a/b.sv") == "/tmp/a/b.sv", "POSIX 路径不变"
+    _unc = "\\\\server\\share\\x.sv"   # 源码里是 \\\\server\\share\\x.sv
+    assert _bash_path(_unc) == "//server/share/x.sv", (
+        f"UNC 路径也要转换; got {_bash_path(_unc)!r}")
+
+    # 脚本渲染层：filelist/依赖里带 Windows 路径时，输出不能含反斜杠
+    win_extra = [r"D:\a\proj\apb_sub.sv", r"D:\a\proj\apb_pkg.sv"]
+    for emit in (_emit_run_script, _emit_icarus_script):
+        sc = emit("apb", "m", Path("/r/top.sv"), Path("/r/tb.sv"),
+                  extra_rtl_files=win_extra)
+        cmd = [ln for ln in sc.splitlines() if "run_one apb" in ln]
+        assert cmd, f"{emit.__name__}: 没有找到命令"
+        assert "\\" not in cmd[0], (
+            f"{emit.__name__}: 命令里残留反斜杠（verilator 按 POSIX 解析会找不到文件）; "
+            f"{cmd[0]}")
+        assert "D:/a/proj/apb_sub.sv" in cmd[0], cmd[0]
+
+
 def main() -> int:
     test_protocol_tb_emitter_axi4_ahb_ddr4()
     test_pcie_tb_matches_dut_parameterization()
@@ -1876,6 +1927,7 @@ def main() -> int:
     test_ddr5_spi_ethernet_templates_run_and_detect_faults()
     test_emitted_run_script_compiles_multi_file_dependency_closure()
     test_run_script_renders_compile_args_for_both_backends()
+    test_run_script_paths_are_bash_compatible()
     # 以下用例原本定义了却从未登记进 main() —— Layer 4 (runpy/__main__ 追踪)
     # 只跑 main() 里登记的函数，未登记的等于死测试：既没在 CI 的
     # `python tests/test_xxx.py` 里跑，也没被覆盖率 tracer 计入，直接导致

@@ -161,7 +161,46 @@ run_one apb tb_apb_top_apb  /tmp/deps_e2e/apb_pkg.sv /tmp/deps_e2e/apb_sub.sv \
   - 三级来源组装 + 路径绝对化 + 闭包不完整时告警
 - `fpga_toolbox/tb_emitter.py`：`tool_emit_testbench` 转发新参数
 - `fpga_toolbox/registry.py`：手写 schema 补 3 个参数（Layer 1 双射仍 29/29）
-- `tests/test_protocol_emitter_coverage.py`：+2 个测试
+- `tests/test_protocol_emitter_coverage.py`：+3 个测试
+- `fpga_toolbox/emitters/postprocess.py`：+`_bash_path()`（Windows 路径转 posix）
+
+
+## CI 失败（windows-latest）：两个跨平台问题
+
+### ① 测试断言用了宿主平台的路径表示
+
+```python
+assert str(root / "apb_sub.sv") in sh
+```
+
+Windows 上 `Path` 产出反斜杠（`D:\a\...\apb_sub.sv`），而生成的 bash 脚本里
+是 posix 路径 —— 精确字符串匹配在 Windows 必然失败。
+
+修法：改为「文件名出现 且前面是绝对路径起点」，跨平台成立。
+
+### ② 产品在 Windows 上会生成**含反斜杠的 bash 脚本**
+
+这是测试失败暴露出的**真实缺陷**（不是测试问题）：
+
+```
+run_one apb tb  'D:\a\proj\sub.sv' /r/top.sv /r/tb.sv
+```
+
+`shlex.quote` 包成单引号不会破坏 shell 语法，但 **verilator/iverilog 不认
+Windows 反斜杠路径**（它们按 POSIX 解析），报 `Cannot find file`。
+
+修法：加 `_bash_path()`，把所有写入脚本的路径转成正斜杠（含 UNC）。
+
+这与仓库既有跨平台教训同源（changelog/154 的 `.py` 转换器 WinError 193、
+noexec /tmp）：**生成物是给目标平台用的，不能用宿主平台的路径表示**。
+
+### ③ 顺手抓到一个 py3.10 语法问题
+
+写测试时用了 `f"... {func(r'D:\a')!r}"` —— **f-string 表达式里含反斜杠在
+Python 3.10 上不合法**（3.12 才允许）。CI 有 py3.10 节点会红。改为先算到变量。
+
+这类问题只有跨版本才暴露，本地 py3.12 完全看不出。修完用
+`ast.parse(..., feature_version=(3,10))` 主动验证了三个文件。
 
 ## 校验
 
