@@ -287,6 +287,65 @@ python3 -m fpga_toolbox trace_replay --waveform-path wave.vcd \
 （实测踩过：录 8 拍被截断、回放按 10 拍推进，得到 `mismatch_count=24`，
 排查后才确认是边界而非缺陷。）
 
+#### `compare_harness_transactions` — 事务比对（Scoreboard）
+
+把 `emit_harness` 生成的事务记录与**你提供的**参考模型逐条比对。
+
+```bash
+python3 -m fpga_toolbox compare_harness_transactions \
+  --log-path sim.log --expected-json expected.json
+```
+
+参数：`--log-path`（仿真 stdout，含 `HARNESS_TXN` 行）、`--expected-json`
+（参考事务列表）、可选 `--keys`（比较字段，默认 `iface`+`data`）、
+`--out-report`。
+
+比对**顺序敏感**（事务顺序是行为的一部分），并区分两类失败：
+
+| 失败类型 | 含义 |
+|---|---|
+| `payload differs at this position` | 数据变换错了 → DUT 逻辑 bug |
+| `count differs` | 丢传输 / 多传输 → 握手 bug |
+
+返回 `{ok, matched, total_expected, total_actual, first_mismatch}` ——
+`first_mismatch` 给出首个不匹配的位置、期望值、实际值，而不是一句 `mismatch`。
+
+**为什么参考模型要你提供**：工具不知道 `out_data` 该是两路相加还是 CRC，
+那是**设计意图**。硬编码猜测的模型猜错 → 大量假失败，猜对 → 假通过（比没有
+更危险）。所以分工是 harness 忠实记录、工具负责 diff、期望由你（或 LLM 从
+规格推导）给出。
+
+#### `parse_uvm_log` — UVM 日志解析
+
+解析 UVM 1.2 仿真日志，提取 `UVM_ERROR` / `UVM_FATAL` / 事务计数 /
+`delivered` / 校准窗口等指标，归一化为 `VerificationReport`。
+配合 `normalize_sim_result` 汇总多来源结果。
+
+#### `diagnose_waveform` — 波形诊断
+
+扫描 VCD / `.vcd.gz`（FST 需先 `fst2vcd`），报告 X 传播点、握手死锁
+（AXI/AXI-Stream/APB/AHB）、复位窗口、stuck 信号。
+
+```bash
+python3 -m fpga_toolbox diagnose_waveform --waveform-path wave.vcd \
+  --max-time 100000 --track-signals clk,valid,ready
+```
+
+解析是**流式**的（不整文件读进内存）。判据热点做了纯函数缓存（信号名 → 复位
+极性、信号名 → 是否握手类），因为这些判据原先在**每条值变化行**上都被重新
+计算，而信号名只有几十个。实测 71 MB VCD / 60 信号 / 180 万条值变化行：
+**7.05s → 2.93s（2.4 倍）**。
+
+握手变迁历史有 `_MAX_TRANSITIONS_PER_SIGNAL` 上限。超限时不再追加，并把信号名
+记进返回体的 `transitions_truncated` —— **截断会让"跑到末尾才死锁"漏报**，所以
+必须如实披露而不是静默（假阴性比报错更危险）。看到该字段非空时应加大
+`--max-time` 分段重扫。
+
+#### `generate_remote_run_script` — 远程运行脚本生成
+
+为同一套 RTL 生成可在**远程/容器环境**执行的运行脚本（含依赖拷贝、工具探测、
+结果回传约定），便于把分段测试派发到别的机器。
+
 #### `emit_harness` — 可组合多端口 harness
 
 `emit_testbench` 按**单一协议**挑一个整体 SV 模板。多接口 DUT 只能覆盖一个
