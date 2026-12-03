@@ -264,6 +264,17 @@ $enddefinitions $end
         dirs = {"pclk": "input", "psel": "input", "pready": "output"}
         ins, outs, _ = classify_captured(cap, dirs)
         rec = build_trace_record(cap, edges, ins, outs)
+        # **也走一遍导出与回读**：无 iverilog/vvp 的节点（如 CI windows）会
+        # 走这个分支，若这里不调用 write_trace_json/read_trace_json，那两个
+        # 函数在该平台上就是"未覆盖"——Layer 4 会红（实测 windows job：
+        # Coverage 378/379; uncovered: trace_replay.py:write_trace_json）。
+        # 进程内覆盖率与平台能力无关，所以跳过分支必须覆盖**纯函数**部分。
+        tp = write_trace_json(rec, root / "mini_trace.json")
+        assert tp.is_file(), tp
+        back, rerr = read_trace_json(tp)
+        assert rerr is None, rerr
+        assert back["schema"] == "ftb.trace.v1", back.get("schema")
+        assert back["edge_count"] == len(edges), back.get("edge_count")
         drv = render_replay_driver(rec, dut_module="real_dut", clk_port="pclk")
         assert "module trace_replay_tb;" in drv, drv[:200]
         assert "real_dut u_dut (" in drv, "必须例化真实模块名"
