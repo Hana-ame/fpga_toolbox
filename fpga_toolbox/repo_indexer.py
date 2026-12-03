@@ -440,6 +440,31 @@ def _collect_header(
         stack.extend(hdr_includes.get(resolved) or [])
 
 
+def _stub_rel_set(stub_files: List[str], project_root: Optional[str]) -> Set[str]:
+    """把桩文件路径转成仓库相对路径；转不动时保留绝对路径。
+
+    为什么不能直接用 `Path.relative_to`：Windows 上临时目录可能同时以长名与
+    8.3 短名（`RUNNER~1`）出现，两者指向同一目录但字符串不同，
+    `relative_to` 会抛 `ValueError: ... is not in the subpath of ...`（CI
+    windows job 实测）。绝对路径虽然不够整洁，但**可用** —— 调用方按它拷贝
+    沙箱同样能拿到文件。宁可输出不漂亮，也不让整个调用失败。
+    """
+    out: Set[str] = set()
+    if not stub_files:
+        return out
+    root = Path(project_root) if project_root else None
+    for x in stub_files:
+        px = Path(x)
+        if root is not None:
+            try:
+                out.add(px.relative_to(root).as_posix())
+                continue
+            except ValueError:
+                pass
+        out.add(px.as_posix())
+    return out
+
+
 def tool_resolve_deps(
     target_module: str,
     repo_index: Optional[Dict[str, Any]] = None,
@@ -705,13 +730,14 @@ def tool_resolve_deps(
         # 因此只剔除「不属于任何闭包模块定义文件」的 include 目标。
         "rtl_files": sorted(rtl_set - (_inc_by_closure & _closure_files)),
         "header_files": sorted(hdr_set),
-        # 桩文件也进 all_files：调用方拿这份清单去 copy_sandbox 就能编译
-        "all_files": sorted(rtl_set | hdr_set
-                            | {Path(x).relative_to(Path(project_root)).as_posix()
-                               for x in stub_files_generated
-                               if project_root
-                               and Path(x).is_relative_to(Path(project_root))}
-                            if stub_files_generated else rtl_set | hdr_set),
+        # 桩文件也进 all_files：调用方拿这份清单去 copy_sandbox 就能编译。
+        #
+        # `relative_to` 在 Windows 上可能失败：临时目录会同时以长名与 8.3
+        # 短名（`RUNNER~1`）出现，`Path(x).is_relative_to(root)` 对同一目录的
+        # 两种写法返回 False（CI windows job 实测 ValueError）。所以这里用
+        # try/except 兜底，失败时退回**绝对路径**（仍可用，只是不够整洁）。
+        "all_files": sorted(rtl_set | hdr_set | _stub_rel_set(
+            stub_files_generated, project_root)),
         "stubbed_modules": stubbed_modules,
         "stub_files": stub_files_generated,
         "stub_warnings": stub_warnings,

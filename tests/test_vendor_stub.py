@@ -204,11 +204,14 @@ def test_stub_files_are_listed_in_all_files() -> None:
         all_files = d.get("all_files") or []
         stub_files = d.get("stub_files") or []
         assert stub_files, "应该生成了桩文件"
+        # 断言「桩的**文件名**出现在 all_files 里」，而不是 exact relative_to：
+        # Windows 上临时目录的 8.3 短名（`RUNNER~1`）会让 relative_to 抛
+        # ValueError（CI windows job 实测）。文件名匹配足以验证「桩被登记」。
+        all_names = {Path(f).name for f in all_files}
         for sp in stub_files:
-            rel = Path(sp).relative_to(root).as_posix()
-            assert rel in all_files, (
-                f"桩 {rel} 必须出现在 all_files 里（调用方按它拷贝沙箱）; "
-                f"all_files={all_files}")
+            assert Path(sp).name in all_names, (
+                f"桩 {Path(sp).name} 必须出现在 all_files 里（调用方按它拷贝"
+                f"沙箱）; all_files={all_files}")
             assert Path(sp).is_file(), sp
 
 
