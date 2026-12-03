@@ -408,18 +408,29 @@ def test_3_2_trace_replay_nba_export_pause_streaming_multiclock_fst() -> None:
 
 
 def main() -> int:
-    for fn in [
-        test_1_1_emit_harness_dep_closure_incdir_and_vhdl,
-        test_1_2_and_1_5_index_repo_context_and_persistent_cache,
-        test_1_3_vendor_stub_behavioral_templates,
-        test_1_4_project_context_build_systems,
-        test_2_1_param_override_propagation,
-        test_2_2_2_3_2_4_3_1_3_3_multi_port_harness_fixes,
-        test_2_5_mcp_tool_compare_harness_transactions,
-        test_3_2_trace_replay_nba_export_pause_streaming_multiclock_fst,
-    ]:
-        print(f"== {fn.__name__} ==")
-        fn()
+    # **逐个显式登记**，不要写成 `for fn in [test_a, test_b]: fn()` 的循环。
+    # `scripts/check_zero_eda.py` 用正则 `^[ \t]+(test_\w+)\s*\(` 静态扫描
+    # main() 里的"语句式调用"来判断有没有登记；列表 + 循环会让它扫到 0 个，
+    # 直接报 "8 test(s) defined but 0 registered in main()" 并让 zero-EDA
+    # job 变红。这个检查存在的理由很硬：没登记的测试既不在 CI 跑，也不计入
+    # Layer 4 覆盖（等于死测试）。本仓库已经踩过三次同类（test_protocol_
+    # emitter_coverage / test_multi_clock_domains / 本文件）。
+    print("== test_1_1_emit_harness_dep_closure_incdir_and_vhdl ==")
+    test_1_1_emit_harness_dep_closure_incdir_and_vhdl()
+    print("== test_1_2_and_1_5_index_repo_context_and_persistent_cache ==")
+    test_1_2_and_1_5_index_repo_context_and_persistent_cache()
+    print("== test_1_3_vendor_stub_behavioral_templates ==")
+    test_1_3_vendor_stub_behavioral_templates()
+    print("== test_1_4_project_context_build_systems ==")
+    test_1_4_project_context_build_systems()
+    print("== test_2_1_param_override_propagation ==")
+    test_2_1_param_override_propagation()
+    print("== test_2_2_2_3_2_4_3_1_3_3_multi_port_harness_fixes ==")
+    test_2_2_2_3_2_4_3_1_3_3_multi_port_harness_fixes()
+    print("== test_2_5_mcp_tool_compare_harness_transactions ==")
+    test_2_5_mcp_tool_compare_harness_transactions()
+    print("== test_3_2_trace_replay_nba_export_pause_streaming_multiclock_fst ==")
+    test_3_2_trace_replay_nba_export_pause_streaming_multiclock_fst()
     print("ALL test_review_183_fixes.py TESTS PASSED")
     return 0
 
