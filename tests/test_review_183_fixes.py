@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from fpga_toolbox.emitters.multi_port import (
+from fpga_toolbox.emitters.multi_port import (  # noqa: E402
     compare_transactions,
     parse_harness_transactions,
     plan_harness,
@@ -19,11 +19,11 @@ from fpga_toolbox.emitters.multi_port import (
     tool_compare_harness_transactions,
     tool_emit_harness,
 )
-from fpga_toolbox.iface_extractor import tool_extract_interfaces
-from fpga_toolbox.project_context import ProjectContext
-from fpga_toolbox.registry import call_tool
-from fpga_toolbox.repo_indexer import tool_index_repo
-from fpga_toolbox.trace_replay import (
+from fpga_toolbox.iface_extractor import tool_extract_interfaces  # noqa: E402
+from fpga_toolbox.project_context import ProjectContext  # noqa: E402
+from fpga_toolbox.registry import call_tool  # noqa: E402
+from fpga_toolbox.repo_indexer import tool_index_repo  # noqa: E402
+from fpga_toolbox.trace_replay import (  # noqa: E402
     compare_replay_observed,
     find_multi_clock_edges,
     parse_replay_observed,
@@ -32,7 +32,7 @@ from fpga_toolbox.trace_replay import (
     tool_trace_replay,
     write_streaming_vectors,
 )
-from fpga_toolbox.vendor_stub import StubModule, StubPort
+from fpga_toolbox.vendor_stub import StubModule, StubPort  # noqa: E402
 
 
 def test_1_1_emit_harness_dep_closure_incdir_and_vhdl() -> None:

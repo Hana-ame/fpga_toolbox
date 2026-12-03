@@ -881,6 +881,7 @@ def _apply_param_overrides(
 ) -> Tuple[SVModuleAST, Dict[str, Any]]:
     """Merge caller-supplied parameter overrides (e.g. from instantiation_params) and re-evaluate port widths."""
     from dataclasses import replace as _dc_replace
+
     from .core.lexer import eval_int_expr
     applied: Dict[str, Any] = {}
     if not param_overrides:
@@ -898,9 +899,36 @@ def _apply_param_overrides(
                 applied[str(k)] = ev
             else:
                 applied[str(k)] = v
+    # **slang 后端会丢失符号位宽表达式**：它把 `[DATA_W-1:0]` 直接求值成
+    # `logic[7:0]`，于是 `width_expr` 里只剩字面量 —— 拿它去代入新的
+    # `DATA_W=64` 当然无效（实测：`parameters` 更新了但端口宽度仍是 8）。
+    # `builtin` 后端则正确保留 `[DATA_W-1:0]`。
+    #
+    # 修法：slang 后端下，从**原始 RTL 源码**按端口名补回符号表达式。
+    # 只在"表达式里不含参数名"时才回源（含参数名说明已经是符号形式，无需补）。
+    _src_expr: Dict[str, str] = {}
+    if getattr(mod, "parser_backend", "") == "slang":
+        try:
+            _raw = Path(str(getattr(mod, "file_path", ""))).read_text(
+                encoding="utf-8", errors="ignore")
+            for _pm in re.finditer(
+                r"\b(input|output|inout)\b[^,;)]*?\[([^\]]+)\]\s+(\w+)",
+                    _raw):
+                _src_expr[_pm.group(3)] = _pm.group(2)
+        except OSError:
+            _src_expr = {}
+    _param_names = {str(k) for k in merged}
+
     new_ports: List[SVPortAST] = []
     for port in mod.ports:
         wexpr = (getattr(port, "width_expr", "") or "").strip()
+        # 若当前表达式不含任何参数名，但源码里有符号表达式，用源码的
+        _sx = _src_expr.get(port.name)
+        if _sx and not any(re.search(rf"\b{re.escape(k)}\b", wexpr)
+                           for k in _param_names):
+            if any(re.search(rf"\b{re.escape(k)}\b", _sx)
+                   for k in _param_names):
+                wexpr = f"[{_sx}]"
         new_w = port.width
         if wexpr and wexpr not in ("<error>", "logic", "wire", "reg", "bit"):
             m_rng = re.match(r"^\[?\s*(.+?)\s*:\s*(.+?)\s*\]?$", wexpr)
