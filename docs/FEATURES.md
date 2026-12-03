@@ -253,6 +253,32 @@ python3 -m fpga_toolbox copy_sandbox \
 
 ### 3.2 接口与契约（4–6）
 
+#### `trace_replay` — 切面录制回放
+
+从顶层仿真录下某子模块边界的输入/输出序列，在独立沙箱里重放。除了**忠实
+重放**，还支持**注入随机反压**（审计第三部分明确要求的能力）。
+
+```bash
+python3 -m fpga_toolbox trace_replay --waveform-path wave.vcd \
+  --scope tb.dut --rtl-file dut.sv \
+  --out-trace trace.json --out-driver replay.sv \
+  --backpressure-signal out_ready --backpressure-probability 0.4 \
+  --backpressure-seed 7 --backpressure-hold-min 1 --backpressure-hold-max 3
+```
+
+**为什么反压是必须的**：忠实重放只能验证「相同输入产生相同输出」，掩盖了
+**时序弹性**问题 —— 真实下游会随机反压，而 DUT 在反压下是否正确保持数据、
+是否丢失、是否死锁，恰恰是分段测试最该查的。
+
+`--backpressure-signal` 必须指向记录里的**输入端口**（通常是 `ready` 类
+信号），否则直接拒绝 —— 驱动 DUT 的输出会形成多驱动冲突，驱动不存在的信号
+直接编译失败，两者都比明确拒绝更难排查。
+
+随机序列用**固定种子的确定性 LCG**（不是 `$random`：各仿真器的 `$random`
+实现不一致，且失败必须可复现）。持低拍数由 `hold_min`/`hold_max` 约束，
+不会出现「一拍低一拍高」的无意义抖动。实测 10 拍、概率 0.4、hold 1..3 时
+`out_ready` 被拉低 3 次。
+
 #### `emit_harness` — 可组合多端口 harness
 
 `emit_testbench` 按**单一协议**挑一个整体 SV 模板。多接口 DUT 只能覆盖一个

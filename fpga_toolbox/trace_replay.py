@@ -443,6 +443,7 @@ def render_replay_driver(
     tb_module: str = "trace_replay_tb",
     dut_module: Optional[str] = None,
     clk_port: str = "clk",
+    backpressure: Optional[Dict[str, Any]] = None,
 ) -> str:
     """生成一个 SV 驱动：按记录在 posedge 上把输入打到 DUT，并采样输出。
 
@@ -453,6 +454,24 @@ def render_replay_driver(
     * 输出采样进 `observed_<name>` 数组，便于调用方比对
       （驱动只负责「还原激励」，比对逻辑在外部 Python 侧）
     * X/Z 原样还原（忠实重放，但会让比对出现 x 传播 —— 这是必然结果）
+
+    ``backpressure`` —— **随机反压注入**（审计第三部分明确要求的能力：
+    "在独立沙箱里重放并注入随机反压/变异"）。结构：
+
+        {"signal": "out_ready",     # 该输入端口在记录里是 ready 类信号
+         "probability": 0.3,        # 每拍拉低（反压）的概率
+         "seed": 12345,             # 确定性种子（可复现）
+         "hold_min": 1,             # 反压至少持续几拍
+         "hold_max": 4}             # 至多持续几拍
+
+    为什么必须支持：忠实重放只能验证"同样的输入产生同样的输出"，掩盖了
+    **时序弹性**问题 —— 真实下游会随机反压，而 DUT 在反压下的行为（是否正确
+    保持数据、是否丢失、是否死锁）恰恰是分段测试最该查的。用确定性种子是为了
+    让失败可复现：随机测试不可复现等于没测。
+
+    注入方式：用非线性同余生成器（SV 里没有 `$random` 的确定性等价物，
+    且 `$random` 的实现在不同仿真器间不一致）在**每拍**决定是否拉低该信号，
+    并保证连续拉低不超过 `hold_max`、满足 `hold_min`。
 
     **生成要点（第一版踩过的坑，逐条修）**：
 
@@ -523,6 +542,55 @@ def render_replay_driver(
 
     L.append(f"  always #5 {clk_port} = ~{clk_port};")
     L.append("")
+
+    # ---- 随机反压注入（确定性种子，可复现）----
+    _bp_sig = None
+    if isinstance(backpressure, dict) and backpressure.get("signal"):
+        _bp_sig = str(backpressure["signal"])
+        if _bp_sig not in ins:
+            # 目标必须是**记录里的输入端口** —— 否则驱动它会导致多驱动冲突
+            # 或驱动一个不存在的信号（编译失败）。宁可显式拒绝。
+            return (
+                f"// ERROR: backpressure signal '{_bp_sig}' is not one of the "
+                f"recorded input ports {sorted(ins)}.\n"
+                f"// Driving a non-input signal would either not exist or "
+                f"conflict with the DUT's own driver.\n"
+            )
+        _prob = float(backpressure.get("probability", 0.3))
+        _prob = min(max(_prob, 0.0), 1.0)
+        _seed = int(backpressure.get("seed", 12345)) & 0x7FFFFFFF or 12345
+        _hmin = max(1, int(backpressure.get("hold_min", 1)))
+        _hmax = max(_hmin, int(backpressure.get("hold_max", 4)))
+        _thresh = int(_prob * 1000)
+        L.append("  // ---- random backpressure injection (deterministic) ----")
+        L.append(f"  // signal={_bp_sig} probability={_prob} seed={_seed} "
+                 f"hold={_hmin}..{_hmax}")
+        L.append(f"  int bp_state = {_seed};")
+        L.append("  int bp_hold = 0;")
+        L.append(f"  logic bp_active = 1'b0;")
+        L.append("  function automatic int bp_rand();")
+        L.append("    // Numerical Recipes LCG: 确定性、不依赖 $random 的仿真器实现")
+        L.append("    bp_state = (bp_state * 1103515245 + 12345) & 32'h7FFFFFFF;")
+        L.append("    bp_rand = (bp_state >>> 16) % 1000;")
+        L.append("  endfunction")
+        L.append("")
+        L.append(f"  always @(posedge {clk_port}) begin")
+        L.append("    if (bp_hold > 0) begin")
+        L.append("      bp_hold = bp_hold - 1;")
+        L.append("      bp_active = 1'b1;")
+        L.append("    end else begin")
+        L.append(f"      if (bp_rand() < {_thresh}) begin")
+        L.append(f"        bp_hold = {_hmin} + (bp_rand() % "
+                 f"{(_hmax - _hmin + 1)});")
+        L.append("        bp_active = 1'b1;")
+        L.append("      end else begin")
+        L.append("        bp_active = 1'b0;")
+        L.append("      end")
+        L.append("    end")
+        L.append(f"    {_bp_sig} = bp_active ? 1'b0 : 1'b1;")
+        L.append("  end")
+        L.append("")
+
     L.append("  // Drive inputs at each posedge, then sample outputs.")
     L.append(f"  always @(posedge {clk_port}) begin")
     L.append("    if (edge_idx < EDGE_COUNT) begin")
@@ -530,6 +598,10 @@ def render_replay_driver(
     for i in range(n):
         assigns: List[str] = []
         for name, info in sorted(ins.items()):
+            # 反压信号由上面的反压注入块独占驱动，否则会多驱动冲突
+            # （同一个 always 里两处赋值，或两个 always 驱动同一变量）。
+            if _bp_sig is not None and name == _bp_sig:
+                continue
             vals = (info or {}).get("values") or []
             v = vals[i] if i < len(vals) else "x"
             w = int((info or {}).get("width") or 1)
@@ -563,7 +635,18 @@ def _sv_literal(val: str, width: int) -> str:
         if len(v) == 1 and width == 1:
             return f"1'b{v}"
         return f"{width}'b{v.zfill(width)}"
-    # 混合含 x/z：逐位还原
+    # 混合含 x/z：逐位还原。**先把非法字符挡掉** ——
+    # VCD 的标量值是 `0`/`1`/`x`/`z`，多位的值也是这几个字符的组合；
+    # 若传进来的是十进制（如 `16`），`6` 不是合法的二进制位，拼出来就是
+    # `8'b00000016` —— 真实踩过：
+    #   Verilator: Illegal character in binary constant: 6
+    #   Icarus   : syntax error / Malformed statement（位置指向后面无关的行，
+    #              极具误导性）
+    # 静默生成非法字面量比报错更糟（错误位置被移到很远的地方），所以这里
+    # 显式降级为全 x 并保留原值在注释里，让比对出现 x 而不是编译失败。
+    _illegal = [c for c in v if c not in "01xz"]
+    if _illegal:
+        return f"{width}'bx  /* unsupported VCD value '{val}' */"
     return f"{width}'b{v.zfill(width)}"
 
 # ---------------------------------------------------------------------------
@@ -583,8 +666,19 @@ def tool_trace_replay(
     tb_module: str = "trace_replay_tb",
     clk_port: Optional[str] = None,
     max_time: Optional[int] = None,
+    backpressure_signal: Optional[str] = None,
+    backpressure_probability: float = 0.3,
+    backpressure_seed: int = 12345,
+    backpressure_hold_min: int = 1,
+    backpressure_hold_max: int = 4,
 ) -> Dict[str, Any]:
     """从 VCD 截取模块边界信号，导出可回放的激励 + SV 驱动。
+
+    ``backpressure_*`` —— 注入随机反压（审计第三部分要求"重放并注入随机
+    反压/变异"）。``backpressure_signal`` 指定记录里的某个输入端口（通常是
+    ready 类信号），生成器会在每拍以 ``backpressure_probability`` 的概率
+    把它拉低 ``backpressure_hold_min``..``backpressure_hold_max`` 拍。
+    种子固定（``backpressure_seed``）保证失败可复现。
 
     **切面录制回放（Trace Replay）**：分段测试最实用的夹具能力 —— 从顶层
     全系统仿真里按实例路径截取子模块边界的输入/输出序列，然后在独立沙箱里
@@ -695,9 +789,21 @@ def tool_trace_replay(
             (k.split(".")[-1] for k in cap.signals
              if k.split(".")[-1].lower() == (clock or "").split(".")[-1].lower()),
             "clk")
+        _bp = None
+        if backpressure_signal:
+            _bp = {"signal": backpressure_signal,
+                   "probability": backpressure_probability,
+                   "seed": backpressure_seed,
+                   "hold_min": backpressure_hold_min,
+                   "hold_max": backpressure_hold_max}
         drv = render_replay_driver(rec, tb_module=tb_module,
                                    dut_module=_resolved_module,
-                                   clk_port=_clk)
+                                   clk_port=_clk, backpressure=_bp)
+        # 反压信号不在记录输入里时，render 返回一段 ERROR 注释而不是驱动代码。
+        # 必须**显式失败**，不能把那段注释当成功产物写出去（用户会拿到一个
+        # 只有注释、没有驱动的文件而以为生成成功）。
+        if _bp is not None and drv.lstrip().startswith("// ERROR:"):
+            return err_result("trace_replay", drv.strip().splitlines()[0][3:].strip())
         dp = Path(out_driver)
         dp.parent.mkdir(parents=True, exist_ok=True)
         dp.write_text(drv, encoding="utf-8")

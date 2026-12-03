@@ -434,6 +434,105 @@ def test_w117_fires_when_no_input_signals_match() -> None:
                 f"同名端口多命中时必须报 W117（其余候选被丢弃要可见）; got {codes2}")
 
 
+
+
+# ---------------------------------------------------------------------------
+# 随机反压注入（审计第三部分要求："重放并注入随机反压/变异"）
+# ---------------------------------------------------------------------------
+def _bp_record(n: int = 10) -> dict:
+    """构造一个合法的 trace 记录（VCD 值是二进制串，不是十进制）。"""
+    return {
+        "scope": "tb.dut",
+        "clock_edges": list(range(n)),
+        "signals": {
+            "clk": {"dir": "input", "width": 1,
+                    "values": ["0", "1"] * (n // 2 + 1)},
+            "in_valid": {"dir": "input", "width": 1, "values": ["1"] * n},
+            "in_data": {"dir": "input", "width": 8,
+                        "values": [format(i * 16, "08b") for i in range(n)]},
+            "out_ready": {"dir": "input", "width": 1, "values": ["1"] * n},
+            "out_valid": {"dir": "output", "width": 1, "values": ["0"] * n},
+            "out_data": {"dir": "output", "width": 8,
+                         "values": ["0" * 8] * n},
+        },
+    }
+
+
+def test_backpressure_injection_is_generated() -> None:
+    """`backpressure=` 必须生成确定性反压注入逻辑。
+
+    审计明确要求："从顶层全系统仿真录下某子模块边界的输入/输出序列，在独立
+    沙箱里重放并**注入随机反压/变异**"。忠实重放只能验证"相同输入产生相同
+    输出"，掩盖了时序弹性问题 —— 真实下游会随机反压，DUT 在反压下是否正确
+    保持数据恰恰是分段测试最该查的。
+    """
+    from fpga_toolbox.trace_replay import render_replay_driver
+
+    rec = _bp_record()
+    src = render_replay_driver(
+        rec, dut_module="dut", clk_port="clk",
+        backpressure={"signal": "out_ready", "probability": 0.4,
+                      "seed": 7, "hold_min": 1, "hold_max": 3})
+    # 反压块必须存在
+    assert "random backpressure injection" in src, src[:800]
+    assert "bp_rand" in src, "确定性随机函数必须生成"
+    assert "bp_hold" in src, "反压保持计数必须生成"
+    # **种子必须写死在生成物里** —— 随机测试不可复现等于没测
+    assert "seed=7" in src or "bp_state = 7" in src, (
+        f"种子必须固化进生成物，否则失败无法复现: "
+        f"{[l for l in src.splitlines() if 'bp_state' in l][:3]}")
+    # 反压信号必须由反压块独占驱动（不能同时出现在 case 表里）
+    _case_lines = [ln for ln in src.splitlines() if "out_ready =" in ln]
+    assert len(_case_lines) == 1, (
+        f"反压信号被多处驱动会冲突: {_case_lines}")
+    # 非反压的输入仍要按记录重放
+    assert "in_data =" in src or "in_data=" in src, src[:800]
+
+
+def test_backpressure_rejects_non_input_signal() -> None:
+    """反压目标必须是**记录里的输入端口**，否则拒绝而不是硬驱动。
+
+    驱动一个 DUT 的输出会与 DUT 自身形成多驱动冲突；驱动一个不存在的信号
+    直接编译失败。两种都比"明确拒绝"更难排查。
+    """
+    from fpga_toolbox.trace_replay import render_replay_driver
+
+    rec = _bp_record()
+    # out_valid 是 output
+    src = render_replay_driver(
+        rec, dut_module="dut", clk_port="clk",
+        backpressure={"signal": "out_valid", "probability": 0.5, "seed": 1})
+    assert "ERROR" in src, (
+        f"对非输入信号注入反压必须报错: {src[:400]}")
+    assert "not one of the recorded input ports" in src, src[:400]
+
+
+def test_vcd_illegal_value_does_not_emit_broken_literal() -> None:
+    """VCD 值含非法字符时不能拼出非法字面量。
+
+    真实踩过：把十进制 `16` 当 VCD 值 -> 生成 `8'b00000016`（`6` 不是二进制位）
+    -> Verilator 报 `Illegal character in binary constant: 6`，而 **Icarus
+    的报错位置指向后面完全无关的行**（`syntax error` 在 case 分支上），
+    极具误导性 —— 排查了很久才定位到字面量。
+
+    修法是显式降级成全 x 并保留原值，让比对出现 x（显式失败）而不是编译
+    失败（位置被移走）。
+    """
+    from fpga_toolbox.trace_replay import _sv_literal
+
+    # 合法值
+    assert _sv_literal("00010000", 8) == "8'b00010000"
+    assert _sv_literal("1", 1) == "1'b1"
+    assert _sv_literal("x", 1) == "1'bx"
+    assert _sv_literal("1x0z", 4) == "4'b1x0z"
+    # 非法值：不能生成 `8'b00000016`
+    got = _sv_literal("16", 8)
+    assert "16" in got.split("/*")[-1] or "unsupported" in got, (
+        f"非法值必须显式标注: {got}")
+    assert "'b00000016" not in got, f"生成了非法二进制字面量: {got}"
+    assert got.startswith("8'bx"), f"应降级成全 x: {got}"
+
+
 def main() -> int:
     test_sv_literal_conversion()
     test_infer_ports_and_module_returns_module_name()
@@ -442,6 +541,12 @@ def main() -> int:
     test_bad_scope_gives_actionable_error()
     test_trace_json_schema_validation()
     test_w117_fires_when_no_input_signals_match()
+    print("== test_backpressure_injection_is_generated ==")
+    test_backpressure_injection_is_generated()
+    print("== test_backpressure_rejects_non_input_signal ==")
+    test_backpressure_rejects_non_input_signal()
+    print("== test_vcd_illegal_value_does_not_emit_broken_literal ==")
+    test_vcd_illegal_value_does_not_emit_broken_literal()
     print("ALL test_trace_replay.py TESTS PASSED")
     return 0
 
