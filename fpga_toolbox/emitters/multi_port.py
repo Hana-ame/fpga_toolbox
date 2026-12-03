@@ -97,19 +97,12 @@ class HarnessPlan:
     interfaces: List[Dict[str, Any]] = field(default_factory=list)
     #: 未能归属任何接口的端口（如实报告，不猜）
     unmodeled: List[Dict[str, Any]] = field(default_factory=list)
+    # 刻意**不提供** `HarnessPlan.as_dict()`：工具入口 `tool_emit_harness`
+    # 直接构造返回体（它要控制哪些字段回传给调用方：`bindings` 全量回传，
+    # 但 `warnings` 要转成 W120 诊断而不是重复出现在 data 里）。加一个只被
+    # 自己调用的 as_dict 会变成死代码 —— Layer 4 会精确抓出来（实测
+    # `Coverage 418/419; uncovered: multi_port.py:as_dict`）。
     warnings: List[str] = field(default_factory=list)
-
-    def as_dict(self) -> Dict[str, Any]:
-        return {
-            "module_name": self.module_name,
-            "top_name": self.top_name,
-            "clocks": list(self.clocks),
-            "resets": list(self.resets),
-            "bindings": [b.as_dict() for b in self.bindings],
-            "interfaces": list(self.interfaces),
-            "unmodeled_ports": list(self.unmodeled),
-            "warnings": list(self.warnings),
-        }
 
 
 def plan_harness(
