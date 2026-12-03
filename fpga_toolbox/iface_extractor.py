@@ -644,6 +644,7 @@ def classify_module(mod: SVModuleAST,
     _ports_shape = [{"name": pp.name, "direction": str(pp.direction),
                      "width": int(pp.width)} for pp in mod.ports]
     _generic_ifaces = classify_generic(_ports_shape, claimed=_standard_claimed)
+    _clock_domains = _clock_domain_map(mod, clocks)
     _unanchored = summarize_unanchored(
         _ports_shape, _generic_ifaces, claimed=_standard_claimed)
 
@@ -702,8 +703,157 @@ def classify_module(mod: SVModuleAST,
         # 的 clocks/resets 里单独报告）。把"已解释"与"未解释"分开报，
         # LLM 才能区分"我知道怎么驱动"与"这个口我不知道是什么"。
         "unanchored_ports": _unanchored,
+        # ---- 端口 -> 时钟域映射 ----
+        # LLM 做接口分解时，扁平端口列表不足以生成正确激励：它需要在
+        # **正确的时钟沿**上驱动、在**正确的域**里采样，还要知道哪些口被
+        # 使能信号门控（漏了使能条件，数据看起来驱动了但根本没被采样）。
+        # 每个端口给 {domain, confidence, evidence, gated_by}；
+        # 无据可依时显式给 "unknown" —— 归到错的域比报 unknown 更危险
+        # （生成的激励看起来对、实际在错的域上驱动）。
+        "clock_domains": _clock_domains,
         "out_of_scope_ports": oos,
     }
+
+
+#: 时钟/复位端口名的判定（用于从"门控条件"里剔除它们）。
+#: 与 `iface_extractor._is_clock/_is_reset` 同源思路，但这里只要够用即可。
+_CLK_PORT_RE = re.compile(
+    r"(?:^|_)(?:clk|clock|ck|aclk|pclk|hclk|clkin|clkout)(?:_|$)", re.IGNORECASE)
+_RST_PORT_RE = re.compile(
+    r"(?:^|_)(?:rst|reset|rstn|resetn|aresetn|presetn|hresetn)(?:_|$)",
+    re.IGNORECASE)
+
+
+def _clock_domain_map(mod: Any, clocks: List[Any]) -> Dict[str, Dict[str, Any]]:
+    """把每个端口映射到它所属的时钟域。
+
+    ## 为什么需要（用户审计第二部分第三条）
+
+    LLM 做接口分解时，仅靠扁平端口列表容易：
+      * 在生成激励时**漏掉使能条件**（不知道某个数据口只在 `en` 高时有效）；
+      * **搞错时钟域**（把 `aclk` 域的输入按 `pclk` 采样，或在错误的沿上驱动）。
+
+    所以需要回答三个问题：这个端口**属于哪个时钟域**、它是**输入还是输出**、
+    以及它是否**被某个使能/有效信号门控**。
+
+    ## 判据（按证据强度递减，全部来自 RTL 源码文本）
+
+    1. **always 块归属**：`always_ff @(posedge aclk)` 里被赋值/读取的信号
+       -> 属于 `aclk` 域。这是最硬的证据（寄存器实际在哪个域）。
+    2. **端口名 token**：`aclk` 域常有 `a*` 前缀的配套信号（`adata`/`avalid`），
+       但这个判据弱，只在 1 得不到结论时用，并降低 confidence。
+    3. **无证据 -> `unknown`**：**不猜**。归到错误时钟域比报 unknown 更危险
+       （生成的激励看起来对、实际在错的域上驱动）。
+
+    返回值：`{端口名: {domain, confidence, evidence, gated_by}}`。
+    `gated_by` 是该端口在 RTL 里与哪个使能/有效信号一起出现（同 always 块内
+    的 if 条件里提到的信号），LLM 据此知道要不要额外驱动使能。
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    src = ""
+    try:
+        src = Path(mod.file_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        src = ""
+
+    clk_names = [str(c.name) for c in clocks]
+    port_names = [str(pp.name) for pp in mod.ports]
+
+    if src and clk_names:
+        # 逐个 always 块分析：定位块头里的时钟名，再看块体内出现哪些端口
+        for m in re.finditer(r"always(?:_ff|_comb|_latch)?\s*@\s*\(([^)]*)\)",
+                             src):
+            header = m.group(1)
+            # 块体：从 always 行到下一个 always/endmodule/同层 end
+            tail = src[m.end():]
+            _stop = re.search(r"\balways(?:_ff|_comb|_latch)?\b|\bendmodule\b", tail)
+            block = tail[:_stop.start()] if _stop else tail[:4000]
+            owner_clk = None
+            for ck in clk_names:
+                if re.search(rf"\b{re.escape(ck)}\b", header):
+                    owner_clk = ck
+                    break
+            if owner_clk is None:
+                continue          # 组合块不定义时钟域（由驱动它的寄存器域决定）
+            # 块内出现的端口 -> 归入该时钟域
+            # 门控信号：`if (...)` 条件里出现的端口
+            gates: List[str] = []
+            for gm in re.finditer(r"\bif\s*\(([^)]*)\)", block):
+                for pn in port_names:
+                    if re.search(rf"\b{re.escape(pn)}\b", gm.group(1)):
+                        if pn not in gates:
+                            gates.append(pn)
+            for pn in port_names:
+                if pn == owner_clk:
+                    continue
+                if not re.search(rf"\b{re.escape(pn)}\b", block):
+                    continue
+                # **复位/时钟本身不算"被门控"**。它们出现在 if 条件里是因为
+                # 复位分支（`if (!resetn) ... else if (en) ...`），不是数据
+                # 通路的使能。把它们列进 gated_by 会让 LLM 以为"要先释放
+                # 复位才能采样这个信号"——虽然事实如此，但那是全局前提、
+                # 不是这个端口特有的门控条件，混在一起会掩盖真正的使能信号。
+                _is_rst_clk = bool(
+                    _CLK_PORT_RE.search(pn) or _RST_PORT_RE.search(pn))
+                _gates = [] if _is_rst_clk else [
+                    g for g in gates
+                    if g != pn and not _CLK_PORT_RE.search(g)
+                    and not _RST_PORT_RE.search(g)
+                ]
+                prev = out.get(pn)
+                if prev and prev.get("confidence") == "high":
+                    # 多个块引用同一端口（跨域！）—— 这本身是重要信号：
+                    # 要么是 CDC 路径，要么是输入被两个域同时采样。
+                    prev.setdefault("also_in", [])
+                    if owner_clk not in prev["also_in"]:
+                        prev["also_in"].append(owner_clk)
+                    # 合并门控条件（不同块可能由不同使能门控）
+                    for g in _gates:
+                        if g not in prev["gated_by"]:
+                            prev["gated_by"].append(g)
+                    continue
+                out[pn] = {
+                    "domain": owner_clk,
+                    "confidence": "high",
+                    "evidence": f"referenced inside `always @(... {owner_clk} ...)` block",
+                    "gated_by": _gates,
+                }
+
+    # 令牌前缀推断（弱证据，仅对仍无结论的端口）
+    for pn in port_names:
+        if pn in out:
+            continue
+        toks = re.split(r"[_\W]+", pn.lower())
+        for ck in clk_names:
+            ck_toks = [t for t in re.split(r"[_\W]+", ck.lower()) if t]
+            if not ck_toks:
+                continue
+            # 时钟名去掉 clk 词干后的前缀（`aclk` -> "a"，`pclk` -> "p"）
+            stem = [t for t in ck_toks if t not in ("clk", "clock", "i", "o")]
+            if not stem:
+                continue
+            if any(t in toks for t in stem):
+                out[pn] = {
+                    "domain": ck,
+                    "confidence": "low",
+                    "evidence": f"name token prefix matches clock '{ck}' "
+                                f"(weak evidence - verify against the RTL)",
+                    "gated_by": [],
+                }
+                break
+
+    # 无证据的端口显式标 unknown，**不猜**
+    for pn in port_names:
+        if pn in out:
+            continue
+        out[pn] = {
+            "domain": "unknown",
+            "confidence": "none",
+            "evidence": "no always-block reference and no clock-name token "
+                        "match; refusing to guess a clock domain",
+            "gated_by": [],
+        }
+    return out
 
 
 def tool_extract_interfaces(

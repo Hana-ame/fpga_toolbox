@@ -105,6 +105,12 @@ python3 -m fpga_toolbox index_repo --project-root examples/multi_bus_ref
 > 为什么重要：这类模块在真实项目里极常见。静默丢弃会让依赖闭包"看起来完整"，
 > 沙箱缺文件、综合缺模块，而所有中间步骤都报成功。
 
+**实例参数覆盖**：`instantiation_params` 记录 `{子模块: [{instance, params}]}`
+—— 子模块**在这个父模块里**的实际参数。与 `parameters`（模块声明处的默认值）
+互补：同一子模块在不同上下文里可能是不同硬件（`#(.DATA_W(64))` vs 默认 8），
+只按默认值推算位宽会让生成的激励全错。每个实例单独一条（多实例不同参数各自
+记录）；参数值是宏/包常量时**保留原表达式**而不是填 0 或丢弃。
+
 **VHDL entity 也计入"已定义"**。真实 FPGA 工程里 IP 常以 VHDL 交付
 （`.vhd`/`.vhdl`/`.vho`/`.vht`），而 Verilog 顶层可以正常例化 VHDL entity。
 旧实现只认 Verilog 扩展名，于是 `fifo_ctrl.vhd` 里的 entity 被报成
@@ -290,6 +296,28 @@ python3 -m fpga_toolbox copy_sandbox \
 一侧握手必须告警（固定延迟协议就是没有 `ready`）、时钟/复位不算接口成员
 （否则会被误当成要驱动的信号）。标准总线已绑定的端口也不重复报（AXI4 的
 `awvalid`/`awready` 结构上就是握手）。
+
+**端口 → 时钟域映射**（`clock_domains`）：LLM 做接口分解时还需要知道每个端口
+在哪个时钟沿上被采样、被哪个使能信号门控 —— 搞错时钟域的表现是「激励看起来
+驱动了、仿真不报错，但数据根本没进寄存器」。
+
+```json
+"clock_domains": {
+  "adata":    {"domain": "aclk", "confidence": "high",
+               "evidence": "referenced inside `always @(... aclk ...)` block",
+               "gated_by": ["avalid"]},
+  "cfg_data": {"domain": "pclk", "confidence": "high", "gated_by": ["cfg_en"]},
+  "din":      {"domain": "unknown", "confidence": "none",
+               "evidence": "no always-block reference and no clock-name token match"}
+}
+```
+
+判据按证据强度递减：端口被某个 `always_ff @(posedge <clk>)` 块引用 → `high`；
+端口名 token 含时钟名前缀 → `low`；无任何证据 → `none` 且 `domain: "unknown"`
+（**归到错的时钟域比报 unknown 更危险** —— 生成的激励看起来对、实际在错的域
+上驱动，组合直通还能骗过仿真）。`gated_by` 指出该端口被哪个使能/有效信号
+门控（漏了它，数据看起来驱动了但根本没被采样）；复位/时钟不算门控条件，它们
+属于全局前提。同一端口被多个时钟域的块引用时记入 `also_in`，作为 CDC 线索。
 
 #### `extract_interfaces` — 多协议接口识别（续）
 

@@ -1,0 +1,319 @@
+"""实例参数传播 + 端口→时钟域映射 —— 用户审计第二部分第三条。
+
+## 缺的是两件事
+
+审计原文：「缺少**实例参数传播**与**端口-时钟域-控制依赖**结构化视图：同一
+子模块在不同父模块里可能以不同参数（DATA_W、CH_NUM）例化；目前
+extract_interfaces 只看模块声明的默认参数，不结合父级例化覆盖值。LLM 做
+接口分解时，还需要知道每个端口归属哪个时钟域、哪些控制寄存器/输入口影响
+数据通路行为。」
+
+### 缺口一：实例参数
+
+`index_repo` 的 `parameters` 只记模块声明处的**默认值**。而真实设计：
+
+    child #(.DATA_W(64), .CH_NUM(4)) u_big (...);
+    child #(.DATA_W(32), .CH_NUM(1)) u_small (...);
+
+同一个模块名在不同上下文里是**不同硬件**。按默认值 `DATA_W=8` 算位宽，
+生成的激励全错，而所有中间步骤都报成功。
+
+### 缺口二：时钟域
+
+扁平端口列表不告诉 LLM 哪个端口在哪个时钟沿上被采样。搞错时钟域的表现是
+"激励看起来驱动了、仿真也不报错，但数据根本没进寄存器"——最难排查的一类。
+
+## 本文件守住的不变量
+
+两条都刻意**不猜**：参数解析不出保留原表达式（而不是丢弃或填 0）；时钟域
+无证据时显式给 `unknown`（归到错的域比报 unknown 更危险）。
+"""
+
+from __future__ import annotations
+
+# Windows cp1252 stdout 修正 + import 路径引导（与其它 test 文件同一套）。
+try:
+    import _utf8  # noqa: F401
+except ModuleNotFoundError:
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+    import _utf8  # noqa: F401
+
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fpga_toolbox.registry import call_tool  # noqa: E402
+
+_CHILD = """module child #(parameter int DATA_W = 8, parameter int CH_NUM = 1) (
+  input  logic              clk,
+  input  logic [DATA_W-1:0] din,
+  output logic [DATA_W-1:0] dout
+);
+  assign dout = din;
+endmodule
+"""
+
+_PARENT = """module parent (
+  input  logic        pclk,
+  input  logic [63:0] pdata,
+  output logic        done
+);
+  child #(.DATA_W(64), .CH_NUM(4)) u_big (
+    .clk(pclk), .din(pdata), .dout()
+  );
+  assign done = 1'b1;
+endmodule
+"""
+
+#: 两个时钟域、各自有真实 always 块的设计 —— 时钟域分析的主判据来自 always。
+_TWO_DOMAIN = """module two_domain (
+  input  logic        pclk,
+  input  logic        presetn,
+  input  logic        aclk,
+  input  logic        aresetn,
+  input  logic        cfg_en,
+  input  logic [31:0] cfg_data,
+  input  logic [31:0] adata,
+  input  logic        avalid,
+  output logic        aready,
+  output logic [31:0] pstatus
+);
+  logic [31:0] cfg_q, a_q;
+  always_ff @(posedge pclk or negedge presetn)
+    if (!presetn) cfg_q <= '0;
+    else if (cfg_en) cfg_q <= cfg_data;
+  always_ff @(posedge aclk or negedge aresetn)
+    if (!aresetn) begin a_q <= '0; aready <= 1'b0; end
+    else begin aready <= avalid; if (avalid) a_q <= adata; end
+  always_ff @(posedge pclk or negedge presetn)
+    if (!presetn) pstatus <= '0; else pstatus <= cfg_q ^ a_q;
+endmodule
+"""
+
+
+# ---------------------------------------------------------------------------
+# 1. 实例参数覆盖必须被记录
+# ---------------------------------------------------------------------------
+def test_instance_parameter_overrides_are_captured() -> None:
+    """父模块里 `#(.DATA_W(64))` 的覆盖值必须出现在 `instantiation_params`。
+
+    只记模块默认值（`DATA_W=8`）会让位宽推算全错。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "child.sv").write_text(_CHILD, encoding="utf-8")
+        (root / "parent.sv").write_text(_PARENT, encoding="utf-8")
+        r = call_tool("index_repo", {"project_root": str(root)})
+        assert r["ok"], r.get("error")
+        mods = r["data"]["modules"]
+        # 子模块自己的默认值不变（这是声明处事实）
+        assert mods["child"]["parameters"] == {"DATA_W": 8, "CH_NUM": 1}, (
+            mods["child"]["parameters"])
+        # 父模块里必须记录实例级覆盖
+        ip = mods["parent"].get("instantiation_params") or {}
+        assert "child" in ip, f"instantiation_params 缺 child: {ip}"
+        inst = ip["child"][0]
+        assert inst["instance"] == "u_big", inst
+        assert inst["params"] == {"DATA_W": 64, "CH_NUM": 4}, (
+            f"实例参数覆盖没被正确记录: {inst}")
+
+
+# ---------------------------------------------------------------------------
+# 2. 同一子模块多实例不同参数各自记录
+# ---------------------------------------------------------------------------
+def test_multiple_instances_with_different_params() -> None:
+    """同一子模块多次例化、参数各不相同时，每个实例都要有自己的一条。
+
+    这正是审计说的场景：同一子模块在不同父模块（或同父模块不同实例）里是
+    不同硬件。只留一份会把 64 位实例和 32 位实例混成一个。
+    """
+    src = """module multi (
+  input  logic clk
+);
+  child #(.DATA_W(64), .CH_NUM(4)) u_big  (.clk(clk), .din(), .dout());
+  child #(.DATA_W(32), .CH_NUM(1)) u_small(.clk(clk), .din(), .dout());
+  child #(.DATA_W(16)) u_min (.clk(clk), .din(), .dout());
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "child.sv").write_text(_CHILD, encoding="utf-8")
+        (root / "multi.sv").write_text(src, encoding="utf-8")
+        r = call_tool("index_repo", {"project_root": str(root)})
+        assert r["ok"], r.get("error")
+        ip = r["data"]["modules"]["multi"].get("instantiation_params") or {}
+        assert "child" in ip, ip
+        rows = {x["instance"]: x["params"] for x in ip["child"]}
+        assert rows.get("u_big") == {"DATA_W": 64, "CH_NUM": 4}, rows
+        assert rows.get("u_small") == {"DATA_W": 32, "CH_NUM": 1}, rows
+        assert rows.get("u_min") == {"DATA_W": 16}, rows
+
+
+# ---------------------------------------------------------------------------
+# 3. 参数表达式不可求值时保留原文，不填 0
+# ---------------------------------------------------------------------------
+def test_unresolvable_parameter_keeps_raw_expression() -> None:
+    """参数值是宏/包常量时保留原表达式，**不能**填 0 或丢弃。
+
+    `#(.DATA_W(PKG_W*2))` 解析不出常量是常态。填 0 会让下游以为位宽是 0；
+    丢弃会让下游以为"没覆盖、用默认值" —— 两种都是错的。保留原文至少让
+    调用方知道"这个参数被覆盖了，值需要查宏"。
+    """
+    src = """module use_macro (
+  input logic clk
+);
+  child #(.DATA_W(TYPES_PKG_W * 2), .CH_NUM(NUM_CH)) u_x (
+    .clk(clk), .din(), .dout());
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "child.sv").write_text(_CHILD, encoding="utf-8")
+        (root / "use_macro.sv").write_text(src, encoding="utf-8")
+        r = call_tool("index_repo", {"project_root": str(root)})
+        assert r["ok"], r.get("error")
+        ip = r["data"]["modules"]["use_macro"].get("instantiation_params") or {}
+        params = ip["child"][0]["params"]
+        assert "DATA_W" in params, params
+        # 保留原文（是字符串而不是被塞成 0）
+        assert str(params["DATA_W"]).strip() != "0", (
+            f"不可求值的参数被填成 0（会误导下游位宽推算）: {params}")
+        assert "TYPES_PKG_W" in str(params["DATA_W"]), params
+
+
+# ---------------------------------------------------------------------------
+# 4. 时钟域归属来自 always 块（硬证据）
+# ---------------------------------------------------------------------------
+def test_clock_domain_from_always_block() -> None:
+    """`always_ff @(posedge aclk)` 里引用的端口必须归到 `aclk` 域。
+
+    这是最硬的证据：寄存器实际在哪个域采样，源码里写得很清楚。搞错时钟域
+    的表现是"激励驱动了、不报错、但数据没进寄存器"，最难排查。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "two_domain.sv"
+        f.write_text(_TWO_DOMAIN, encoding="utf-8")
+        r = call_tool("extract_interfaces", {"rtl_file": str(f)})
+        assert r["ok"], r.get("error")
+        mod = r["data"]["modules"][0]
+        assert mod["multi_clock"] is True, mod.get("clocks")
+        cd = mod.get("clock_domains") or {}
+        assert cd, f"返回体缺 clock_domains: {sorted(mod.keys())}"
+        # aclk 域
+        for pn in ("adata", "avalid", "aready"):
+            assert cd[pn]["domain"] == "aclk", (pn, cd[pn])
+            assert cd[pn]["confidence"] == "high", (pn, cd[pn])
+        # pclk 域
+        for pn in ("cfg_data", "cfg_en", "pstatus"):
+            assert cd[pn]["domain"] == "pclk", (pn, cd[pn])
+
+
+# ---------------------------------------------------------------------------
+# 5. gated_by 暴露控制依赖
+# ---------------------------------------------------------------------------
+def test_gated_by_exposes_control_dependency() -> None:
+    """`gated_by` 必须指出该端口被哪个使能信号门控。
+
+    审计原话：「哪些控制寄存器/输入口影响数据通路行为」—— 漏了使能条件，
+    数据看起来驱动了但根本没被采样。`cfg_data` 只在 `cfg_en` 高时进寄存器。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "two_domain.sv"
+        f.write_text(_TWO_DOMAIN, encoding="utf-8")
+        r = call_tool("extract_interfaces", {"rtl_file": str(f)})
+        mod = r["data"]["modules"][0]
+        cd = mod["clock_domains"]
+        assert "cfg_en" in cd["cfg_data"]["gated_by"], cd["cfg_data"]
+        assert "avalid" in cd["adata"]["gated_by"], cd["adata"]
+        # 复位/时钟不能被算成"门控条件"（它们在 if 里是复位分支）
+        assert cd["cfg_data"]["gated_by"] == ["cfg_en"], (
+            f"复位不该混进门控条件: {cd['cfg_data']['gated_by']}"
+            f"（否则真正的使能信号被复位噪声掩盖）")
+
+
+# ---------------------------------------------------------------------------
+# 6. 无证据时必须显式 unknown，不能猜
+# ---------------------------------------------------------------------------
+def test_unknown_domain_is_explicit_not_guessed() -> None:
+    """纯 `assign` 设计（无 always 块）里，端口域必须报 `unknown`。
+
+    **归到错的时钟域比报 unknown 更危险**：生成的激励看起来对、实际在错的
+    域上驱动，仿真可能还是"通过"（因为组合直通）。如实报 unknown 才能让
+    调用方去查 RTL 或让 LLM 询问人类。
+    """
+    src = """module comb_only (
+  input  logic        clk,
+  input  logic [31:0] din,
+  output logic [31:0] dout
+);
+  assign dout = din;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "comb_only.sv"
+        f.write_text(src, encoding="utf-8")
+        r = call_tool("extract_interfaces", {"rtl_file": str(f)})
+        mod = r["data"]["modules"][0]
+        cd = mod.get("clock_domains") or {}
+        assert cd, f"返回体缺 clock_domains: {sorted(mod.keys())}"
+        for pn in ("din", "dout"):
+            assert cd[pn]["domain"] == "unknown", (
+                f"{pn} 无 always 证据，必须报 unknown 而不是猜一个域: {cd[pn]}")
+            assert cd[pn]["confidence"] == "none", cd[pn]
+            assert cd[pn]["evidence"], "unknown 也要说明为什么无法判断"
+
+
+# ---------------------------------------------------------------------------
+# 7. 跨块引用会被记录下来（CDC 线索）
+# ---------------------------------------------------------------------------
+def test_cross_block_reference_is_recorded() -> None:
+    """同一端口被多个时钟域的 always 块引用时，要记录到 `also_in`。
+
+    这通常是 CDC（跨时钟域）路径 —— 要么是真实的多域采样（危险，需要同步器），
+    要么是复位这类全局信号。把它记下来，LLM 才知道这条路径要特别处理。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "two_domain.sv"
+        f.write_text(_TWO_DOMAIN, encoding="utf-8")
+        r = call_tool("extract_interfaces", {"rtl_file": str(f)})
+        mod = r["data"]["modules"][0]
+        cd = mod["clock_domains"]
+        # presetn 同时出现在两个 pclk 块里（同域），不是跨域；
+        # 这里断言"若存在 also_in，其内容必须不同于主域"这一不变量。
+        for pn, info in cd.items():
+            also = info.get("also_in") or []
+            for d in also:
+                assert d != info["domain"], (
+                    f"{pn}: also_in 里出现了与主域相同的域 {d}（去重失效）")
+
+
+def main() -> int:
+    # **逐个显式登记**：scripts/check_zero_eda.py 用正则
+    # `^[ \t]+(test_\w+)\s*\(` 静态扫描 main() 里的语句式调用，写成
+    # 列表+循环会让它扫到 0 个并让 zero-EDA job 变红。
+    print("== test_instance_parameter_overrides_are_captured ==")
+    test_instance_parameter_overrides_are_captured()
+    print("== test_multiple_instances_with_different_params ==")
+    test_multiple_instances_with_different_params()
+    print("== test_unresolvable_parameter_keeps_raw_expression ==")
+    test_unresolvable_parameter_keeps_raw_expression()
+    print("== test_clock_domain_from_always_block ==")
+    test_clock_domain_from_always_block()
+    print("== test_gated_by_exposes_control_dependency ==")
+    test_gated_by_exposes_control_dependency()
+    print("== test_unknown_domain_is_explicit_not_guessed ==")
+    test_unknown_domain_is_explicit_not_guessed()
+    print("== test_cross_block_reference_is_recorded ==")
+    test_cross_block_reference_is_recorded()
+    print("ALL test_param_and_domain.py TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

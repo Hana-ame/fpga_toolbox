@@ -71,6 +71,111 @@ def _find_instantiations(src: str, known: Set[str], self_name: str) -> List[str]
     return found
 
 
+def _parse_param_override(block: str) -> Dict[str, Any]:
+    """解析例化处的 `#(.NAME(value), ...)` 参数覆盖。
+
+    返回 `{参数名: 值}`，值是 int（能解析成常量）或 str（原样保留表达式）。
+    解析不出的名字**保留原文**而不是丢弃 —— "用了某个宏/包常量"这件事本身
+    就是有用信息（调用方至少知道该参数被覆盖了）。
+
+    ## 为什么需要这个（用户审计第二部分第三条）
+
+    同一个子模块在不同父模块里可能以**不同参数**例化：
+
+        child #(.DATA_W(64), .CH_NUM(4)) u_big (...);   // 64 位 / 4 通道
+        child #(.DATA_W(32), .CH_NUM(1)) u_small (...); // 32 位 / 1 通道
+
+    而 `index_repo` 的 `parameters` 字段只记录模块声明处的**默认值**
+    （`DATA_W=8`）。LLM 做接口分解时若按默认值算位宽，就会把 64 位的数据
+    通路当成 8 位 —— 生成的激励位宽全错，而所有中间步骤都报成功。
+
+    这是"扁平端口列表"之外的另一条信息缺失：**同一个模块名在不同上下文里
+    是不同的硬件**。
+    """
+    out: Dict[str, Any] = {}
+    if not block or not block.strip():
+        return out
+    # 按顶层逗号切分（括号内的逗号不算 —— 表达式里可能有函数调用）
+    parts: List[str] = []
+    depth = 0
+    cur: List[str] = []
+    for ch in block:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+
+    for part in parts:
+        piece = part.strip()
+        if not piece:
+            continue
+        m = re.match(r"^\.?\s*([A-Za-z_]\w*)\s*\(\s*(.*?)\s*\)\s*$", piece, re.DOTALL)
+        if m:
+            name, val = m.group(1), m.group(2).strip()
+        else:
+            # 位置式 `#(64, 4)` —— 没有名字，只能按顺序记，调用方无从对应。
+            # 不猜顺序（真实模块的参数顺序要看声明），返回空并让调用方知道
+            # 这个实例的参数无法归属。
+            return {"__positional__": True}
+        if not name:
+            continue
+        # 常量求值：纯数字或带引号的 SV 字面量
+        try:
+            out[name] = int(val, 0)
+        except (TypeError, ValueError):
+            out[name] = val
+    return out
+
+
+def _find_instantiation_params(body: str, known: Set[str],
+                               self_name: str) -> Dict[str, List[Dict[str, Any]]]:
+    """从模块体里提取 `{子模块: [{instance, params}, ...]}`。
+
+    与 `_find_instantiations` 用同一套 token 扫描，但保留**每个实例**的
+    参数覆盖。同一个子模块被多次例化时返回多个条目 —— 这正是需要的信息
+    （不同实例可能有不同参数）。
+    """
+    toks = sv_tokenize(body)
+    result: Dict[str, List[Dict[str, Any]]] = {}
+    i, n = 0, len(toks)
+    while i < n:
+        t = toks[i]
+        if not (t.kind == "IDENT" and t.value in known
+                and t.value != self_name and t.value not in _NON_INST):
+            i += 1
+            continue
+        mod_name = t.value
+        j = i + 1
+        params: Dict[str, Any] = {}
+        if j < n and toks[j].value == "#":
+            j += 1
+            if j < n and toks[j].value == "(":
+                depth = 0
+                start_tok = j
+                while j < n:
+                    depth += 1 if toks[j].value == "(" else (
+                        -1 if toks[j].value == ")" else 0)
+                    j += 1
+                    if depth == 0:
+                        break
+                block = " ".join(str(x.value) for x in toks[start_tok + 1:j - 1])
+                params = _parse_param_override(block)
+        # 实例名：`Module inst (` 里的 inst
+        if j + 1 < n and toks[j].kind == "IDENT" and toks[j + 1].value == "(":
+            inst_name = str(toks[j].value)
+            result.setdefault(mod_name, []).append(
+                {"instance": inst_name, "params": params})
+        i = j + 1 if j > i else i + 1
+    return result
+
+
 def _module_body(name: str, src: str) -> str:
     """提取指定 module 自身的定义体源码（从 `module <name>` 到配对的 `endmodule`）。
 
@@ -323,12 +428,20 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
                 t for t in cst_targets
                 if t not in known and t not in iface_defined and t not in _NON_INST
             ]
+        # 例化处的**参数覆盖**（每个实例一份）。与 `parameters`（模块声明
+        # 处的默认值）互补：同一个子模块在不同父模块里可能是不同硬件
+        # （`DATA_W=64` vs `DATA_W=8`），只看默认值会把位宽算错。
+        _inst_params = _find_instantiation_params(body, known, m.name)
         modules[m.name] = {
             "name": m.name,
             "file_path": owner.get(m.name, fp).relative_to(root).as_posix(),
             "port_count": len(m.ports),
             "parameters": m.parameters,
             "instantiated_modules": insts,
+            # `{子模块: [{instance, params}, ...]}` —— 子模块**在这个父模块里**
+            # 的实际参数。调用方（LLM 分解 / 位宽推算）应优先用它而不是
+            # 子模块自己声明的默认值。
+            "instantiation_params": _inst_params,
             "unresolved_instantiations": unknown,
             # 归属已按 owner 收敛到「真正定义该 module 的文件」，所以这里的
             # sources[fp] 就是该模块自己的文件，include 不会串味。

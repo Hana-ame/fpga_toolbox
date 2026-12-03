@@ -222,6 +222,7 @@ if not r["ok"]:
   ]
 }</code></pre></div>
 <blockquote><p>为什么重要：这类模块在真实项目里极常见。静默丢弃会让依赖闭包"看起来完整"， 沙箱缺文件、综合缺模块，而所有中间步骤都报成功。</p></blockquote>
+<p><strong>实例参数覆盖</strong>：<code>instantiation_params</code> 记录 <code>{子模块: [{instance, params}]}</code> —— 子模块<strong>在这个父模块里</strong>的实际参数。与 <code>parameters</code>（模块声明处的默认值） 互补：同一子模块在不同上下文里可能是不同硬件（<code>#(.DATA_W(64))</code> vs 默认 8）， 只按默认值推算位宽会让生成的激励全错。每个实例单独一条（多实例不同参数各自 记录）；参数值是宏/包常量时<strong>保留原表达式</strong>而不是填 0 或丢弃。</p>
 <p><strong>VHDL entity 也计入"已定义"</strong>。真实 FPGA 工程里 IP 常以 VHDL 交付 （<code>.vhd</code>/<code>.vhdl</code>/<code>.vho</code>/<code>.vht</code>），而 Verilog 顶层可以正常例化 VHDL entity。 旧实现只认 Verilog 扩展名，于是 <code>fifo_ctrl.vhd</code> 里的 entity 被报成 <code>W102 ... has no definition in this repo</code>、<code>closure_is_complete=False</code>， 把用户引向"去补一个不存在的文件"。</p>
 <p>现在返回体额外给 <code>total_vhdl_files</code>、<code>vhdl_entities</code>（含 <code>generics</code>、 <code>ports</code> 的方向与位宽、<code>architectures</code>、<code>warnings</code>）与 <code>vhdl_warnings</code>：</p>
 <div class="code-block"><div class="code-lang">json</div><pre><code>{
@@ -290,6 +291,16 @@ if not r["ok"]:
 "unanchored_ports": [{"name": "clk", "direction": "input", "width": 1}]</code></pre></div>
 <p><code>unanchored_ports</code> 是<strong>真正剩下没被任何抽象覆盖</strong>的端口（时钟/复位除外， 它们在 <code>clocks</code>/<code>resets</code> 里单独报告）。把"已解释"与"未解释"分开报，调用方 才能区分"我知道怎么驱动"与"这个口我不知道是什么"。</p>
 <p>三处刻意保守：裸数据口不编造成握手（会让调用方等一个永不到来的 <code>ready</code>）、 一侧握手必须告警（固定延迟协议就是没有 <code>ready</code>）、时钟/复位不算接口成员 （否则会被误当成要驱动的信号）。标准总线已绑定的端口也不重复报（AXI4 的 <code>awvalid</code>/<code>awready</code> 结构上就是握手）。</p>
+<p><strong>端口 → 时钟域映射</strong>（<code>clock_domains</code>）：LLM 做接口分解时还需要知道每个端口 在哪个时钟沿上被采样、被哪个使能信号门控 —— 搞错时钟域的表现是「激励看起来 驱动了、仿真不报错，但数据根本没进寄存器」。</p>
+<div class="code-block"><div class="code-lang">json</div><pre><code>"clock_domains": {
+  "adata":    {"domain": "aclk", "confidence": "high",
+               "evidence": "referenced inside `always @(... aclk ...)` block",
+               "gated_by": ["avalid"]},
+  "cfg_data": {"domain": "pclk", "confidence": "high", "gated_by": ["cfg_en"]},
+  "din":      {"domain": "unknown", "confidence": "none",
+               "evidence": "no always-block reference and no clock-name token match"}
+}</code></pre></div>
+<p>判据按证据强度递减：端口被某个 <code>always_ff @(posedge &lt;clk&gt;)</code> 块引用 → <code>high</code>； 端口名 token 含时钟名前缀 → <code>low</code>；无任何证据 → <code>none</code> 且 <code>domain: "unknown"</code> （<strong>归到错的时钟域比报 unknown 更危险</strong> —— 生成的激励看起来对、实际在错的域 上驱动，组合直通还能骗过仿真）。<code>gated_by</code> 指出该端口被哪个使能/有效信号 门控（漏了它，数据看起来驱动了但根本没被采样）；复位/时钟不算门控条件，它们 属于全局前提。同一端口被多个时钟域的块引用时记入 <code>also_in</code>，作为 CDC 线索。</p>
 <h4 id="extract_interfaces-多协议接口识别续"><code>extract_interfaces</code> — 多协议接口识别（续）</h4>
 <p>从 RTL 识别 11 种接口，支持内置解析器与可选 <code>slang</code> AST 后端。</p>
 <div class="code-block"><div class="code-lang">shell</div><pre><code>python3 -m fpga_toolbox extract_interfaces --rtl-file examples/multi_bus_ref/pcie_tlp_ep.sv</code></pre></div>
