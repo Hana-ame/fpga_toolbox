@@ -174,7 +174,13 @@ def test_control_status_port_is_recognized() -> None:
     assert c.ports.get("done") == "done", c.ports
     assert c.ports.get("busy") == "busy", c.ports
     hint = c.as_dict()["drive_hint"]
-    assert "start" in hint and "tie" in hint.lower(), hint
+    # 断言"明确禁止 tie 死"这件事，而不是碰巧出现某个子串。
+    # 注意不能用 `"tie" in hint.lower()`：文本里可能是 "Tying"（ty-ing），
+    # 其中并不含连续子串 "tie" —— 这类字符串匹配最容易写出假失败/假通过。
+    assert "start" in hint, hint
+    assert "do not tie" in hint.lower(), (
+        f"必须明确写出错误做法的后果（tie 死 start = 数据通路永不启动）: {hint}")
+    assert "never starts" in hint, hint
 
 
 # ---------------------------------------------------------------------------

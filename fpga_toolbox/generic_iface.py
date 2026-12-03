@@ -167,8 +167,8 @@ def _drive_hint(iface: GenericInterface) -> str:
         s = iface.ports.get("start") or iface.ports.get("enable") or "?"
         done = iface.ports.get("done") or "?"
         return (f"control/status: pulse {s} for one cycle to launch, then wait "
-                f"for {done} (or poll busy). Tying {s}=0 means the datapath "
-                f"never starts.")
+                f"for {done} (or poll busy). Do not tie {s} to 0 - the datapath "
+                f"never starts and the DUT looks idle forever.")
     if iface.kind == "cfg":
         return ("configuration registers: drive before asserting start; these "
                 "values parameterize the datapath and must match the golden "
