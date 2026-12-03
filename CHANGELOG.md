@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **177** · [通用（非标准）接口抽象：valid/ready、存储口、控制/状态口](changelog/177-generic-interface-abstraction.md)
 - **176** · [编译上下文自动推导的两个静默盲区（审计第 1 条）](changelog/176-compile-context-autodetect.md)
 - **175** · [真实工程目录布局下的依赖闭包（审计第 2 条）](changelog/175-real-project-layout-closure.md)
 - **174** · [VHDL entity 支持（审计第 3 条：厂商原语 / 加密 IP / VHDL 无法打桩）](changelog/174-vhdl-entity-support.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **168** · [多时钟/多复位：全部报告 + 不再 tie 死 + emit 明确拒绝](changelog/168-multi-clock-domain-and-tieoff.md)
 - **167** · [真实工程编译上下文：filelist / -D 宏 / -I 顺序 / 同名 header](changelog/167-project-compile-context.md)
 - **166** · [模拟器日志变体矩阵：10 个日志的失败被静默丢弃](changelog/166-sim-log-variant-matrix.md)
-- **165** · [约束文件变体矩阵：一个漏报 + 一个误报](changelog/165-constraint-variant-matrix.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

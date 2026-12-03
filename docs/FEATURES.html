@@ -124,6 +124,7 @@ blockquote ul { margin:8px 0; }
     <a class="lv4" href="#copy_sandbox-隔离沙箱">copy_sandbox — 隔离沙箱</a>
     <a class="lv3" href="#32-接口与契约46">3.2 接口与契约（4–6）</a>
     <a class="lv4" href="#extract_interfaces-多协议接口识别">extract_interfaces — 多协议接口识别</a>
+    <a class="lv4" href="#extract_interfaces-多协议接口识别续">extract_interfaces — 多协议接口识别（续）</a>
     <a class="lv5" href="#标准接口-绑定层canonical_iface">标准接口 + 绑定层（canonical_iface）</a>
     <a class="lv5" href="#扩展新协议">扩展新协议</a>
     <a class="lv4" href="#validate_contract-契约校验">validate_contract — 契约校验</a>
@@ -271,6 +272,25 @@ if not r["ok"]:
 <hr>
 <h3 id="32-接口与契约46">3.2 接口与契约（4–6）</h3>
 <h4 id="extract_interfaces-多协议接口识别"><code>extract_interfaces</code> — 多协议接口识别</h4>
+<p>除了 14 类<strong>标准</strong>总线，返回体里还有一节<strong>通用（非标准）接口抽象</strong> （<code>generic_interfaces</code>）。原因很实际：LLM 把大项目切成测试段时，切出来的 边界很少全是标准 AXI/APB/PCIe，更多是自定义 <code>valid</code>/<code>ready</code> 流、SRAM/FIFO 读写口、<code>start</code>/<code>done</code> 控制口 —— 这些原本全部落进 <code>out_of_scope_ports</code> 并 被 tie 成 <code>1'b0</code>，调用方（尤其 LLM）根本无法据此生成激励。</p>
+<p>识别用<strong>结构证据</strong>而不是猜名字：</p>
+<div class="table-wrap"><table><thead><tr><th>抽象</th><th>判据</th></tr></thead><tbody><tr><td><code>handshake</code></td><td>同 token 组内有 <code>*valid</code> 类输入 <strong>且</strong> <code>*ready</code> 类输出</td></tr><tr><td><code>mem_port</code></td><td>有写使能 <strong>且</strong> 地址 <strong>且</strong> 数据</td></tr><tr><td><code>ctrl_status</code></td><td>有 <code>start</code>/<code>enable</code> 启动类输入，或 <code>done</code>/<code>busy</code> 状态类输出</td></tr><tr><td><code>partial_handshake</code></td><td>只有一侧 —— <strong>如实告警，不编造完整握手</strong></td></tr></tbody></table></div>
+<p>每个结果带三项供直接消费：<code>role_map</code>（角色 → 实际端口名）、<code>evidence</code> （靠哪些端口、什么判据）、<code>drive_hint</code>（该怎么驱动，并写明错误做法的后果）。</p>
+<div class="code-block"><div class="code-lang">json</div><pre><code>"generic_interfaces": [
+  {"kind": "handshake", "group": "s",
+   "role_map": {"valid": "s_valid", "ready": "s_ready", "data": "s_data"},
+   "evidence": ["valid=['s_valid'] + ready=['s_ready'] in the same token group 's' (opposite directions)"],
+   "drive_hint": "valid/ready handshake: assert s_valid with s_data, wait for s_ready ..."},
+  {"kind": "mem_port", "group": "ram",
+   "role_map": {"wr_en": "ram_we", "addr": "ram_addr",
+                "wdata": "ram_wdata", "rdata": "ram_rdata"}},
+  {"kind": "ctrl_status", "group": "",
+   "role_map": {"start": "start", "done": "done", "busy": "busy"}}
+],
+"unanchored_ports": [{"name": "clk", "direction": "input", "width": 1}]</code></pre></div>
+<p><code>unanchored_ports</code> 是<strong>真正剩下没被任何抽象覆盖</strong>的端口（时钟/复位除外， 它们在 <code>clocks</code>/<code>resets</code> 里单独报告）。把"已解释"与"未解释"分开报，调用方 才能区分"我知道怎么驱动"与"这个口我不知道是什么"。</p>
+<p>三处刻意保守：裸数据口不编造成握手（会让调用方等一个永不到来的 <code>ready</code>）、 一侧握手必须告警（固定延迟协议就是没有 <code>ready</code>）、时钟/复位不算接口成员 （否则会被误当成要驱动的信号）。标准总线已绑定的端口也不重复报（AXI4 的 <code>awvalid</code>/<code>awready</code> 结构上就是握手）。</p>
+<h4 id="extract_interfaces-多协议接口识别续"><code>extract_interfaces</code> — 多协议接口识别（续）</h4>
 <p>从 RTL 识别 11 种接口，支持内置解析器与可选 <code>slang</code> AST 后端。</p>
 <div class="code-block"><div class="code-lang">shell</div><pre><code>python3 -m fpga_toolbox extract_interfaces --rtl-file examples/multi_bus_ref/pcie_tlp_ep.sv</code></pre></div>
 <div class="code-block"><div class="code-lang">json</div><pre><code>{

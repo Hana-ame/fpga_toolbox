@@ -249,6 +249,50 @@ python3 -m fpga_toolbox copy_sandbox \
 
 #### `extract_interfaces` — 多协议接口识别
 
+除了 14 类**标准**总线，返回体里还有一节**通用（非标准）接口抽象**
+（`generic_interfaces`）。原因很实际：LLM 把大项目切成测试段时，切出来的
+边界很少全是标准 AXI/APB/PCIe，更多是自定义 `valid`/`ready` 流、SRAM/FIFO
+读写口、`start`/`done` 控制口 —— 这些原本全部落进 `out_of_scope_ports` 并
+被 tie 成 `1'b0`，调用方（尤其 LLM）根本无法据此生成激励。
+
+识别用**结构证据**而不是猜名字：
+
+| 抽象 | 判据 |
+|---|---|
+| `handshake` | 同 token 组内有 `*valid` 类输入 **且** `*ready` 类输出 |
+| `mem_port` | 有写使能 **且** 地址 **且** 数据 |
+| `ctrl_status` | 有 `start`/`enable` 启动类输入，或 `done`/`busy` 状态类输出 |
+| `partial_handshake` | 只有一侧 —— **如实告警，不编造完整握手** |
+
+每个结果带三项供直接消费：`role_map`（角色 → 实际端口名）、`evidence`
+（靠哪些端口、什么判据）、`drive_hint`（该怎么驱动，并写明错误做法的后果）。
+
+```json
+"generic_interfaces": [
+  {"kind": "handshake", "group": "s",
+   "role_map": {"valid": "s_valid", "ready": "s_ready", "data": "s_data"},
+   "evidence": ["valid=['s_valid'] + ready=['s_ready'] in the same token group 's' (opposite directions)"],
+   "drive_hint": "valid/ready handshake: assert s_valid with s_data, wait for s_ready ..."},
+  {"kind": "mem_port", "group": "ram",
+   "role_map": {"wr_en": "ram_we", "addr": "ram_addr",
+                "wdata": "ram_wdata", "rdata": "ram_rdata"}},
+  {"kind": "ctrl_status", "group": "",
+   "role_map": {"start": "start", "done": "done", "busy": "busy"}}
+],
+"unanchored_ports": [{"name": "clk", "direction": "input", "width": 1}]
+```
+
+`unanchored_ports` 是**真正剩下没被任何抽象覆盖**的端口（时钟/复位除外，
+它们在 `clocks`/`resets` 里单独报告）。把"已解释"与"未解释"分开报，调用方
+才能区分"我知道怎么驱动"与"这个口我不知道是什么"。
+
+三处刻意保守：裸数据口不编造成握手（会让调用方等一个永不到来的 `ready`）、
+一侧握手必须告警（固定延迟协议就是没有 `ready`）、时钟/复位不算接口成员
+（否则会被误当成要驱动的信号）。标准总线已绑定的端口也不重复报（AXI4 的
+`awvalid`/`awready` 结构上就是握手）。
+
+#### `extract_interfaces` — 多协议接口识别（续）
+
 从 RTL 识别 11 种接口，支持内置解析器与可选 `slang` AST 后端。
 
 ```bash

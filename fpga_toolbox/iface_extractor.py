@@ -15,6 +15,7 @@ if __package__ in (None, ""):
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
     __package__ = "fpga_toolbox"
 
+from .generic_iface import classify_generic, summarize_unanchored
 from .canonical_iface import (
     CANONICAL_INTERFACES,
     bind_order,
@@ -629,6 +630,23 @@ def classify_module(mod: SVModuleAST,
             "total_width": sum(f.width for f in _sd.fields),
         }
 
+    # ---- 通用（非标准）接口识别 ----
+    # 标准总线已占用的端口不参与通用分类（否则 AXI4 的 awvalid/awready 会被
+    # 重复报成自定义握手）。`_standard_claimed` 由上面 ifaces 的 port_map
+    # 与 SV interface 端口聚合而成。
+    _standard_claimed: Set[str] = set()
+    for _i in ifaces:
+        _standard_claimed.update(
+            v for v in (_i.get("port_map") or {}).values() if v)
+        _svp = (_i.get("sv_interface") or {}).get("port")
+        if _svp:
+            _standard_claimed.add(str(_svp))
+    _ports_shape = [{"name": pp.name, "direction": str(pp.direction),
+                     "width": int(pp.width)} for pp in mod.ports]
+    _generic_ifaces = classify_generic(_ports_shape, claimed=_standard_claimed)
+    _unanchored = summarize_unanchored(
+        _ports_shape, _generic_ifaces, claimed=_standard_claimed)
+
     return {
         "module_name": mod.name,
         "rtl_file": mod.file_path,
@@ -665,6 +683,25 @@ def classify_module(mod: SVModuleAST,
             if i.get("sv_interface") and not i.get("port_map")
         ],
         "struct_ports": _struct_ports,
+        # ---- 通用（非标准）接口抽象 ----
+        #
+        # **为什么必须有这一节**（用户审计第二部分第一条）：真实大项目里
+        # LLM 切出来的测试段边界很少全是标准 AXI/APB/PCIe，更多是自定义
+        # valid/ready 流、SRAM/FIFO 读写口、start/done 控制口。
+        # `canonical_iface.py` 的 14 类标准总线覆盖不到它们，于是全部落进
+        # `out_of_scope_ports` 并被 tie 成 `1'b0` —— LLM 拿到这份清单
+        # **无法生成有效激励**（实测 11 端口的自定义 DUT：s_valid=1'b0、
+        # start=1'b0、ram_rdata=32'b0，全被 tie 死）。
+        #
+        # 这里用**结构证据**识别（而不是猜名字）：同 token 组内同时出现
+        # valid 与 ready = 握手；有使能+地址+数据 = 存储口；有 start/done =
+        # 控制口。每个结果都带 `evidence`（哪些端口、靠什么判据）与
+        # `drive_hint`（该怎么驱动），让 LLM 能核对而不是盲信。
+        "generic_interfaces": [g.as_dict() for g in _generic_ifaces],
+        # 真正剩下没被任何抽象覆盖的端口（时钟/复位除外 —— 它们在上面
+        # 的 clocks/resets 里单独报告）。把"已解释"与"未解释"分开报，
+        # LLM 才能区分"我知道怎么驱动"与"这个口我不知道是什么"。
+        "unanchored_ports": _unanchored,
         "out_of_scope_ports": oos,
     }
 
