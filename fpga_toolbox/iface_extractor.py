@@ -21,10 +21,10 @@ from .canonical_iface import (
     bind_protocol,
     interface_score,
 )
-from .generic_iface import classify_generic, summarize_unanchored
 from .core.lexer import SVPortAST
 from .core.sv_parser import SVModuleAST, parse_sv_file
 from .core.types import REQUIRED_APB_SIGNALS, REQUIRED_AXIL_SIGNALS, err_result, ok_result
+from .generic_iface import classify_generic, summarize_unanchored
 
 _AXIL_PATS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("awaddr",  re.compile(r"(?:^|_)aw_?addr$", re.I)),
