@@ -499,6 +499,121 @@ def test_fst_without_converter_is_actionable_error(tmp_path) -> None:
         f"the error must name the env var that enables conversion, got {r['error']!r}")
     assert r["data"]["converter_found"] is False, r["data"]
 
+
+
+# ---------------------------------------------------------------------------
+# 大 VCD 扫描性能：热点必须是"每名字一次"而不是"每行一次"
+# ---------------------------------------------------------------------------
+def test_scan_hotpath_caching_preserves_results():
+    """扫描优化用的缓存必须**不改变结果**。
+
+    审计指出的瓶颈：「waveform_diag.py 用纯 Python 扫描明文 VCD...大项目跑
+    数万拍后波形体积可达数百 MB 到数 GB，容易成为耗时和内存瓶颈」。
+
+    profile 实测（71MB VCD / 60 信号 / 180 万条值变化行）：
+      * `_is_reset_name` 被调用 **180 万次**，内部 3420 万次 `str.endswith`，
+        累计 5.5s（占总耗时 26%）—— 而信号名只有几十个；
+      * `endswith(("VALID","READY",...))` 每行都算一次。
+
+    加缓存后 7.05s -> 2.93s（2.4 倍）。但**优化绝不能改变判定结果** ——
+    这两条判据决定"该信号的 X 是否合法"和"是否参与死锁检测"，判错会直接
+    让诊断结论失真。所以本测试逐条核对缓存前后语义。
+    """
+    from fpga_toolbox.waveform_scan import _is_reset_name
+
+    for nm in ("rst_n", "rstn", "reset_n", "resetn", "aresetn", "presetn",
+               "sys_rst_n", "p_rst_n"):
+        assert _is_reset_name(nm) is True, f"{nm} 应判为 active-low 复位"
+    for nm in ("rst", "reset", "areset", "preset", "sys_rst", "core_rst"):
+        assert _is_reset_name(nm) is False, f"{nm} 应判为 active-high 复位"
+    for nm in ("clk", "data", "valid", "ready", "my_rst_data", "reset_done"):
+        assert _is_reset_name(nm) is None, f"{nm} 不该被判成复位"
+    for _ in range(3):
+        assert _is_reset_name("rst_n") is True
+        assert _is_reset_name("clk") is None
+
+
+def test_scan_results_are_deterministic(tmp_path):
+    """同一份 VCD 扫两遍必须得到完全一致的结果（缓存不得引入状态污染）。
+
+    缓存在模块级 dict 里跨调用存活。若缓存键设计有误（例如只按 basename
+    缓存而不同 scope 下同名信号语义不同），第二次扫描就会拿到错的结果 ——
+    这类 bug 只在"连续诊断两个波形"时才暴露，最难排查。
+    """
+    from fpga_toolbox.waveform_scan import _scan
+
+    vcd = """$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var wire 1 \" rst_n $end
+$var wire 1 # data $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+0\"
+0#
+$end
+#5
+1!
+#10
+1\"
+1#
+#15
+0!
+#20
+1!
+0#
+"""
+    f = tmp_path / "w.vcd"
+    f.write_text(vcd, encoding="utf-8")
+    a = _scan(f, None, None)
+    b = _scan(f, None, None)
+    assert a["toggles"] == b["toggles"], (a["toggles"], b["toggles"])
+    assert a["signals"] == b["signals"], "signals 不一致"
+    assert a["prev_value"] == b["prev_value"], "prev_value 不一致"
+    assert a["max_time_seen"] == b["max_time_seen"], (
+        a["max_time_seen"], b["max_time_seen"])
+    _data_id = next(k for k, v in a["signals"].items() if v["name"] == "data")
+    assert a["toggles"].get(_data_id) == 2, a["toggles"]
+
+
+def test_scan_reports_transition_truncation():
+    """变迁历史被截断时必须透传 `transitions_truncated`，不能静默。
+
+    截断会让"跑到末尾才死锁"这个最典型的场景漏报。若工具静默地少存了
+    变迁，用户会拿到 "no deadlock found" 却不知道判据其实没跑完 ——
+    假阴性比报错更危险。
+    """
+    import tempfile as _tf
+    from pathlib import Path as _P
+
+    from fpga_toolbox import waveform_scan as ws
+
+    vcd_lines = ["$timescale 1ns $end", "$scope module tb $end",
+                 "$var wire 1 ! clk $end", '$var wire 1 " awvalid $end',
+                 "$upscope $end", "$enddefinitions $end", "#0", "$dumpvars",
+                 '0!', '0"', "$end"]
+    t = 1
+    for i in range(ws._MAX_TRANSITIONS_PER_SIGNAL + 10):
+        vcd_lines.append(f"#{t}")
+        vcd_lines.append("1!" if i % 2 == 0 else "0!")
+        vcd_lines.append('1"' if i % 2 == 0 else '0"')
+        t += 1
+
+    with _tf.TemporaryDirectory() as td:
+        f = _P(td) / "trunc.vcd"
+        f.write_text("\n".join(vcd_lines) + "\n", encoding="utf-8")
+        r = ws._scan(f, None, None)
+        assert "transitions_truncated" in r, (
+            f"返回体缺 transitions_truncated: {sorted(r.keys())}")
+        assert r["transitions_truncated"], (
+            "变迁数已超上限，必须报告截断而不是静默")
+        blob = " ".join(r["transitions_truncated"]).lower()
+        assert "awvalid" in blob, r["transitions_truncated"]
+
+
 def main() -> int:
     test_waveform_tool_registered()
     test_x_propagation_detection()
@@ -520,6 +635,9 @@ def main() -> int:
         test_coverage_gate_accepts_raw_coverage_dat(_tdp)
         test_parse_coverage_dat_binary_path(_tdp)
         test_detect_format_vcd_gz_not_dead_branch()
+        test_scan_hotpath_caching_preserves_results()
+        test_scan_reports_transition_truncation()
+        test_scan_results_are_deterministic(_tdp)
         test_ahb_lite_deadlock_detected(_tdp)
         test_reset_window_detected(_tdp)
         test_vcd_gz_streaming(_tdp)

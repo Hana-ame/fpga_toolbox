@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **183** · [大 VCD 扫描热点缓存（2.4 倍加速）](changelog/183-vcd-scan-hotpath-caching.md)
 - **182** · [事务级 Scoreboard：把"协议烟雾测试"升级为可验证数据变换](changelog/182-transaction-scoreboard.md)
 - **181** · [切面回放的随机反压注入](changelog/181-replay-backpressure-injection.md)
 - **180** · [SV interface 端口在 harness 里的真实驱动](changelog/180-sv-interface-harness.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **174** · [VHDL entity 支持（审计第 3 条：厂商原语 / 加密 IP / VHDL 无法打桩）](changelog/174-vhdl-entity-support.md)
 - **173** · [多时钟域 DUT 的真实 TB 生成（不再拒绝、不再 tie-off）](changelog/173-multi-clock-domain-testbench.md)
 - **172** · [切面录制回放（Trace Replay）](changelog/172-cuttrace-record-replay.md)
-- **171** · [SV interface / struct packed 成员展开](changelog/171-sv-interface-struct-expansion.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

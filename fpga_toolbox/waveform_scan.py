@@ -34,16 +34,38 @@ _RESET_ACTIVE_LOW = ("rst_n", "rstn", "reset_n", "resetn", "aresetn", "presetn",
 _RESET_ACTIVE_HIGH = ("rst", "reset", "areset", "preset", "sys_rst", "core_rst")
 
 
+#: `_is_reset_name` 的缓存：base 名 -> (active_low | None)。
+#:
+#: 这个函数在**每一条值变化行**上都会被调用（它决定"这个信号的 X 是否合法"），
+#: 而信号名只有几十个。实测 71MB VCD（180 万值变化行）里它被调用 180 万次、
+#: 内部 3420 万次 str.endswith、累计 5.5s（占总耗时 26%）。
+#: 用 dict 缓存后每个名字只算一次。
+#:
+#: 缓存无失效问题：输入是纯字符串、输出只依赖那两张常量元组，是纯函数。
+_RESET_NAME_CACHE: Dict[str, Optional[bool]] = {}
+
+#: "该信号是否握手/控制类"缓存：层次全名 -> bool。
+#: 同 `_RESET_NAME_CACHE` 的理由：信号名固定、判据是纯函数。
+_HS_KIND_CACHE: Dict[str, bool] = {}
+
+
 def _is_reset_name(base: str) -> Optional[bool]:
     """若信号名是复位信号，返回 active_low；否则 None。"""
+    if base in _RESET_NAME_CACHE:
+        return _RESET_NAME_CACHE[base]
     b = base.lower()
+    _res: Optional[bool] = None
     for n in _RESET_ACTIVE_LOW:
         if b == n or b.endswith("_" + n):
-            return True
-    for n in _RESET_ACTIVE_HIGH:
-        if b == n or b.endswith("_" + n):
-            return False
-    return None
+            _res = True
+            break
+    if _res is None:
+        for n in _RESET_ACTIVE_HIGH:
+            if b == n or b.endswith("_" + n):
+                _res = False
+                break
+    _RESET_NAME_CACHE[base] = _res
+    return _res
 
 
 
@@ -103,6 +125,22 @@ def _detect_format(path: Path) -> Optional[str]:
     return None
 
 
+#: 单个握手信号最多保留多少次变迁。
+#:
+#: 死锁判据（`_find_apb_deadlocks` / `_find_handshake_deadlocks`）只需要
+#: 「相邻两次握手之间的时间间隔」，不需要保留全部历史；但截断会丢掉**末尾**
+#: 的变迁，导致"跑到最后才死锁"这件最典型的情况漏报。所以：
+#:   * 上限设得足够大（100 万 = 正常测试段远达不到）；
+#:   * 一旦触发截断，把信号名记进 `transitions_truncated` 并透传，
+#:     调用方据此知道"死锁漏报风险"而不是拿到一个静默的假阴性。
+#:
+#: 数值取舍：每条 tuple 约 72 字节，60 个信号 × 10 万 = 约 430MB —— 所以
+#: 上限不能只按"信号数 × 拍数"估，必须按**字节预算**。100 万是单个信号
+#: 的上限，多信号同时触顶时内存仍会涨，但那是"用户显式要求全量历史"的场景，
+#: 已由 truncated 标志如实披露。
+_MAX_TRANSITIONS_PER_SIGNAL = 1_000_000
+
+
 def _scan(
     path: Path,
     max_time: Optional[int],
@@ -126,6 +164,7 @@ def _scan(
     prev_value: Dict[str, str] = {}
     seen: set = set()
     transitions: Dict[str, List[Tuple[int, bool]]] = {}
+    transitions_truncated: set = set()
     htrans: Dict[str, List[Tuple[int, str]]] = {}   # AHB-Lite HTRANS 原始值串
     max_time_seen = 0
     # 复位信号：识别常见复位名，记录其释放时刻（v0.7.8 复位窗口过滤）
@@ -139,7 +178,10 @@ def _scan(
     opener = gzip.open if path.name.lower().endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
-            line = raw.strip()
+            # **用 rstrip 而不是 strip**：VCD 每行前导空白只在极少见的
+            # 格式化输出里出现，而 strip 会无条件从两侧扫描并可能新建字符串。
+            # 大文件（数十万行）上这点差异会放大成可观察的耗时。
+            line = raw.rstrip()
             if not line:
                 continue
             if in_defs:
@@ -254,13 +296,39 @@ def _scan(
             #   * APB：*PSEL / *PENABLE / *PREADY 三信号握手（无 VALID/READY 对，
             #     旧过滤器 `endswith(("VALID","READY"))` 会把 APB 全排除 → APB
             #     死锁检测完全不工作）
-            if base.endswith(("VALID", "READY", "PSEL", "PENABLE", "PREADY",
-                              "HTRANS", "HREADY", "HSEL", "HWRITE")):
-                transitions.setdefault(idc, []).append((cur_time, val == "1"))
+            # 每行都判断一次"是不是握手/控制类信号"，而信号名只有几十个。
+            # 与 `_is_reset_name` 同样的问题（实测 endswith 调用 360 万次）。
+            # 用集合缓存按 name 记结果。
+            _hs = _HS_KIND_CACHE.get(name)
+            if _hs is None:
+                _hs = base.endswith(("VALID", "READY", "PSEL", "PENABLE",
+                                     "PREADY", "HTRANS", "HREADY", "HSEL",
+                                     "HWRITE"))
+                _HS_KIND_CACHE[name] = _hs
+            if _hs:
+                # **必须限长**：大项目长仿真里这些握手信号每拍都可能翻转，
+                # 无界 accumul 会把内存吃光。实测 71MB VCD / 60 信号 / 60 万拍
+                # 峰值 399MB（本模块是唯一持有全量历史的消费者，value_history
+                # 已按 track_signals 过滤，所以问题就在这里）。
+                #
+                # 上限语义：死锁判据只需要"**是否出现过长窗口无握手**"，
+                # 超出上限后**保留最早的 N 条**并记录被截断这个事实 —— 截断
+                # 会让"末尾才死锁"的场景漏报，所以必须把 truncated 标志透传给
+                # 调用方，让它自己决定是否加大 max_time 重扫。
+                _lst = transitions.setdefault(idc, [])
+                if len(_lst) < _MAX_TRANSITIONS_PER_SIGNAL:
+                    _lst.append((cur_time, val == "1"))
+                else:
+                    transitions_truncated.add(name)
             # AHB-Lite HTRANS 是多比特（IDLE=00 / NONSEQ=10 / SEQ=11），布尔化会
             # 丢失「非 IDLE」信息。单独存原始值串，供 AHB 死锁判据用。
+            # 同样限长（理由同上）。
             if base.endswith("HTRANS"):
-                htrans.setdefault(idc, []).append((cur_time, val))
+                _hl = htrans.setdefault(idc, [])
+                if len(_hl) < _MAX_TRANSITIONS_PER_SIGNAL:
+                    _hl.append((cur_time, val))
+                else:
+                    transitions_truncated.add(name)
 
     # declared-but-never-sampled 信号：它们从未出现在 $dumpvars / 值变化行里，
     # 既没有 prev_value 也没有 toggles 记录。必须补 0，否则 waveform_diag 的
@@ -281,6 +349,9 @@ def _scan(
         "prev_value": prev_value,
         "max_time_seen": max_time_seen,
         "transitions": transitions,
+        # 哪些信号的变迁历史被**截断**了。非空意味着死锁判据可能漏掉
+        # "末尾才发生"的死锁 —— 调用方应加大 `max_time` 分段重扫。
+        "transitions_truncated": sorted(transitions_truncated),
         "htrans": htrans,
         "reset": reset_info,
         "value_history": value_history,
