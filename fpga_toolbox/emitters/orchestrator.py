@@ -18,7 +18,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.types import err_result, ok_result
 from ..iface_extractor import tool_extract_interfaces
@@ -36,10 +36,63 @@ from .ethernet import _emit_ethernet_tb
 from .hbm import _emit_hbm_tb
 from .i2c import _emit_i2c_tb
 from .pcie import _emit_pcie_tb
-from .postprocess import _emit_icarus_script, _emit_run_script, add_lint_off, add_waveform_dump
+from .postprocess import (
+    _emit_icarus_script,
+    _emit_run_script,
+    add_extra_clocks,
+    add_lint_off,
+    add_waveform_dump,
+)
 from .spi import _emit_spi_tb
 from .uart import _emit_uart_tb
 from .wishbone import _emit_wishbone_tb
+
+
+def _clock_half_period_ns(port_name: str) -> float:
+    """给多时钟域的**附加**时钟挑一个半周期（ns），让各域频率不同。
+
+    单协议模板的主时钟固定在 10ns 周期（`always #5`，100MHz）。多时钟域
+    设计的意义就在于频率各异，所以附加时钟绝不能也写 #5——那样两个域在
+    仿真里完全同步，跨域握手变成同拍完成，等于把真实风险掩盖掉。真实的
+    CDC/异步 FIFO 缺陷恰恰只在**频率不同、相位漂移**时才暴露。
+
+    策略（确定性、可复现，不引入随机）：
+      1. 名字里带明确频率线索的按线索走：`*_200m` / `*_100mhz` → 对应半周期
+         （支持小数：200MHz 的半周期是 2.5ns，`timescale 1ns/1ps` 下合法）；
+      2. 常见的慢速域命名按语义给：`jtag`/`cfg`/`slow` 用慢时钟（半周期大）；
+         高频前缀 `gt`/`serdes`/`pcie`/`ddr` 用快时钟；
+      3. 兜底：按端口名稳定散列到一组互质档位（3/4/6/7/8/11/13），
+         保证同一份 RTL 每次生成结果一致（可复现性），而不同端口大概率
+         拿到不同档位。
+    """
+    import zlib
+
+    _n = port_name.lower()
+    # 1) 显式频率：`..._200m`、`...200mhz`、`..._50_mhz`
+    #
+    # 半周期必须是**浮点**：200MHz 的真实半周期是 2.5ns，取整成 2ns 实际
+    # 生成的是 250MHz —— 名不副实，用户按 200MHz 算的时序预算全部错位。
+    # `timescale 1ns/1ps` 允许 `#2.5`，所以直接保留小数即可（实测
+    # iverilog/verilator 都接受）。
+    m = re.search(r"(\d{2,4})\s*m(?:hz)?\b", _n)
+    if m:
+        try:
+            _mhz = int(m.group(1))
+            if 1 <= _mhz <= 4000:
+                return max(0.5, 1000.0 / (2.0 * _mhz))
+        except ValueError:
+            pass
+    # 2) 语义线索。**顺序很重要**：`gt_refclk` 里的 "ref" 不是"慢速参考时钟"，
+    # 而是高速收发器的参考时钟（100~300MHz）。旧顺序先匹配 "ref" 慢速组，
+    # 把 gt_refclk 判成 15.6MHz —— 比主时钟还慢 6 倍，与真实设计完全相反。
+    # 所以**高速线索优先**于慢速线索。
+    if any(k in _n for k in ("gt", "serdes", "pcie", "ddr", "hbm", "fast", "hs")):
+        return 2.0
+    if any(k in _n for k in ("jtag", "cfg", "conf", "slow", "32k", "xtal")):
+        return 32.0
+    # 3) 稳定散列到互质档位
+    _levels = (3.0, 4.0, 6.0, 7.0, 8.0, 11.0, 13.0)
+    return _levels[zlib.crc32(_n.encode("utf-8")) % len(_levels)]
 
 
 def emit_protocol_testbench(
@@ -256,26 +309,41 @@ def emit_protocol_testbench(
     # 而工具报 ok=True —— 用户拿到一个"能生成但永远跑不通"的 TB，且没有任何
     # 提示（实测三时钟模块）。
     #
-    # 现在收集了全部时钟（`clocks`），单协议模板只驱动一个时钟，所以多域必须
-    # 明确报错并说明怎么办。**宁可显式失败也不产出注定死锁的 TB。**
+    # 现在收集了全部时钟（`clocks`）。**单协议模板只驱动一个时钟**，所以多域
+    # DUT 必须额外接线；否则其余时钟域被 tie 死、DUT 永不离开复位——一份
+    # "能生成但永远跑不通"的 TB（实测三时钟模块，旧实现还报 ok=True）。
+    #
+    # 演进过程（用户审计第 4 条：单时钟/单复位假设锁死多域模块）：
+    #   1) 最初：静默只驱动第一个时钟，其余 tie 0 —— 死锁且无提示（最坏）；
+    #   2) 后来：直接拒绝生成，给出 3 条建议 —— 不再骗人，但用户拿不到 TB；
+    #   3) 现在：**真的生成**。模板仍在主时钟域跑完整激励（测试语义零回归），
+    #      其余时钟域由 add_extra_clocks 真实驱动：时钟按各自周期翻转、复位
+    #      与主复位同步释放。用户拿到的是能编译、能跑完、其余域不悬空的 TB。
+    #
+    # 各域频率不同才是多时钟域的意义所在，所以额外时钟的半周期**按名字
+    # 启发式分配**（有明确后缀的用后缀，否则用互质的几档），绝不三份都用 #5
+    # —— 同频多时钟在仿真里等于同步域，掩盖真实的跨域时序问题。
     _clocks = [c.get("port") for c in (m.get("clocks") or []) if c.get("port")]
     _resets = [r.get("port") for r in (m.get("resets") or []) if r.get("port")]
+    _extra_clocks: List[Tuple[str, float]] = []
+    _extra_resets: List[Tuple[str, bool]] = []
+    _multi_clock_notes: List[str] = []
+    # 主复位 = 模板将要驱动的那个（下面 rst_port 选的也是它）。
+    # 这里提前取出来，用于从"额外复位"里剔除它自己。
+    _primary_reset = (m.get("reset") or {}).get("port")
     if len(_clocks) > 1:
-        return err_result(
-            "emit_testbench",
-            f"Cannot emit a single-clock '{protocol or 'auto'}' testbench for "
-            f"{mod_name}: {len(_clocks)} clock ports detected ({', '.join(_clocks)}). "
-            f"The native protocol templates drive exactly one clock, so the other "
-            f"clock domain(s) would be tied off and the DUT would hang in reset "
-            f"(a testbench that generates but never completes). "
-            f"Options: (a) constrain the module to a single clock domain, "
-            f"(b) drive the extra clocks yourself in a hand-written wrapper, or "
-            f"(c) use `extract_interfaces` + a multi-clock harness "
-            f"(`clocks`/`resets` are reported there).",
-            data={"clock_ports": _clocks,
-                  "reset_ports": _resets,
-                  "multi_clock": True},
-        )
+        _extra_clocks = [(c, _clock_half_period_ns(c))
+                         for c in _clocks[1:]]
+        # **必须排除主复位**：`_resets` 是全部复位，而主复位已由模板驱动，
+        # 若不剔除会得到两行 `presetn = 1;`（实测生成 TB 里重复释放）。
+        # 额外复位要携带**各自极性**：混合极性 DUT（`presetn` active-low +
+        # `user_rst` active-high）里，统一按 active-low 处理会把后者钉在复位。
+        _resets_meta = m.get("resets") or []
+        _extra_resets = [
+            (r.get("port"), bool(r.get("active_low", True)))
+            for r in _resets_meta
+            if r.get("port") and r.get("port") != _primary_reset
+        ]
     clk_port = (m.get("clock") or {}).get("port")
     rst_port = (m.get("reset") or {}).get("port")
     if not clk_port:
@@ -565,6 +633,35 @@ def emit_protocol_testbench(
                 data={"protocol": proto, "colliding_artifact": _out.name,
                       "rtl_file": str(_rtl_resolved)},
             )
+    # ---- 多时钟域：把其余时钟/复位真实接上（不 tie-off、不拒绝）----
+    # 顺序必须在 add_waveform_dump / add_lint_off **之前**：
+    #   * add_extra_clocks 往 DUT 例化体里加 `.aclk(aclk)` 连接，而
+    #     add_lint_off 会改 module 头部 pragma 区、dump 会往 initial 里插；
+    #     先把端口连接改完，后面两步的锚点匹配更稳；
+    #   * 更重要的是 add_extra_clocks 失败时要能干净地回退成"拒绝生成"，
+    #     不能让已经注入的 dump/lint_off 残留在半成品上。
+    if _extra_clocks or _extra_resets:
+        tb_src, _mc_notes = add_extra_clocks(
+            tb_src, _extra_clocks, _extra_resets, rst)
+        _multi_clock_notes.extend(_mc_notes)
+        # 任何一条 SKIPPED 说明都意味着多时钟接线**没做完整**。此时若照常
+        # 落盘，用户拿到的 TB 会声明了时钟却没接（或没翻转）——比直接拒绝
+        # 更危险：它看起来"生成了"。所以整体降级为显式失败，并说明原因。
+        _skipped = [n for n in _mc_notes if "SKIPPED" in n]
+        if _skipped:
+            return err_result(
+                "emit_testbench",
+                f"Cannot emit a multi-clock '{proto}' testbench for {mod_name}: "
+                f"{len(_clocks)} clock domains detected ({', '.join(_clocks)}) but the "
+                f"'{{proto}}' template's shape prevented wiring the extra clocks: "
+                + "; ".join(_skipped)
+                + ". Refusing to emit a testbench that declares but never connects "
+                  "those clocks - it would generate, compile, and then hang or "
+                  "silently leave those domains unverified.",
+                data={"clock_ports": _clocks, "reset_ports": _resets,
+                      "multi_clock": True, "clock_notes": _mc_notes},
+            )
+
     # 先注入波形 dump，再套 lint_off：dump 要落在 initial 块内，
     # 而 lint_off 改的是 module 头部之后的 pragma 区，两者互不干扰。
     tb_with_dump = add_waveform_dump(tb_src, top_module)
@@ -690,6 +787,14 @@ def emit_protocol_testbench(
             },
             "uncovered_interfaces": _uncovered,
             "other_candidate_modules": _other_modules,
+            # 多时钟域接线说明必须回传：调用方要能知道"这份 TB 到底驱动了
+            # 哪几个时钟域、各是什么频率、额外复位按什么极性释放"。旧实现
+            # 把 add_extra_clocks 的 notes 收集了却没放进返回体（实测 keys
+            # 里没有 multi_clock_notes），用户无从判断多域是否真的被接上。
+            "multi_clock": len(_clocks) > 1,
+            "clock_ports": _clocks,
+            "reset_ports": _resets,
+            "multi_clock_notes": _multi_clock_notes,
         },
         diagnostics=_diags,
     )

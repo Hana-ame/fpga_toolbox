@@ -303,6 +303,10 @@ CanonSignal(name="pstrb",  direction="in", width_role="strb", required=False)</c
     ),
 ),</code></pre></div>
 <p>若 <code>emit_testbench</code> 尚无该协议的模板，会明确报告 「detected but this emitter has no testbench template」，而不是误用其它协议的 模板生成一个错误的 TB。</p>
+<p><strong>多时钟域 DUT</strong>（<code>pclk</code> + <code>aclk</code> + <code>user_clk</code> 这类）不再被拒绝，也不再被 tie-off 成死锁：模板仍在<strong>主时钟域</strong>跑完整激励（测试语义零回归），其余时钟域 由生成器真实驱动 —— 时钟按<strong>各自周期</strong>翻转、复位按<strong>各自极性</strong>同步释放。 返回体带 <code>multi_clock: true</code>、<code>clock_ports</code>、<code>reset_ports</code> 与 <code>multi_clock_notes</code>（逐条说明接了几个域、各是什么频率、复位按什么极性释放）。</p>
+<p>两处设计是刻意的，因为省掉它们就会掩盖真实缺陷：</p>
+<ul><li><strong>附加时钟不与主时钟同频</strong>。三份 <code>always #5</code> 会让多域在仿真里等价于同步域，<p>跨域握手退化成同拍完成 —— 真实的 CDC / 异步 FIFO 缺陷恰恰只在频率不同、 相位漂移时才暴露。半周期按端口名确定性推导：<code>axi_clk_200m</code> → 2.5ns、 <code>gt</code>/<code>serdes</code>/<code>pcie</code>/<code>ddr</code> → 2ns、<code>jtag</code>/<code>cfg</code>/<code>32k</code> → 32ns，无线索时用端口名 CRC32 稳定散列到互质档位（可复现）。</p></li><li><strong>复位极性逐个携带</strong>。混合极性 DUT（<code>presetn</code> active-low + <code>user_rst</code><p>active-high）里统一按 active-low 处理，会把 <code>user_rst</code> 域<strong>永久钉在复位</strong>， 而 TB 照常跑完报 PASS —— 这是「看起来通过、实际没验证」的假通过。</p></li></ul>
+<p>任一接线锚点找不到（模板形态变了）时<strong>整体回退为 <code>err_result</code></strong>，不落盘 「声明了时钟却没接/没翻转」的半成品。实测三时钟域 APB 寄存器堆：8/8 检查 通过，VCD 上升沿数 <code>pclk=27</code> / <code>aclk=22</code> / <code>user_clk=19</code>（三数不同即证明 各域以不同频率真实翻转）。</p>
 <h4 id="validate_contract-契约校验"><code>validate_contract</code> — 契约校验</h4>
 <p>校验 YAML/JSON 边界契约与寄存器位域规则。</p>
 <div class="code-block"><div class="code-lang">shell</div><pre><code>python3 -m fpga_toolbox validate_contract --spec-path /tmp/bad_spec.yaml</code></pre></div>

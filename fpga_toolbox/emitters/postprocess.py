@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import shlex
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from .pcie import _PCIE_GENS, _PCIE_LANES
 
@@ -95,6 +95,174 @@ def add_waveform_dump(tb_src: str, top_module: str) -> str:
         if close > 0:
             out = out[:close] + decl + out[close:]
     return out
+
+
+def add_extra_clocks(tb_src: str, extra_clocks: List[Tuple[str, float]],
+                     extra_resets: List[Tuple[str, bool]],
+                     rst: str) -> Tuple[str, List[str]]:
+    """给「多时钟域 DUT」的单协议 TB 补上其余时钟/复位，使其**不死锁**。
+
+    背景（用户审计的第 4 条工程难点）：协议模板天生只有**一个**时钟
+    `{clk}`，而真实 DUT 常常有 2~3 个时钟域（`pclk`/`aclk`/`user_clk`）。
+    旧实现遇到多时钟直接拒绝生成（宁可显式失败也不产出死锁 TB）——这比
+    静默 tie-off 好，但**用户拿到的是「工具不支持」而不是能跑的 TB**。
+
+    真正的修法：模板仍然只有在**主时钟域**（协议所在域）跑激励，但其余
+    时钟域必须被**真实驱动**——它们的时钟要翻转、复位要释放。这样：
+      * 主域的逻辑照常被验证（激励不变，测试语义零回归）；
+      * 其它域不是被 tie 死，而是空转等待：只要 DUT 的跨域逻辑不依赖这些
+        域上的总线事务，仿真就能正常跑完而不是永久挂起；
+      * 跨域握手若真的需要激励，用户能直接在这份 TB 上补（比从零写省事）。
+
+    参数：
+      extra_clocks: [(port_name, half_period_ns)]，非主时钟，各自周期可不同
+                     （half_period 可为 float：200MHz 的真实半周期是 2.5ns，
+                     `#2.5` 在 timescale 1ns/1ps 下合法，取整会名不副实）
+                     （多时钟域的意义就在于频率不同，不能三份全 #5）。
+      extra_resets: [(port_name, active_low)]，非主复位端口名**及其极性**。
+                     极性必须逐个携带：DUT 里 `presetn`(active-low) 与
+                     `user_rst`(active-high) 会**同时存在**。旧实现一律按
+                     active-low 处理（声明 `= 0`、释放成 `= 1`），对
+                     `user_rst` 恰好反相 —— 该域永远停在复位，DUT 内部
+                     逻辑永不启动，而 TB 照常跑完、报 PASS。这是"看起来
+                     通过、实际没验证"的假通过，比编译失败危险得多。
+      rst:          主复位名，仅用于定位"释放"那一行的位置与缩进。
+
+    返回 (改后的 TB 源码, 注入的诊断说明列表)。若模板形态变了导致无法安全
+    注入，返回**原样源码 + 说明**，由调用方决定是否降级为拒绝——绝不静默
+    产出一份「看起来支持多时钟、实际没接线」的 TB。
+    """
+    if not extra_clocks and not extra_resets:
+        return tb_src, []
+    notes: List[str] = []
+    out = tb_src
+
+    # ---- 1) 声明：主时钟那行 `logic clk = 0, rst = 0;` 之后追加声明 ----
+    # 不能简单追加到 module 顶部：模板里 `int errs = 0;` 等声明位置不一，
+    # 找一个**确定存在**的锚点更稳。用第一个 `always #`（时钟生成行）。
+    _clk_gen = re.search(r"^([ \t]*)always\s+#", out, flags=re.M)
+    if _clk_gen is None:
+        return tb_src, [
+            "multi-clock support SKIPPED: could not find the template's clock "
+            "generator (`always #...`) to anchor the extra clock declarations; "
+            "the emitted TB drives only the primary clock domain."
+        ]
+
+    decl_lines: List[str] = []
+    # 额外时钟：logic <n> = 0;
+    for _name, _half in extra_clocks:
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_$]*$", _name):
+            return tb_src, [f"multi-clock support SKIPPED: invalid clock port name {_name!r}"]
+        decl_lines.append(f"  logic {_name} = 0;")
+    for _name, _alow in extra_resets:
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_$]*$", _name):
+            return tb_src, [f"multi-clock support SKIPPED: invalid reset port name {_name!r}"]
+        # 初始值 = "处于复位中"的合法电平：active-low 是 0，active-high 是 1。
+        # 若这里不看极性，active-high 复位会被声明成 0（=已释放），后面又
+        # "释放"成 1（=重新复位）—— 整份 TB 里该域从未真正复位过。
+        _init = 0 if _alow else 1
+        decl_lines.append(f"  logic {_name} = {_init};")
+
+    # 2) 时钟翻转
+    toggles: List[str] = []
+    for _name, _half in extra_clocks:
+        # 保留小数（200MHz -> #2.5），不要 int 掉；下限 0.5ns 防止退化成 #0
+        _h = max(0.5, float(_half))
+        _hs = f"{_h:g}"
+        toggles.append(f"  always #{_hs} {_name} = ~{_name};")
+
+    # **声明与翻转必须一次性插好、且声明在前**。分两次插在同一个 ins_at
+    # 会让后插的翻转语句跑到先插的声明**之前**（第二次插入点把偏移推后），
+    # 生成 `always #4 aclk = ~aclk;` 出现在 `logic aclk = 0;` 上方 ——
+    # 编译报 `Can't find definition of variable: 'aclk'`。这个错误只在
+    # 真跑一遍模板时才暴露，静读代码看不出来。
+    ins_at = _clk_gen.start()
+    block = "\n".join(decl_lines + toggles) + "\n"
+    out = out[:ins_at] + block + out[ins_at:]
+    notes.append(
+        f"declared {len(extra_clocks)} extra clock(s) {[c[0] for c in extra_clocks]} "
+        f"and {len(extra_resets)} extra reset(s) {extra_resets}"
+    )
+    notes.append(
+        "extra clocks now toggle independently: "
+        + ", ".join(f"{n} (half-period {max(0.5, float(h)):g}ns)" for n, h in extra_clocks)
+    )
+
+    # ---- 3) DUT 例化的端口连接 ----
+    # 模板例化形如：
+    #   {mod} dut (
+    #     .{clk}({clk}), .{rst}({rst}), ...
+    #   );
+    # 需要把多余时钟/复位接进去，否则 Verilator 报 PINMISSING（或更糟：
+    # DUT 内部这些端口悬空，域内逻辑行为未定义）。
+    # 只认 `<TypeName> dut (` 形态，且 `dut` 后面紧跟 `(`。像
+    # `dut u_dut_hack;` 这类以 dut 起头的**声明**不能误匹配。
+    _inst = re.search(r"^([ \t]*)(\w+)\s+dut\s*\(\s*$", out, flags=re.M)
+    if _inst is None:
+        # 形态变了：回滚全部注入，宁可原样返回也不产出半接线 TB
+        return tb_src, [
+            "multi-clock support SKIPPED: could not locate the DUT instantiation "
+            "(`<mod> dut (`), so the extra clocks cannot be connected; refusing to "
+            "emit a TB that declares but does not wire them."
+        ]
+    # 找该例化的结束 `);`
+    _open = out.index("(", _inst.start())
+    _depth, _close = 0, -1
+    for _i in range(_open, len(out)):
+        if out[_i] == "(":
+            _depth += 1
+        elif out[_i] == ")":
+            _depth -= 1
+            if _depth == 0:
+                _close = _i
+                break
+    if _close < 0:
+        return tb_src, ["multi-clock support SKIPPED: unbalanced parentheses in DUT instantiation"]
+    _body = out[_open + 1:_close]
+    _conns = []
+    for _name, _half in extra_clocks:
+        _conns.append(f".{_name}({_name})")
+    for _name, _alow in extra_resets:
+        _conns.append(f".{_name}({_name})")
+    # 已有连接以 `,` 结尾吗
+    _stripped = _body.rstrip().rstrip(",")
+    _new_body = _stripped + ", " + ", ".join(_conns) + "\n  "
+    out = out[:_open + 1] + _new_body + out[_close:]
+    notes.append(f"wired into DUT: {', '.join(_conns)}")
+
+    # ---- 4) 复位释放：主复位释放那一行后面同步释放其余复位 ----
+    # 模板形态：`  {rst} = 1;`（active-low 下语义是「释放」；极性改写在前
+    # 一步已完成，所以这里只按**当前文本**里 rst 的那条赋值抄一份）。
+    if extra_resets:
+        _m = re.search(rf"^([ \t]*){re.escape(rst)}\s*=\s*([01])\s*;", out, flags=re.M)
+        if _m is None:
+            return tb_src, [
+                "multi-clock support SKIPPED: could not find the primary reset "
+                f"assignment (`{rst} = 0/1;`) to mirror onto the extra resets "
+                f"{[n for n, _ in extra_resets]}; refusing to leave them stuck in reset."
+            ]
+        _indent = _m.group(1)
+        # 插在**整行之后**：`_m.end()` 已经是 `;` 之后（正则含 `;`），
+        # 再加 1 会跳过换行符、把镜像语句挤到同一行尾，生成
+        # `presetn = 1;    aresetn = 1;` 之后又接上下一行 —— 实测形态
+        # `presetn = 1;\n    presetn = 1;\n    aresetn = 1;` 里出现的
+        # 重复与错位就来自这里。正确锚点是行尾换行处。
+        _line_end = out.find("\n", _m.end())
+        if _line_end < 0:
+            _line_end = len(out)
+        # **逐个按自己极性**写释放电平：active-low 释放 = 1，active-high = 0。
+        # 直接抄主复位的字面值会在混合极性的 DUT 上把某个域永久钉在复位。
+        _mirror = "".join(
+            f"{_indent}{n} = {1 if _alow else 0};\n" for n, _alow in extra_resets)
+        out = out[:_line_end + 1] + _mirror + out[_line_end + 1:]
+        notes.append(
+            "extra resets released together with "
+            f"'{rst}': "
+            + ", ".join(f"{n} -> {1 if alow else 0} "
+                        f"({'active-low' if alow else 'active-high'})"
+                        for n, alow in extra_resets))
+
+    return out, notes
 
 
 def _bash_path(p: Any) -> str:

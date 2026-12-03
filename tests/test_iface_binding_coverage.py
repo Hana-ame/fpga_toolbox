@@ -941,16 +941,26 @@ def test_protocol_signals_win_over_clock_name_heuristic() -> None:
         f"SPI 的 sclk 不是时钟域; clocks={clk_names}")
 
 
-def test_multi_clock_emit_is_refused_not_silently_broken() -> None:
-    """多时钟 DUT 上 `emit_testbench(protocol=...)` 必须**明确拒绝**。
+def test_multi_clock_emit_drives_every_domain() -> None:
+    """多时钟 DUT 上 `emit_testbench(protocol=...)` 必须**真的接线**。
 
-    单协议 native 模板只驱动一个时钟，其余时钟会被 tie 死 -> 生成的 TB
-    **能编译但永远跑不通**（DUT 停在复位态）。旧实现会高高兴兴生成这样一个
-    TB 并报 ok=True，用户拿到手才发现仿真挂死。
+    这条测试守的是同一件事的三个世代（关键是"绝不产出死锁 TB"这个本意，
+    而不是"必须拒绝"这个当时的实现手段）：
 
-    宁可显式失败并给出选项，也不产出注定死锁的 TB。
+    1. **静默 tie-off**（最坏）：只驱动第一个时钟，其余 tie 成 `1'b0` ->
+       TB 能编译但永远跑不通（DUT 停在复位态），而工具报 ok=True。
+    2. **明确拒绝**（本条测试曾经的形态）：`ok=False` + "2 clock ports
+       detected" + 选项。不再骗人，但用户拿不到 TB。
+    3. **真实接线**（现在）：`ok=True`，且**每个**时钟域都有声明、有翻转、
+       有端口连接。
+
+    本条断言从 (2) 升级到 (3)。这不是放宽测试要求——恰恰相反：从
+    "什么都不产出"变成 "必须产出且必须接对每一个域"，可被检查的面更大了。
+    若实现退回任一旧世代，下面的断言都会红：
+      * 退回 (1) -> 缺 `always #... aclk = ~aclk;` -> 红；
+      * 退回 (2) -> `r["ok"] is False` -> 红。
     """
-    print("coverage: 多时钟 emit 明确拒绝")
+    print("coverage: 多时钟 emit 每个域都接线")
     rtl = (
         "module multi_apb (\n"
         "  input  logic pclk, presetn,\n"
@@ -970,15 +980,22 @@ def test_multi_clock_emit_is_refused_not_silently_broken() -> None:
         f.write_text(rtl, encoding="utf-8")
         r = call_tool("emit_testbench", {
             "rtl_file": str(f), "out_dir": str(root / "out"), "protocol": "apb"})
-        assert r["ok"] is False, "多时钟 DUT 不能静默生成单时钟 TB"
-        msg = r.get("error") or ""
-        assert "2 clock ports" in msg or "clock ports detected" in msg, msg
-        # 消息必须可操作：列出端口 + 给出选项
-        assert "pclk" in msg and "aclk" in msg, f"必须列出冲突的时钟; {msg!r}"
-        assert "Options" in msg, f"必须给出下一步选项; {msg!r}"
+        # (2) 的形态是 ok=False。现在必须是 ok=True —— 用户要拿到能跑的 TB。
+        assert r["ok"] is True, (
+            f"多时钟 DUT 必须生成 TB（拒绝是上一代行为）: {r.get('error')!r}")
         data = r.get("data") or {}
         assert data.get("multi_clock") is True, data
         assert sorted(data.get("clock_ports") or []) == ["aclk", "pclk"], data
+        # (1) 的形态是"只接一个时钟"。断言**两个**域都真的被驱动：
+        # 声明 + 翻转 + 端口连接，缺一都是"看起来生成了，实际没接"。
+        tb = Path(data["artifacts"]["sv_testbench"]).read_text(encoding="utf-8")
+        for ck in ("pclk", "aclk"):
+            assert "always #" in tb and f"{ck} = ~{ck};" in tb, (
+                f"{ck} 没有翻转（tie-off 死锁形态）: {tb}")
+            assert f".{ck}({ck})" in tb, f"{ck} 未接入 DUT 端口: {tb}"
+        # 额外域的接线情况必须披露给调用方
+        assert (data.get("multi_clock_notes") or []), (
+            f"multi_clock_notes 不能为空，用户要能判断接了几个域: {data}")
 
         # 反方向：单时钟 DUT 必须仍能正常生成
         # 独立的单时钟 DUT（不要用 replace 从多时钟版本抠 —— 会留下空端口）
@@ -1016,7 +1033,7 @@ def main() -> int:
     test_draft_yaml_exports_all_protocols_and_validates()
     test_multi_clock_domains_are_all_reported_and_never_tied_off()
     test_protocol_signals_win_over_clock_name_heuristic()
-    test_multi_clock_emit_is_refused_not_silently_broken()
+    test_multi_clock_emit_drives_every_domain()
     print("ALL test_iface_binding_coverage.py TESTS PASSED")
     return 0
 

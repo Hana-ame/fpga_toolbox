@@ -279,6 +279,28 @@ python3 -m fpga_toolbox extract_interfaces --rtl-file examples/multi_bus_ref/pci
 「detected but this emitter has no testbench template」，而不是误用其它协议的
 模板生成一个错误的 TB。
 
+**多时钟域 DUT**（`pclk` + `aclk` + `user_clk` 这类）不再被拒绝，也不再被
+tie-off 成死锁：模板仍在**主时钟域**跑完整激励（测试语义零回归），其余时钟域
+由生成器真实驱动 —— 时钟按**各自周期**翻转、复位按**各自极性**同步释放。
+返回体带 `multi_clock: true`、`clock_ports`、`reset_ports` 与
+`multi_clock_notes`（逐条说明接了几个域、各是什么频率、复位按什么极性释放）。
+
+两处设计是刻意的，因为省掉它们就会掩盖真实缺陷：
+
+- **附加时钟不与主时钟同频**。三份 `always #5` 会让多域在仿真里等价于同步域，
+  跨域握手退化成同拍完成 —— 真实的 CDC / 异步 FIFO 缺陷恰恰只在频率不同、
+  相位漂移时才暴露。半周期按端口名确定性推导：`axi_clk_200m` → 2.5ns、
+  `gt`/`serdes`/`pcie`/`ddr` → 2ns、`jtag`/`cfg`/`32k` → 32ns，无线索时用端口名
+  CRC32 稳定散列到互质档位（可复现）。
+- **复位极性逐个携带**。混合极性 DUT（`presetn` active-low + `user_rst`
+  active-high）里统一按 active-low 处理，会把 `user_rst` 域**永久钉在复位**，
+  而 TB 照常跑完报 PASS —— 这是「看起来通过、实际没验证」的假通过。
+
+任一接线锚点找不到（模板形态变了）时**整体回退为 `err_result`**，不落盘
+「声明了时钟却没接/没翻转」的半成品。实测三时钟域 APB 寄存器堆：8/8 检查
+通过，VCD 上升沿数 `pclk=27` / `aclk=22` / `user_clk=19`（三数不同即证明
+各域以不同频率真实翻转）。
+
 #### `validate_contract` — 契约校验
 
 校验 YAML/JSON 边界契约与寄存器位域规则。

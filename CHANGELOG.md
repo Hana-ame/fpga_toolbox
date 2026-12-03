@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **173** · [多时钟域 DUT 的真实 TB 生成（不再拒绝、不再 tie-off）](changelog/173-multi-clock-domain-testbench.md)
 - **172** · [切面录制回放（Trace Replay）](changelog/172-cuttrace-record-replay.md)
 - **171** · [SV interface / struct packed 成员展开](changelog/171-sv-interface-struct-expansion.md)
 - **170** · [厂商原语 / 加密 IP 的端口级黑盒 Stub](changelog/170-vendor-primitive-stub.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **164** · [RTL 变体库固化 + Yosys 错误消息可操作化](changelog/164-rtl-variant-library-and-actionable-errors.md)
 - **163** · [用 20 个 Verilog 变体探测：CDC 两个静默漏检](changelog/163-verilog-variants-cdc-blindspots.md)
 - **162** · [P2-2 深化：Quartus 默认表格排版 + OpenLane 真实字段](changelog/162-quartus-table-and-openlane-fields.md)
-- **161** · [MCP P2：协作式取消 + progressToken 归属修正](changelog/161-mcp-cancel-and-progress-token.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
