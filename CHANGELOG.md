@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **180** · [SV interface 端口在 harness 里的真实驱动](changelog/180-sv-interface-harness.md)
 - **179** · [可组合多端口 harness：零悬空的中间段夹具底座](changelog/179-composable-multi-port-harness.md)
 - **178** · [实例参数传播 + 端口→时钟域映射](changelog/178-param-propagation-clock-domain.md)
 - **177** · [通用（非标准）接口抽象：valid/ready、存储口、控制/状态口](changelog/177-generic-interface-abstraction.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **171** · [SV interface / struct packed 成员展开](changelog/171-sv-interface-struct-expansion.md)
 - **170** · [厂商原语 / 加密 IP 的端口级黑盒 Stub](changelog/170-vendor-primitive-stub.md)
 - **169** · [生成的 run.sh 编译依赖闭包（多文件 + 宏 + package 顺序）](changelog/169-run-script-dependency-closure.md)
-- **168** · [多时钟/多复位：全部报告 + 不再 tie 死 + emit 明确拒绝](changelog/168-multi-clock-domain-and-tieoff.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

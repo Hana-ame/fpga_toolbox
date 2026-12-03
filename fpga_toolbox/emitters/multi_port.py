@@ -76,12 +76,16 @@ class PortBinding:
     #: 在接口里的角色（`"valid"` / `"data"` / `"pclk"` / ...）
     role: Optional[str] = None
     #: 该端口怎么接线：`bus` / `generic` / `clock` / `reset` / `observe` / `tie`
+    #: / `sv_interface`（端口是 SV interface 类型，必须实例化 interface）
     how: str = "observe"
+    #: `how == "sv_interface"` 时的元数据：{interface_type, modport, members}
+    sv_interface: Optional[Dict[str, Any]] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return {"port": self.port, "direction": self.direction,
                 "width": self.width, "iface": self.iface,
-                "role": self.role, "how": self.how}
+                "role": self.role, "how": self.how,
+                "sv_interface": self.sv_interface}
 
 
 @dataclass
@@ -188,6 +192,22 @@ def plan_harness(
                 f"protocol '{proto}'; its ports are wired as observers only "
                 f"(the DUT will be idle on that interface - do not read a "
                 f"PASS on other interfaces as covering it)")
+        # **SV interface 端口的 port_map 值是 `<port>.<member>`**（展开结果），
+        # 而 DUT 顶层只有一个 interface 端口 `<port>`。若把 `apb.psel` 原样
+        # 登记成端口名，会生成 `logic h_apb.psel;` —— 语法错误（点号不是合法
+        # 标识符），编译直接失败。实测：
+        #   tb_...sv:16: syntax error / Syntax error in variable list
+        # 所以这里只登记该 interface 端口本身，成员由下面的 sv_interface
+        # 分支单独处理（用真实成员名驱动 interface 实例）。
+        _svif_port = (i.get("sv_interface") or {}).get("port")
+        if _svif_port:
+            _svif_port = str(_svif_port)
+            row = port_names.setdefault(
+                _svif_port, {"name": _svif_port, "direction": "interface",
+                             "width": 0})
+            row["iface"] = f"sv_interface:{_svif_port}"
+            row["role"] = "interface"
+            continue
         for canon, pn in pm.items():
             pn = str(pn)
             row = port_names.setdefault(pn, {"name": pn, "direction": "",
@@ -231,6 +251,49 @@ def plan_harness(
                 f"inputs from the documented defaults and log the outputs, but "
                 f"a fixed-latency protocol may need explicit wait cycles.")
 
+    # ---- SV interface 端口 -> 必须实例化 interface，不能当标量连 ----
+    #
+    # 审计第 2 类第 2 条的后半部分：「SV interface/modport 未真正展开...遇到
+    # SV interface 端口会直接拒绝生成」。extract_interfaces 展开成员后，harness
+    # 这一侧也必须真的实例化 interface 并驱动其成员，否则生成物编译失败。
+    #
+    # 实测（不当回事时）：DUT 端口 `apb_if.slave apb` 被当成普通端口生成
+    # `logic h_apb;` + `.apb(h_apb)` —— 编译报
+    #     error: port `apb' is not a port of dut_svif / syntax error
+    # 因为 `h_apb` 是标量而 DUT 要的是 interface 实例。
+    _sv_if_by_port: Dict[str, Dict[str, Any]] = {}
+    for i in (module.get("interfaces") or []):
+        svif = i.get("sv_interface") or {}
+        port = svif.get("port")
+        if not port:
+            continue
+        members = dict(i.get("port_map") or {})
+        # port_map 的 key 是 canonical 名，value 是 `apb.psel` 形式
+        _sv_if_by_port[str(port)] = {
+            "interface_type": str(svif.get("interface_type") or ""),
+            "modport": str(svif.get("modport") or ""),
+            # canonical -> 成员名
+            "members": {str(k): str(v).split(".")[-1]
+                        for k, v in members.items()},
+            "protocol": str(i.get("protocol") or ""),
+        }
+        plan.interfaces.append({
+            "iface_id": f"sv_interface:{port}",
+            "kind": "sv_interface",
+            "protocol": str(i.get("protocol") or ""),
+            "group": str(port),
+            "role_map": {str(k): str(v).split(".")[-1]
+                         for k, v in members.items()},
+            "interface_type": str(svif.get("interface_type") or ""),
+            "modport": str(svif.get("modport") or ""),
+        })
+        if not members:
+            plan.warnings.append(
+                f"SV interface port '{port}' ({svif.get('interface_type')}) "
+                f"could not be expanded (no member information). The harness "
+                f"instantiates it but cannot drive its members - pass the "
+                f"interface definition file via staged_rtl_files.")
+
     # ---- 生成绑定 ----
     for pn, row in sorted(port_names.items()):
         direction = str(row.get("direction") or "")
@@ -245,6 +308,13 @@ def plan_harness(
             plan.bindings.append(PortBinding(
                 pn, "input", 1, how="reset",
                 role="reset_active_low" if alow else "reset_active_high"))
+            continue
+        # SV interface 端口优先级最高：它不是普通信号
+        if pn in _sv_if_by_port:
+            plan.bindings.append(PortBinding(
+                pn, direction, width, iface=f"sv_interface:{pn}",
+                role="interface", how="sv_interface",
+                sv_interface=_sv_if_by_port[pn]))
             continue
         if row.get("iface"):
             plan.bindings.append(PortBinding(
@@ -314,10 +384,24 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     for b in plan.bindings:
         if b.how in ("clock", "reset"):
             continue          # 时钟/复位单独声明
+        if b.how == "sv_interface":
+            # interface 实例本身要声明（下面单独一段），这里不生成 logic
+            continue
         if b.port in seen_decl:
             continue
         seen_decl.add(b.port)
         L.append(_decl(b))
+
+    # ---- SV interface 实例 ----
+    # 用**同一个实例**驱动 DUT 的 interface 端口。interface 里哪些成员是
+    # harness 要驱动的、哪些是 DUT 驱动的，由 modport 方向决定。
+    _svif_bindings = [b for b in plan.bindings if b.how == "sv_interface"]
+    for b in _svif_bindings:
+        meta = b.sv_interface or {}
+        itype = str(meta.get("interface_type") or "")
+        if not itype:
+            continue
+        L.append(f"  {itype} h_{b.port}_if();")
 
     # ---- 时钟 ----
     L.append("")
@@ -358,6 +442,8 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     for b in plan.bindings:
         if b.how in ("clock", "reset"):
             out_conns.append(f"    .{b.port}({b.port})")
+        elif b.how == "sv_interface":
+            out_conns.append(f"    .{b.port}(h_{b.port}_if)")
         else:
             out_conns.append(f"    .{b.port}(h_{b.port})")
     L.append(",\n".join(out_conns))
@@ -368,6 +454,12 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     L.append("  // ---- interface drivers ----")
     L.append("  int errs = 0;")
     L.append("  int checks = 0;")
+    # 若同一协议已有 SV interface 版本，跳过标准总线版本：否则两个接口都
+    # 用 `{protocol}_{group}` 拼 task 名，生成两个同名 task -> 编译报
+    #   'drive_apb_apb' has already been declared in this scope
+    _svif_protos = {str(i.get("protocol") or "")
+                    for i in plan.interfaces
+                    if str(i.get("kind") or "") == "sv_interface"}
     for iface in plan.interfaces:
         iface_id = str(iface["iface_id"])
         kind = str(iface.get("kind") or "")
@@ -375,11 +467,37 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
             continue
         if kind == "partial":
             continue
+        if kind == "standard" and str(iface.get("protocol") or "") in _svif_protos:
+            continue          # 已由 sv_interface 版覆盖
         body = _drive_block(iface, plan)
         if body:
             L.append(f"  // {iface_id}")
             L.extend(body)
             L.append("")
+
+    # ---- SV interface 成员驱动 ----
+    # 通过 interface 实例的成员名驱动。方向判据：DUT 的 modport 里
+    # `input` 的成员要 harness 驱动；`output` 的成员由 DUT 驱动，harness 只读。
+    #
+    # 注意不能假设 port_map 的 canonical 名就是成员名 —— 展开结果已经给出
+    # 真实成员名（`apb.psel` -> `psel`），用它。
+    for b in _svif_bindings:
+        meta = b.sv_interface or {}
+        members = meta.get("members") or {}
+        if not members:
+            continue
+        L.append(f"  // {b.port}: {meta.get('interface_type')}"
+                 f"{'.' + meta['modport'] if meta.get('modport') else ''}"
+                 f" ({len(members)} members)")
+        # 用标准协议表决定哪些成员是"请求侧"（harness 驱动）
+        _req = _dut_facing_request_members(meta.get("protocol") or "", members)
+        for canon, mem in sorted(members.items()):
+            if canon in _req:
+                L.append(f"  // drive member {mem} (canonical {canon})")
+        for canon, mem in sorted(members.items()):
+            if canon in _req:
+                continue
+            L.append(f"  // observe member {mem} (canonical {canon})")
 
     # ---- 剩余端口：tie 输入 / 观察输出 ----
     L.append("  // ---- unmodeled ports: tie inputs inactive, observe outputs ----")
@@ -463,6 +581,42 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     return src, notes
 
 
+def _dut_facing_request_members(protocol: str,
+                                members: Dict[str, str]) -> set:
+    """给定协议的 canonical 成员表，返回 **harness 需要驱动** 的那些 canonical 名。
+
+    判据来自标准协议的角色语义（harness 站在 DUT 的对端）：APB 从机 DUT 的
+    请求侧（psel/penable/pwrite/paddr/pwdata/pstrb）由 harness 驱动，响应侧
+    （prdata/pready/pslverr）由 DUT 驱动。
+
+    **不在表里的 canonical 一律当"观察"**：宁可少驱动一个成员（DUT 那侧悬空
+    会导致明显症状）也不要多驱动（会与 DUT 形成多驱动冲突，更难排查）。
+    """
+    p = (protocol or "").lower()
+    table = {
+        "apb": {"psel", "penable", "pwrite", "paddr", "pwdata", "pstrb"},
+        "axi4_lite": {"awvalid", "awaddr", "awprot", "wvalid", "wdata",
+                      "wstrb", "arvalid", "araddr", "arprot", "bready",
+                      "rready"},
+        "axi4": {"awvalid", "awaddr", "awlen", "awsize", "awburst", "awid",
+                 "wvalid", "wdata", "wstrb", "wlast", "arvalid", "araddr",
+                 "arlen", "arsize", "arburst", "arid", "bready", "rready"},
+        "axi4_stream": {"tvalid", "tdata", "tlast", "tkeep", "tstrb",
+                        "tready"},
+        "ahb_lite": {"haddr", "htrans", "hwrite", "hsize", "hburst",
+                     "hsel", "hwdata"},
+        "wishbone": {"wb_cyc", "wb_stb", "wb_we", "wb_adr", "wb_dat_w",
+                     "wb_sel"},
+        "spi": {"sclk", "mosi", "cs_n"},
+        "i2c": {"scl", "sda"},
+        "uart": {"tx"},
+    }
+    req = table.get(p)
+    if req is None:
+        return set()
+    return {c for c in members if c in req}
+
+
 def _dir_of(plan: HarnessPlan, port: Optional[str]) -> str:
     """查某个端口在 DUT 上的方向（`input`/`output`/`inout`/空）。"""
     if not port:
@@ -490,22 +644,42 @@ def _drive_block(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
              "    // Minimal structural stimulus for a standard bus. This is",
              "    // NOT a protocol compliance sequence - it only makes the DUT",
              "    // see traffic so it does not sit idle."]
-    addr = rm.get("paddr") or rm.get("awaddr") or rm.get("araddr") or rm.get("wb_adr")
+
+    # **SV interface 模式下，信号名不是 `h_<member>` 而是 `<iface>_if.<member>`**。
+    # 实测漏掉这一步会编译失败：
+    #   %Error: Can't find definition of variable: 'h_psel'
+    # 因为 interface 模式下根本没有 `h_psel` 这个顶层信号 —— 成员在
+    # interface 实例里。
+    def _sig(canon: str) -> Optional[str]:
+        pn = rm.get(canon)
+        if not pn:
+            return None
+        pn = str(pn)
+        # 该端口属于某个 sv_interface 吗？
+        for b in plan.bindings:
+            if b.how != "sv_interface":
+                continue
+            mem = (b.sv_interface or {}).get("members") or {}
+            if canon in mem:
+                return f"h_{b.port}_if.{mem[canon]}"
+        return f"h_{pn}"
+
+    addr = _sig("paddr") or _sig("awaddr") or _sig("araddr") or _sig("wb_adr")
     if addr:
-        lines.append(f"    h_{addr} <= '0;")
-    v = rm.get("psel") or rm.get("awvalid") or rm.get("arvalid") or rm.get("wb_cyc")
+        lines.append(f"    {addr} <= '0;")
+    v = _sig("psel") or _sig("awvalid") or _sig("arvalid") or _sig("wb_cyc")
     if v:
-        lines.append(f"    h_{v} <= 1'b1;")
-    en = rm.get("penable") or rm.get("wvalid")
+        lines.append(f"    {v} <= 1'b1;")
+    en = _sig("penable") or _sig("wvalid")
     if en:
-        lines.append(f"    h_{en} <= 1'b1;")
+        lines.append(f"    {en} <= 1'b1;")
     clk = plan.clocks[0]["port"] if plan.clocks else None
     if clk:
         lines.append(f"    repeat (4) @(posedge {clk});")
     if v:
-        lines.append(f"    h_{v} <= 1'b0;")
+        lines.append(f"    {v} <= 1'b0;")
     if en:
-        lines.append(f"    h_{en} <= 1'b0;")
+        lines.append(f"    {en} <= 1'b0;")
     lines.append("  endtask")
     return lines
 
@@ -736,7 +910,20 @@ def tool_emit_harness(
     mname = str(mod.get("module_name") or "dut")
 
     plan = plan_harness(mod)
-    src, notes = render_harness(plan)
+    notes: List[str] = []
+    # **含 SV interface 端口时必须用 verilator 后端**（硬约束）。
+    # 实测 Icarus 不支持 interface 的 modport 端口声明语法：
+    #   dut_svif.sv:4: syntax error  (input  logic ... apb_if.slave apb;)
+    # 而 Verilator 5.020 能正常 lint/编译。这不是偏好问题。
+    _has_svif = any(b.how == "sv_interface" for b in plan.bindings)
+    if _has_svif and backend != "verilator":
+        notes.append(
+            "switched backend to verilator: the DUT exposes an SV interface "
+            "port (modport syntax), which Icarus cannot parse "
+            "(`syntax error` on the port declaration). Verilator supports it.")
+        backend = "verilator"
+    src, gen_notes = render_harness(plan)
+    notes.extend(gen_notes)
     dangling = verify_no_dangling(src, plan)
     if dangling:
         # 兜底自检：生成器自己的 bug 绝不能产出悬空 harness —— 那正是本工具
@@ -766,18 +953,48 @@ def tool_emit_harness(
         except Exception:      # noqa: BLE001 - filelist 坏不该阻断 harness
             pass
     dep_args = " ".join(f'"{d}"' for d in deps)
-    script.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
-        "IVL=\"${IVERILOG:-iverilog}\"\n"
-        "VVP=\"${VVP:-vvp}\"\n"
-        f'OUT="$HERE/obj_{mname}"\n'
-        'mkdir -p "$OUT"\n'
-        # -g2012：harness 与协议模板一样用 logic / always_ff 等 SV 语法
-        f'"$IVL" -g2012 -o "$OUT/{top}.vvp" {dep_args} "$HERE/{top}.sv"\n'
-        f'"$VVP" "$OUT/{top}.vvp"\n',
-        encoding="utf-8")
+    # interface/package 定义文件要**排在 DUT 之前**（Verilator 能自动处理，
+    # 但显式顺序更可读也避免依赖它的隐式解析）。
+    _svif_files = []
+    for _b in plan.bindings:
+        if _b.how == "sv_interface":
+            it = str((_b.sv_interface or {}).get("interface_type") or "")
+            if it:
+                # 同目录下的 `<type>.sv` 是最常见的交付方式
+                _cand = rp.parent / f"{it}.sv"
+                if _cand.is_file():
+                    _svif_files.append(str(_cand))
+    _all_deps = " ".join(f'"{d}"' for d in (_svif_files + deps))
+    if backend == "verilator":
+        _body = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+            "VLT=\"${VERILATOR:-verilator}\"\n"
+            f'OUT="$HERE/obj_{mname}"\n'
+            'mkdir -p "$OUT"\n'
+            # --binary 直接产出可执行模型（等价 --cc + make），无需外部
+            # makefile；-Wno-fatal 让 timescale/PINMISSING 这类告警不阻断构建
+            # （harness 已零悬空，但 DUT 自身可能缺 timescale）。
+            f'VLT_ARGS=(-Wno-fatal -Wno-TIMESCALEMOD --top-module {top} '
+            f'-Mdir "$OUT" --binary)\n'
+            f'"$VLT" "${{VLT_ARGS[@]}}" {_all_deps} "$HERE/{top}.sv"\n'
+            f'"$OUT/V{top}"\n'
+        )
+    else:
+        _body = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+            "IVL=\"${IVERILOG:-iverilog}\"\n"
+            "VVP=\"${VVP:-vvp}\"\n"
+            f'OUT="$HERE/obj_{mname}"\n'
+            'mkdir -p "$OUT"\n'
+            # -g2012：harness 与协议模板一样用 logic / always_ff 等 SV 语法
+            f'"$IVL" -g2012 -o "$OUT/{top}.vvp" {_all_deps} "$HERE/{top}.sv"\n'
+            f'"$VVP" "$OUT/{top}.vvp"\n'
+        )
+    script.write_text(_body, encoding="utf-8")
     import os as _os
     import stat as _stat
     _os.chmod(script, _os.stat(script).st_mode

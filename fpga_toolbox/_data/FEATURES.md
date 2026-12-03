@@ -286,6 +286,18 @@ bash /tmp/h/run_combo_top_harness.sh
 **不**验证数据变换正确性（需要上层 golden model）。这一节必须看，否则
 `errs=0` 会被误读成功能正确。
 
+**SV interface 端口会被真正驱动**。DUT 端口若是 `apb_if.slave apb` 这种
+modport 形态，harness 会（1）实例化 `apb_if h_apb_if();` 并把它接到 DUT；
+（2）按 port_map 展开的真实成员名驱动请求侧成员（`h_apb_if.psel <= 1`），
+响应侧只读；（3）**自动把后端切到 verilator** —— 实测 Icarus 解析不了
+modport 端口声明（`dut_svif.sv:4: syntax error`），而 Verilator 5.020 正常。
+切换原因写入诊断（`W120`），不静默换。
+
+另外 `extract_interfaces` 会**自动发现同目录的 interface/package 定义文件**
+（`*_if.sv` 这类交付惯例），不需要调用方显式传 `staged_rtl_files` —— 否则
+用户什么都没做错，interface 却永远展不开（实测 `port_map` 为空、
+`unexpanded_sv_interfaces` 报未展开，而 `apb_if.sv` 就在旁边）。
+
 #### `extract_interfaces` — 多协议接口识别
 
 除了 14 类**标准**总线，返回体里还有一节**通用（非标准）接口抽象**

@@ -967,6 +967,35 @@ def tool_extract_interfaces(
         _cands = [p] + [Path(x) for x in (staged_rtl_files or [])]
         if _ctx is not None:
             _cands.extend(Path(x) for x in (_ctx.rtl_file_strs() or []))
+        # **自动发现同目录的 interface / package 定义文件**。
+        #
+        # 真实工程惯例是把 interface 放在独立的 `*_if.sv`，DUT 文件里只有
+        # `apb_if.slave apb` 一行。若只扫目标文件 + 调用方显式给的文件，那么
+        # 除非调用方**知道**要传 `staged_rtl_files`，interface 永远展不开：
+        # 实测 `dut_svif.sv`（同目录有 `apb_if.sv`）不给 staged 时
+        # `unexpanded_sv_interfaces` 报 apb_if、port_map 为空 —— 而用户什么
+        # 都没做错，文件就在旁边。
+        #
+        # 只扫**目标文件所在目录**（不递归、不扫全仓）：这是"就近可选依赖"，
+        # 与 C 编译器的当前目录 include 语义一致；扫全仓会让大工程的每次
+        # extract_interfaces 都变得很贵，而且可能引入**不相干**的同名 interface。
+        _auto: List[Path] = []
+        try:
+            _d = p.parent
+            for _c in sorted(_d.glob("*.sv")) + sorted(_d.glob("*.v")):
+                if _c.resolve() == p.resolve():
+                    continue
+                # 只收明确含 interface / package 定义的文件，避免把无关 RTL
+                # 也读进来（虽然只是读文本，但会拖慢大目录）。
+                try:
+                    _head = _c.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if "interface" in _head or "package" in _head:
+                    _auto.append(_c)
+        except OSError:
+            pass
+        _cands.extend(_auto)
         _seen_src: set = set()
         for _cf in _cands:
             _key = str(_cf.resolve()) if _cf.exists() else str(_cf)

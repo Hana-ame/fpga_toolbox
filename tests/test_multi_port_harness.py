@@ -373,6 +373,93 @@ endmodule
             f"一侧握手应产生说明性告警: {msgs[:400]}")
 
 
+
+
+# ---------------------------------------------------------------------------
+# 9. SV interface 端口必须被实例化并驱动（不是当标量连）
+# ---------------------------------------------------------------------------
+def test_sv_interface_port_is_instantiated_and_driven() -> None:
+    """DUT 的 SV interface 端口（modport 语法）必须被真正驱动。
+
+    审计原文：「core/slang_backend.py 虽然识别了 InterfacePort，但没有从
+    slang AST 中把 interface 内部成员信号、modport 方向...展开出来；
+    emitters/orchestrator.py 遇到 SV interface 端口会直接拒绝生成。」
+
+    `extract_interfaces` 展开成员（changelog 171）只是第一步 —— harness 这
+    一侧也必须实例化 interface 并驱动其成员，否则生成物编译失败。实测踩到
+    的三个错误：
+      1) 把 `<port>.<member>` 当端口名 -> `logic h_apb.paddr;` 语法错误；
+      2) 同一协议标准版与 interface 版各生成一个同名 task ->
+         `'drive_apb_apb' has already been declared`；
+      3) 驱动 task 里写 `h_psel` -> `Can't find definition of variable`
+         （interface 模式下成员在 `h_apb_if.psel`）。
+    """
+    iface_src = """interface apb_if #(parameter AW = 8, DW = 32) (input logic pclk);
+  logic psel, penable, pwrite;
+  logic [AW-1:0] paddr;
+  logic [DW-1:0] pwdata, prdata;
+  logic pready;
+  modport slave (input psel, penable, pwrite, paddr, pwdata,
+                 output prdata, pready);
+endinterface
+"""
+    dut_src = """module dut_svif (
+  input  logic pclk,
+  input  logic presetn,
+  apb_if.slave apb
+);
+  assign apb.prdata = apb.pwdata;
+  assign apb.pready = apb.psel;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        (tdp / "apb_if.sv").write_text(iface_src, encoding="utf-8")
+        (tdp / "dut_svif.sv").write_text(dut_src, encoding="utf-8")
+
+        # interface 定义文件必须被**自动发现**（同目录），不需要用户显式传
+        ex = call_tool("extract_interfaces", {"rtl_file": str(tdp / "dut_svif.sv")})
+        assert ex["ok"], ex.get("error")
+        mod = ex["data"]["modules"][0]
+        svifs = [i for i in (mod.get("interfaces") or [])
+                 if i.get("sv_interface")]
+        assert svifs, f"SV interface 端口必须被识别: {mod.get('interfaces')}"
+        assert svifs[0]["port_map"], (
+            "interface 成员必须被展开（同目录的 apb_if.sv 应被自动发现）: "
+            f"{svifs[0]}")
+
+        r = call_tool("emit_harness", {"rtl_file": str(tdp / "dut_svif.sv"),
+                                       "out_dir": str(tdp / "out")})
+        assert r["ok"], r.get("error")
+        d = r["data"]
+        src = Path(d["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+        # (1) 必须实例化 interface，而不是声明标量端口
+        assert "apb_if h_apb_if();" in src, (
+            f"必须实例化 SV interface 而不是当标量连:\n{src[:1500]}")
+        assert ".apb(h_apb_if)" in src, src[:1500]
+        # (2) 不能出现 `<port>.<member>` 形式的非法标识符声明
+        assert "logic h_apb." not in src, (
+            f"成员路径被当成端口名了（语法错误）:\n"
+            + "\n".join(ln for ln in src.splitlines() if "h_apb." in ln))
+        # (3) 驱动必须走 interface 实例的成员
+        assert "h_apb_if.psel" in src, (
+            f"驱动必须写 h_apb_if.psel（不是 h_psel）:\n{src[:1500]}")
+        # (4) 同一协议不能生成两个同名 task
+        import re as _re
+        tasks = _re.findall(r"task automatic (\w+)\(", src)
+        assert len(tasks) == len(set(tasks)), f"task 名重复: {tasks}"
+        # (5) 后端必须切到 verilator（Icarus 不支持 modport 端口语法）
+        script = Path(d["artifacts"]["sim_script"]).read_text(encoding="utf-8")
+        assert "VERILATOR" in script or "verilator" in script, (
+            f"含 SV interface 时必须用 verilator 后端（Icarus 解析不了 "
+            f"modport 端口声明）: {script[:400]}")
+        # 切换原因必须披露
+        blob = " ".join(str(x.get("message") or "")
+                        for x in (r.get("diagnostics") or []))
+        assert "verilator" in blob.lower(), (
+            f"后端切换必须在诊断里说明: {blob[:400]}")
+
+
 def main() -> int:
     # **逐个显式登记**：scripts/check_zero_eda.py 用正则
     # `^[ \t]+(test_\w+)\s*\(` 静态扫描 main() 里的语句式调用，写成
@@ -393,6 +480,8 @@ def main() -> int:
     test_generated_harness_compiles_and_runs()
     print("== test_w120_fires_for_unmodeled_ports ==")
     test_w120_fires_for_unmodeled_ports()
+    print("== test_sv_interface_port_is_instantiated_and_driven ==")
+    test_sv_interface_port_is_instantiated_and_driven()
     print("ALL test_multi_port_harness.py TESTS PASSED")
     return 0
 
