@@ -116,20 +116,6 @@ class TraceCapture:
     max_time: int = 0
     warnings: List[str] = field(default_factory=list)
 
-    def inputs(self, names: Optional[List[str]] = None) -> Dict[str, SignalTrace]:
-        return _pick(self.signals, names)
-
-    def outputs(self, names: Optional[List[str]] = None) -> Dict[str, SignalTrace]:
-        return _pick(self.signals, names)
-
-
-def _pick(sigs: Dict[str, SignalTrace],
-          names: Optional[List[str]]) -> Dict[str, SignalTrace]:
-    if not names:
-        return {}
-    want = {n.lower() for n in names}
-    return {k: v for k, v in sigs.items()
-            if k.lower() in want or k.split(".")[-1].lower() in want}
 
 
 def parse_vcd_traces(
@@ -288,36 +274,6 @@ def sample_at_edges(
     for name, tr in sigs.items():
         out[name] = [tr.value_at(t) or "x" for t in edges]
     return out
-
-
-def infer_port_directions(rtl_file: str | Path,
-                          module_name: Optional[str] = None
-                          ) -> Tuple[Dict[str, str], Optional[str]]:
-    """从 RTL 推断模块端口方向：{端口名: "input"/"output"/"inout"}。
-
-    注意：调用方若还需要**模块名本身**（回放驱动的 DUT 例化要用），
-    应该用 `infer_ports_and_module()` —— 它同时返回模块名。
-    """
-    from .core.sv_parser import parse_sv_file
-    p = Path(rtl_file)
-    if not p.is_file():
-        return {}, f"RTL file not found: {rtl_file}"
-    try:
-        mods = parse_sv_file(p)
-    except Exception as exc:      # noqa: BLE001
-        return {}, f"failed to parse RTL: {exc}"
-    if not mods:
-        return {}, f"no modules found in {rtl_file}"
-    mod = mods[0]
-    if module_name:
-        for m in mods:
-            if m.name == module_name:
-                mod = m
-                break
-        else:
-            return {}, f"module {module_name!r} not found in {rtl_file}"
-    return {pt.name: pt.direction for pt in mod.ports
-            if pt.direction in ("input", "output", "inout")}, None
 
 
 def infer_ports_and_module(
