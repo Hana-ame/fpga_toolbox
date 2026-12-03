@@ -284,6 +284,7 @@ if not r["ok"]:
 <p><strong>为什么反压是必须的</strong>：忠实重放只能验证「相同输入产生相同输出」，掩盖了 <strong>时序弹性</strong>问题 —— 真实下游会随机反压，而 DUT 在反压下是否正确保持数据、 是否丢失、是否死锁，恰恰是分段测试最该查的。</p>
 <p><code>--backpressure-signal</code> 必须指向记录里的<strong>输入端口</strong>（通常是 <code>ready</code> 类 信号），否则直接拒绝 —— 驱动 DUT 的输出会形成多驱动冲突，驱动不存在的信号 直接编译失败，两者都比明确拒绝更难排查。</p>
 <p>随机序列用<strong>固定种子的确定性 LCG</strong>（不是 <code>$random</code>：各仿真器的 <code>$random</code> 实现不一致，且失败必须可复现）。持低拍数由 <code>hold_min</code>/<code>hold_max</code> 约束， 不会出现「一拍低一拍高」的无意义抖动。实测 10 拍、概率 0.4、hold 1..3 时 <code>out_ready</code> 被拉低 3 次。</p>
+<p><strong>边界（必须知道，否则会误判）</strong>：回放只复现<strong>输入序列</strong>，不能复现原始 <strong>环境</strong> —— 复位释放时刻、窗口之前的内部状态、scope 之外被外部驱动的信号 都无法还原。若录制窗口被 <code>$finish</code> 截断、或初始条件依赖外部状态， <code>compare_replay_observed</code> 会报出大量 mismatch，<strong>那不是 DUT 退化</strong>。 可信比对的前提是抓一个<strong>自包含窗口</strong>：复位已释放、所有输入都有确定初值。 （实测踩过：录 8 拍被截断、回放按 10 拍推进，得到 <code>mismatch_count=24</code>， 排查后才确认是边界而非缺陷。）</p>
 <h4 id="emit_harness-可组合多端口-harness"><code>emit_harness</code> — 可组合多端口 harness</h4>
 <p><code>emit_testbench</code> 按<strong>单一协议</strong>挑一个整体 SV 模板。多接口 DUT 只能覆盖一个 （其余端口悬空 + <code>W056</code>）。但真实分段模块往往<strong>多口并存</strong>：</p>
 <div class="code-block"><div class="code-lang">text</div><pre><code>APB 配寄存器 + 2 路 AXI-Stream 输入 + 1 路自定义输出</code></pre></div>

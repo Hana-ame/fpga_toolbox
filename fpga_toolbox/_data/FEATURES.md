@@ -279,6 +279,14 @@ python3 -m fpga_toolbox trace_replay --waveform-path wave.vcd \
 不会出现「一拍低一拍高」的无意义抖动。实测 10 拍、概率 0.4、hold 1..3 时
 `out_ready` 被拉低 3 次。
 
+**边界（必须知道，否则会误判）**：回放只复现**输入序列**，不能复现原始
+**环境** —— 复位释放时刻、窗口之前的内部状态、scope 之外被外部驱动的信号
+都无法还原。若录制窗口被 `$finish` 截断、或初始条件依赖外部状态，
+`compare_replay_observed` 会报出大量 mismatch，**那不是 DUT 退化**。
+可信比对的前提是抓一个**自包含窗口**：复位已释放、所有输入都有确定初值。
+（实测踩过：录 8 拍被截断、回放按 10 拍推进，得到 `mismatch_count=24`，
+排查后才确认是边界而非缺陷。）
+
 #### `emit_harness` — 可组合多端口 harness
 
 `emit_testbench` 按**单一协议**挑一个整体 SV 模板。多接口 DUT 只能覆盖一个

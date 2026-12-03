@@ -492,7 +492,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "trace_replay": {
         "fn": tool_trace_replay,
-        "description": "Capture a module-boundary slice from a VCD waveform and export a replayable stimulus trace (.json) plus a generated SV replay driver, so a segment can be re-tested in isolation without rewriting stimulus. Directions come from explicit inputs/outputs or from the RTL port list; if neither is available the tool refuses rather than guessing (driving a DUT output would cause a multiple-driver conflict).",
+        "description": "Capture a module-boundary slice from a VCD waveform and export a replayable stimulus trace (.json) plus a generated SV replay driver, so a segment can be re-tested in isolation without rewriting stimulus. Directions come from explicit inputs/outputs or from the RTL port list; if neither is available the tool refuses rather than guessing (driving a DUT output would cause a multiple-driver conflict). Supports random backpressure injection (deterministic seed) and streaming file-backed vectors for large traces. BOUNDARY: replay reproduces the INPUT SEQUENCE only - it cannot reproduce the original environment (reset release timing, pre-window state, externally driven signals outside the captured scope). If the captured window was truncated by $finish or depends on external state, compare_replay_observed will report many mismatches that do NOT indicate a DUT regression. Capture a self-contained window (reset already released, all inputs having deterministic initial values) before trusting the comparison.",
         "inputSchema": {
             "type": "object",
             "properties": {

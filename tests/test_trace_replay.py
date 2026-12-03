@@ -533,6 +533,124 @@ def test_vcd_illegal_value_does_not_emit_broken_literal() -> None:
     assert got.startswith("8'bx"), f"应降级成全 x: {got}"
 
 
+
+
+# ---------------------------------------------------------------------------
+# 生成器转义：$fscanf 的格式串换行必须是字面 \n
+# ---------------------------------------------------------------------------
+def test_streaming_fscanf_newline_is_escaped() -> None:
+    """流式驱动的 `$fscanf` 格式串里，换行必须是**字面 `\n`**，不能是真实换行。
+
+    踩过的真实缺陷：Python 侧写成 `f'... "{_fmt}\n"'`，f-string 把 `\n`
+    解释成**真实换行符**，生成的 SV 里字符串字面量被换行截断：
+
+        _vec_rc = $fscanf(_vec_fd, "%b %b
+        ", _v_paddr, ...);
+
+    编译报 `Missing closing quote for string` / `syntax error`。
+
+    这类"生成器里的转义"缺陷有个共同特征：**静态读源码看不出来**（`\n`
+    在 Python 源码里长得完全正常），只有把生成物喂给编译器才暴露。
+    """
+    from fpga_toolbox.trace_replay import render_replay_driver, write_streaming_vectors
+
+    n = 4
+    rec = {
+        "scope": "tb.dut", "clock_edges": list(range(n)),
+        "signals": {
+            "clk": {"dir": "input", "width": 1,
+                    "values": ["0", "1"] * (n // 2 + 1)},
+            "din": {"dir": "input", "width": 8,
+                    "values": [format(i, "08b") for i in range(n)]},
+            "dout": {"dir": "output", "width": 8, "values": ["0" * 8] * n},
+        },
+    }
+    with tempfile.TemporaryDirectory() as td:
+        vec = Path(td) / "vec.vec"
+        write_streaming_vectors(rec, vec)
+        src = render_replay_driver(
+            rec, dut_module="dut", clk_port="clk", streaming=True,
+            vector_file=str(vec))
+    # 关键断言：fscanf 那一行必须是**单行**（不能含真实换行）
+    # 只取**调用行**（排除注释里的提及）
+    fscanf_lines = [ln for ln in src.splitlines()
+                    if "$fscanf(" in ln and not ln.strip().startswith("//")]
+    assert fscanf_lines, f"流式模式应生成 $fscanf:\n{src[:1500]}"
+    for ln in fscanf_lines:
+        # **判据是"行内包含 `\\n` 这两个字符"**，而不是 Python 的真实换行。
+        # 写成 `"\n" in ln` 是错的 —— 那检查的是换行符本身，与我们要的相反
+        # （真实换行恰恰是缺陷形态）。
+        assert "\\n" in ln, (
+            f"fscanf 格式串缺少字面反斜杠+n 转义: {ln!r}")
+        # 行内引号必须成对（真实换行会把字面量截断，引号就不成对了）
+        assert ln.count('"') == 2, (
+            f"fscanf 行的引号不成对（换行把字面量截断了）: {ln!r}")
+    # 整份源码的引号数应当为偶数
+    assert src.count('"') % 2 == 0, "源码引号总数不成对，字符串字面量被截断"
+
+
+# ---------------------------------------------------------------------------
+# trace.json 的 module 字段不能被覆盖成空
+# ---------------------------------------------------------------------------
+def test_trace_module_field_is_not_overwritten_to_empty() -> None:
+    """`infer_ports_and_module()` 推断出的模块名不能被 `module_name or ""` 覆盖。
+
+    真实缺陷：`rec["module"] = module_name or ""` 在推断之后执行，于是调用方
+    **不传** `module_name`（最常见的情形）时 trace 里的 `module` 恒为空串 ——
+    尽管驱动生成时用的是正确的推断值。同一份数据在两条路径上不一致。
+
+    下游影响：任何按 trace 反查 DUT 类型的消费者都拿不到"这个 trace 属于
+    哪个模块"。
+    """
+    vcd = """$timescale 1ns $end
+$scope module tb $end
+$scope module dut $end
+$var wire 1 ! clk $end
+$var wire 1 " din $end
+$var wire 1 # dout $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+0"
+0#
+$end
+#5
+1!
+#10
+0!
+#15
+1!
+"""
+    rtl = """module real_dut (
+  input  logic clk,
+  input  logic din,
+  output logic dout
+);
+  assign dout = din;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        (tdp / "w.vcd").write_text(vcd, encoding="utf-8")
+        (tdp / "dut.sv").write_text(rtl, encoding="utf-8")
+        out = tdp / "trace.json"
+        r = call_tool("trace_replay", {
+            "waveform_path": str(tdp / "w.vcd"),
+            "scope": "tb.dut",
+            "rtl_file": str(tdp / "dut.sv"),
+            "out_trace": str(out),
+            # 刻意**不传** module_name —— 这是最常见的调用方式
+        })
+        assert r["ok"], r.get("error")
+        rec = json.loads(out.read_text(encoding="utf-8"))
+        assert rec.get("module") == "real_dut", (
+            f"module 必须是从 RTL 推断出的真实模块名，不能是空串或被覆盖: "
+            f"{rec.get('module')!r}")
+
+
 def main() -> int:
     test_sv_literal_conversion()
     test_infer_ports_and_module_returns_module_name()
@@ -547,6 +665,10 @@ def main() -> int:
     test_backpressure_rejects_non_input_signal()
     print("== test_vcd_illegal_value_does_not_emit_broken_literal ==")
     test_vcd_illegal_value_does_not_emit_broken_literal()
+    print("== test_streaming_fscanf_newline_is_escaped ==")
+    test_streaming_fscanf_newline_is_escaped()
+    print("== test_trace_module_field_is_not_overwritten_to_empty ==")
+    test_trace_module_field_is_not_overwritten_to_empty()
     print("ALL test_trace_replay.py TESTS PASSED")
     return 0
 

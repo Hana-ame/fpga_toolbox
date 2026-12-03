@@ -678,7 +678,16 @@ def render_replay_driver(
         if _driven_ins:
             _fmt = " ".join("%b" for _ in _driven_ins)
             _vars = ", ".join(f"_v_{nm}" for nm in _driven_ins)
-            L.append(f'{_ind}_vec_rc = $fscanf(_vec_fd, "{_fmt}\n", {_vars});')
+            # **SV 格式串里的换行必须写成字面 `\n`（反斜杠 + n）**，不能是
+            # Python 的真实换行符。f-string 里的 `\n` 会被解释成换行，直接把
+            # SV 字符串字面量截断：
+            #   $fscanf(_vec_fd, "%b %b
+            #   ", ...)          <- 生成物里就是真实换行
+            # 编译报 `Missing closing quote for string` / `syntax error`。
+            # 这里用 `\\n`（Python 源码里是两个字符 `\` + `n`，生成 SV 里
+            # 恰好是 `\n` 转义），实测可编译。
+            L.append(
+                f'{_ind}_vec_rc = $fscanf(_vec_fd, "{_fmt}\\n", {_vars});')
             for nm in _driven_ins:
                 L.append(f"{_ind}{nm} <= _v_{nm};")
         for name in sorted(outs):
@@ -987,7 +996,14 @@ def tool_trace_replay(
     rec = build_trace_record(cap, edges, ins, outs)
     rec["source"] = str(Path(waveform_path).resolve())
     rec["rtl_file"] = str(Path(rtl_file).resolve()) if rtl_file else ""
-    rec["module"] = module_name or ""
+    # **用推断出的真实模块名，不要被 `module_name or ""` 覆盖成空串**。
+    # `infer_ports_and_module()` 已经从 RTL 里拿到真实模块名（那是修
+    # "Unknown module type: dut" 的关键），而这里若再赋 `module_name or ""`
+    # 就会把调用方没显式传 module_name 的常见情形写回空串 —— trace.json 里
+    # `module: ""`，下游 replay 驱动的 DUT 例化名无从确定（实测确认：
+    # 不传 module_name 时 trace 里 module 恒为空，尽管驱动生成时用的是
+    # 正确推断值）。
+    rec["module"] = _resolved_module or module_name or ""
     written: List[str] = []
     if out_trace:
         tp = write_trace_json(rec, out_trace)
