@@ -239,14 +239,18 @@ def test_unmodeled_ports_are_reported() -> None:
     这类端口会被 tie 到非活跃值并观察输出 —— DUT 能 elaborate 能跑，但那些
     端口没有被激励。如实报告才能让调用方决定是否要补接口抽象。
     """
+    # 关键：用**带独立前缀**的端口。无前缀的 `mystery_in` 会被 `generic_iface`
+    # 归进无前缀组的 `members`（与 start/done 同组），那是正确行为——它确实
+    # 属于那个控制接口的边带。真正"无法归类"的是带独立前缀、又凑不成任何
+    # 结构（没有 valid/ready 对、没有使能+地址+数据）的端口。
     src_dut = """module weird (
   input  logic        clk,
-  input  logic [6:0]  mystery_in,
-  output logic [3:0]  mystery_out,
+  input  logic [6:0]  dbg_probe_in,
+  output logic [3:0]  dbg_probe_out,
   input  logic        start,
   output logic        done
 );
-  assign mystery_out = mystery_in[3:0];
+  assign dbg_probe_out = dbg_probe_in[3:0];
   assign done = start;
 endmodule
 """
@@ -258,8 +262,8 @@ endmodule
                                        "out_dir": str(tdp / "out")})
         assert r["ok"], r.get("error")
         un = {p["name"] for p in (r["data"]["unmodeled_ports"] or [])}
-        assert "mystery_in" in un and "mystery_out" in un, (
-            f"无法归类的端口必须如实报告: {un}")
+        assert "dbg_probe_in" in un and "dbg_probe_out" in un, (
+            f"无法归类的端口必须如实报告: {un}（dbg_probe_* 凑不成任何结构）")
         # 但 DUT 整体仍要能生成（零悬空），不能因为有不认识的端口就拒绝
         assert Path(r["data"]["artifacts"]["sv_harness"]).is_file()
 
