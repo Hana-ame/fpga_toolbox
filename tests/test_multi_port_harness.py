@@ -460,6 +460,129 @@ endmodule
             f"后端切换必须在诊断里说明: {blob[:400]}")
 
 
+
+
+# ---------------------------------------------------------------------------
+# 10. 事务监测：harness 必须把每次传输记录成机器可读行
+# ---------------------------------------------------------------------------
+def test_transaction_monitor_emits_machine_readable_lines() -> None:
+    """harness 必须把每次成功传输记录成 `HARNESS_TXN {json}` 行。
+
+    审计三.2 原文：「目前偏向『协议烟雾测试』...并不验证数据变换的正确性」。
+    本工具**不**自己判断数据对错（参考模型只能来自设计意图），但必须把
+    可比较的事务**记录下来**，让调用方的 golden model 能比对。否则分段测试
+    永远停在"不死锁、握手合规"这个层次。
+
+    **两个只有真编译才暴露的缺陷**（本测试守住）：
+    1. 监视器代码被追加到 `endmodule` **之后** —— 模块已关闭，生成物语法错误，
+       而 iverilog 的报错位置指向模块内某一行（误导性极强）；
+    2. 监视器里用 DUT 端口名 `s0_axis_tvalid` 而非 harness 实际路径
+       `h_s0_axis_tvalid` —— 标识符不存在，同样是 syntax error。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = _write_dut(tdp)
+        r = call_tool("emit_harness", {"rtl_file": str(f),
+                                       "out_dir": str(tdp / "out")})
+        assert r["ok"], r.get("error")
+        src = Path(r["data"]["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+
+        # 监视器代码必须在 `endmodule` **之前**（缺陷 1）
+        _em = src.rfind("endmodule")
+        _mon = src.rfind("transaction monitor")
+        assert _mon > 0, f"没有事务监视器:\n{src[-1500:]}"
+        assert _mon < _em, (
+            f"监视器代码跑到 endmodule 之后了（模块已关闭 -> syntax error）:\n"
+            f"monitor@{_mon} endmodule@{_em}")
+
+        # 必须用 harness 实际信号路径，不能是裸 DUT 端口名（缺陷 2）
+        assert "h_s0_axis_tvalid" in src, "监视条件必须用 h_* 前缀的实际信号"
+        assert "if ((s0_axis_tvalid ===" not in src, (
+            "监视条件用了裸端口名（该标识符在 harness 里不存在）")
+
+        # 输出格式必须是机器可读的单行 JSON
+        assert 'HARNESS_TXN {' in src, src[-1200:]
+        assert '"iface"' in src or '\\"iface\\"' in src, (
+            "事务行必须带 iface 字段以便区分接口")
+
+
+# ---------------------------------------------------------------------------
+# 11. Python 侧解析：能从仿真日志还原事务，且容忍噪声
+# ---------------------------------------------------------------------------
+def test_transaction_parser_tolerates_noise() -> None:
+    """解析器必须能从混杂日志里抽出事务，且**不因一行读不懂就整体失败**。
+
+    仿真日志里混有 DUT 自己的 `$display` 输出是常态。若解析器遇到非事务行
+    就抛异常，真实项目里几乎无法使用。
+    """
+    from fpga_toolbox.emitters.multi_port import parse_harness_transactions
+
+    log = """
+[DUT] some internal debug print
+HARNESS_TXN {"iface": "s0", "kind": "axi4_stream", "data": 4096, "edge": 1}
+HARNESS_STREAM_VALID out_valid=1 data=2000
+HARNESS_TXN {"iface": "s1", "kind": "axi4_stream", "data": 4112, "edge": 2}
+HARNESS_TXN this is not json at all
+HARNESS_DONE module=x checks=2 errs=0
+"""
+    tx = parse_harness_transactions(log)
+    assert len(tx) == 2, f"应解析出 2 条有效事务，实际 {len(tx)}: {tx}"
+    assert tx[0]["iface"] == "s0" and tx[0]["data"] == 4096, tx[0]
+    assert tx[1]["data"] == 4112, tx[1]
+    # 空输入不该崩
+    assert parse_harness_transactions("") == []
+    assert parse_harness_transactions("no transactions here") == []
+
+
+# ---------------------------------------------------------------------------
+# 12. 跨接口 Scoreboard 比对
+# ---------------------------------------------------------------------------
+def test_compare_transactions_detects_payload_and_count_mismatch() -> None:
+    """比对必须同时抓出**载荷不符**与**数量不符**，并给出定位信息。
+
+    两种失败的含义不同，不能混为一谈：
+      * 载荷不符 -> 数据变换错了（DUT 逻辑 bug）
+      * 数量不符 -> 丢传输 / 多传输（握手 bug），一条都不差才可能是对的
+
+    只回一句 "mismatch" 对排查毫无帮助，所以必须给出首个不匹配的位置与原因。
+    """
+    from fpga_toolbox.emitters.multi_port import compare_transactions
+
+    actual = [{"iface": "s0", "data": 4096},
+              {"iface": "s1", "data": 4112},
+              {"iface": "out", "data": 8208}]
+
+    # 完全一致
+    r = compare_transactions(actual, list(actual))
+    assert r["ok"] is True, r
+    assert r["matched"] == 3, r
+
+    # 载荷不符：第 1 条数据错
+    expected_bad = [dict(actual[0]), dict(actual[1]), dict(actual[2])]
+    expected_bad[1]["data"] = 9999
+    r2 = compare_transactions(actual, expected_bad)
+    assert r2["ok"] is False, r2
+    assert r2["first_mismatch"]["index"] == 1, r2["first_mismatch"]
+    assert r2["first_mismatch"]["expected"]["data"] == 9999, r2["first_mismatch"]
+    assert r2["first_mismatch"]["actual"]["data"] == 4112, r2["first_mismatch"]
+    assert "payload differs" in r2["first_mismatch"]["reason"], r2["first_mismatch"]
+    # 前缀匹配数要如实给出（前 1 条是对的）
+    assert r2["matched"] == 1, r2
+
+    # 数量不符：少一条（丢传输）
+    r3 = compare_transactions(actual, actual[:2])
+    assert r3["ok"] is False, r3
+    assert r3["total_expected"] == 2 and r3["total_actual"] == 3, r3
+    assert "count differs" in r3["first_mismatch"]["reason"], r3["first_mismatch"]
+
+    # 自定义比较键
+    r4 = compare_transactions(
+        [{"iface": "s0", "data": 1, "edge": 9}],
+        [{"iface": "s0", "data": 1, "edge": 99}],
+        keys=("iface", "data"))
+    assert r4["ok"] is True, f"只比 keys 里的字段时应当相等: {r4}"
+
+
 def main() -> int:
     # **逐个显式登记**：scripts/check_zero_eda.py 用正则
     # `^[ \t]+(test_\w+)\s*\(` 静态扫描 main() 里的语句式调用，写成
@@ -482,6 +605,12 @@ def main() -> int:
     test_w120_fires_for_unmodeled_ports()
     print("== test_sv_interface_port_is_instantiated_and_driven ==")
     test_sv_interface_port_is_instantiated_and_driven()
+    print("== test_transaction_monitor_emits_machine_readable_lines ==")
+    test_transaction_monitor_emits_machine_readable_lines()
+    print("== test_transaction_parser_tolerates_noise ==")
+    test_transaction_parser_tolerates_noise()
+    print("== test_compare_transactions_detects_payload_and_count_mismatch ==")
+    test_compare_transactions_detects_payload_and_count_mismatch()
     print("ALL test_multi_port_harness.py TESTS PASSED")
     return 0
 

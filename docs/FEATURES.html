@@ -294,7 +294,18 @@ bash /tmp/h/run_combo_top_harness.sh
 # HARNESS_STREAM_VALID out_valid=1 data=2000
 # HARNESS_DONE module=combo_top checks=1 errs=0</code></pre></div>
 <p>驱动是<strong>结构化最小激励</strong>（不验证功能）：valid/ready 按握手推拍、存储口写读 几个地址、控制口脉冲 <code>start</code> 等 <code>done</code>（有超时保护）、标准总线只做握手合规。 所有接口的驱动<strong>并发执行</strong>（<code>fork/join</code>）——顺序驱动会让消费者采样时生产者 已收工，看到"数据正确但 valid=0"，极易误读成 DUT 没实现。</p>
-<p>返回体显式区分 <code>verifies</code> 与 <code>does_not_verify</code>：本工具保证连通性与 liveness， <strong>不</strong>验证数据变换正确性（需要上层 golden model）。这一节必须看，否则 <code>errs=0</code> 会被误读成功能正确。</p>
+<p><strong>事务级 Scoreboard</strong>：每次成功传输都会打一行机器可读记录</p>
+<div class="code-block"><div class="code-lang">text</div><pre><code>HARNESS_TXN {"iface":"handshake:out","kind":"handshake","group":"out",
+             "sig":"out_data","data":2000,"edge":1}</code></pre></div>
+<p>Python 侧用现成 API 解析并与<strong>你提供的</strong>参考模型比对：</p>
+<div class="code-block"><div class="code-lang">python</div><pre><code>from fpga_toolbox.emitters.multi_port import (
+    parse_harness_transactions, compare_transactions)
+txns = parse_harness_transactions(sim_stdout)     # 容忍日志里的其它噪声
+result = compare_transactions(txns, expected)      # 顺序敏感、逐条比对
+# result["ok"] / result["matched"] / result["first_mismatch"]</code></pre></div>
+<p>比对区分两种失败（含义完全不同，不能混谈）：<strong>载荷不符</strong> = 数据变换错了 （DUT 逻辑 bug）；<strong>数量不符</strong> = 丢传输/多传输（握手 bug）。且都给出首个不 匹配的位置与原因，而不是一句 <code>mismatch</code>。</p>
+<blockquote><p><strong>工具不提供参考模型</strong>，这是刻意的。参考模型只能来自<strong>设计意图</strong> —— 工具不知道 <code>out_data</code> 该是 <code>s0_data + s1_data</code> 还是 CRC。硬编码一个猜测的 模型会产生两种坏结果：猜错 → 大量假失败让工具不可用；猜对 → 假通过，比 没有更危险。所以 harness <strong>记录</strong>事务，比对交给你（或 LLM 从规格推导）。</p></blockquote>
+<p>返回体显式区分 <code>verifies</code> 与 <code>does_not_verify</code>：本工具保证连通性、liveness 与事务可观测性，<strong>不</strong>验证数据变换正确性（需要上层 golden model）。这一节 必须看，否则 <code>errs=0</code> 会被误读成功能正确。<code>does_not_verify</code> 里也写明了 「harness RECORDS transactions but has no reference model」，并附 <code>scoreboard_hint</code> 给出调用示例。</p>
 <p><strong>SV interface 端口会被真正驱动</strong>。DUT 端口若是 <code>apb_if.slave apb</code> 这种 modport 形态，harness 会（1）实例化 <code>apb_if h_apb_if();</code> 并把它接到 DUT； （2）按 port_map 展开的真实成员名驱动请求侧成员（<code>h_apb_if.psel &lt;= 1</code>）， 响应侧只读；（3）<strong>自动把后端切到 verilator</strong> —— 实测 Icarus 解析不了 modport 端口声明（<code>dut_svif.sv:4: syntax error</code>），而 Verilator 5.020 正常。 切换原因写入诊断（<code>W120</code>），不静默换。</p>
 <p>另外 <code>extract_interfaces</code> 会<strong>自动发现同目录的 interface/package 定义文件</strong> （<code>*_if.sv</code> 这类交付惯例），不需要调用方显式传 <code>staged_rtl_files</code> —— 否则 用户什么都没做错，interface 却永远展不开（实测 <code>port_map</code> 为空、 <code>unexpanded_sv_interfaces</code> 报未展开，而 <code>apb_if.sv</code> 就在旁边）。</p>
 <h4 id="extract_interfaces-多协议接口识别"><code>extract_interfaces</code> — 多协议接口识别</h4>

@@ -45,9 +45,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 #: 标准总线协议 -> 该协议在 harness 里怎么驱动。
 #:
@@ -352,6 +353,32 @@ def _tie_value(row: PortBinding) -> str:
     return f"{row.width}'b0"
 
 
+def _harness_signal(plan: HarnessPlan, port_name: Optional[str]) -> Optional[str]:
+    """把 DUT 端口名映射成 harness 里的**实际信号路径**。
+
+    split 两种形态：
+      * 普通端口  -> `h_<port>`
+      * SV interface 成员 -> `h_<ifport>_if.<member>`（成员名不是 DUT 端口名）
+
+    这个函数的存在是因为踩过：监视器里直接用了 DUT 端口名 `s0_axis_tvalid`，
+    而 harness 里根本没有这个标识符（是 `h_s0_axis_tvalid`），编译报
+    `syntax error`。同一类错误在驱动代码里也踩过一次（`h_psel` vs
+    `h_apb_if.psel`）—— 集中到一个函数里避免第三次。
+    """
+    if not port_name:
+        return None
+    pn = str(port_name)
+    for b in plan.bindings:
+        if b.how == "sv_interface":
+            mem = (b.sv_interface or {}).get("members") or {}
+            if pn == b.port:
+                return f"h_{b.port}_if"
+            for _canon, mname in mem.items():
+                if pn == mname or pn == f"{b.port}.{mname}":
+                    return f"h_{b.port}_if.{mname}"
+    return f"h_{pn}"
+
+
 def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     """把计划渲染成 SystemVerilog harness。
 
@@ -576,6 +603,93 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
         L.append("  end")
     L.append("endmodule")
 
+    # ---- 事务级 Scoreboard 监测 ----
+    # 审计三.2 原文：「目前偏向『协议烟雾测试』...并不验证数据变换的正确性...
+    # 分段测试最实用的夹具能力——切面波形录制与回放...目前尚未打通」。
+    #
+    # 本段做的是**把可比较的事务记录下来并结构化输出**，而不是自己判断对错：
+    #   * 每个接口的每一次成功传输 = 一条事务记录（含 payload）；
+    #   * 记录以 `HARNESS_TXN ...` 单行 JSON 打到 stdout；
+    #   * 调用方（LLM / Python golden model）解析这些行做比对。
+    #
+    # 为什么不在这里做比对：**参考模型必须来自设计意图**，工具不可能知道
+    # `out_data` 应该是 `s0_data + s1_data` 还是别的变换。硬编码一个猜测的
+    # 参考模型会产生大量假失败（或更糟：猜对了就假通过）。
+    # **必须插在 `endmodule` 之前**。第一版把这段追加在 `L.append("endmodule")`
+    # 之后，生成物里模块已经关闭，监视器代码落在模块**外面** —— iverilog 报
+    # `syntax error` 且位置指向模块内某一行（误导性极强）。修法：先把已有的
+    # 尾部 `endmodule` 弹出，插完监视器再补回。
+    _tail_endmodule = None
+    if L and L[-1].strip() == "endmodule":
+        _tail_endmodule = L.pop()
+    L.append("")
+    L.append("  // ---- transaction monitor (for an external golden model) ----")
+    L.append("  // Each successful handshake emits one machine-readable line:")
+    L.append("  //   HARNESS_TXN {\"iface\":...,\"group\":...,\"kind\":...,")
+    L.append("  //                 \"data\":<hex>,\"edge\":<n>}")
+    L.append("  // Parse these in Python and compare against YOUR reference model.")
+    L.append("  int txn_seq = 0;")
+    L.append("")
+    _txn_ifaces = [i for i in plan.interfaces
+                   if str(i.get("kind") or "") in ("standard", "generic")
+                   and not (str(i.get("kind")) == "standard"
+                            and i.get("drive") in (None, "unsupported"))]
+    for iface in _txn_ifaces:
+        proto = str(iface.get("protocol") or "")
+        group = str(iface.get("group") or "default")
+        rm = iface.get("role_map") or {}
+        safe = re.sub(r"\W", "_", f"{proto}_{group}")
+        iface_id = str(iface.get("iface_id") or f"{proto}:{group}")
+        # 找一个"数据承载"信号与一个"传输完成"信号
+        _dat = None
+        _done = None
+        for canon in ("tdata", "data", "pwdata", "wdata", "wdata", "din",
+                      "rdata", "prdata", "rdat", "dout"):
+            if canon in rm:
+                _dat = str(rm[canon])
+                break
+        for canon in ("tvalid", "valid", "pready", "ready", "ack", "wready",
+                      "bvalid", "rvalid", "done"):
+            if canon in rm:
+                _done = str(rm[canon])
+                break
+        if not _dat and not _done:
+            continue
+        L.append(f"  // monitor {iface_id}")
+        L.append(f"  always @(posedge {plan.clocks[0]['port'] if plan.clocks else 'clk'}) begin")
+        _done_sig = _harness_signal(plan, _done)
+        _dat_sig = _harness_signal(plan, _dat)
+        if _done_sig and _dat_sig:
+            L.append(f"    if (({_done_sig} === 1'b1)) begin")
+            L.append("      txn_seq++;")
+            # **SV 字符串里的双引号必须写成 `\"`（反斜杠转义）**。
+            # 直接 `"HARNESS_TXN {"iface":"..."}"` 会让 SV 字符串在第一个
+            # `"` 处结束 -> 编译报 syntax error。实测踩过。
+            _esc = '\\"'
+            L.append('      $display("HARNESS_TXN {'
+                     + _esc + 'iface' + _esc + ':' + _esc + f'{iface_id}' + _esc
+                     + ',' + _esc + 'kind' + _esc + ':' + _esc + f'{proto}' + _esc
+                     + ',' + _esc + 'group' + _esc + ':' + _esc + f'{group}' + _esc
+                     + ',' + _esc + 'sig' + _esc + ':' + _esc + f'{_dat}' + _esc
+                     + ',' + _esc + 'data' + _esc + ':%0h,'
+                     + _esc + 'edge' + _esc + ':%0d}", '
+                     f'{_dat_sig}, txn_seq);')
+            L.append("    end")
+        elif _done_sig:
+            L.append(f"    if (({_done_sig} === 1'b1)) begin")
+            L.append("      txn_seq++;")
+            _esc = '\\"'
+            L.append('      $display("HARNESS_TXN {'
+                     + _esc + 'iface' + _esc + ':' + _esc + f'{iface_id}' + _esc
+                     + ',' + _esc + 'kind' + _esc + ':' + _esc + f'{proto}' + _esc
+                     + ',' + _esc + 'group' + _esc + ':' + _esc + f'{group}' + _esc
+                     + ',' + _esc + 'edge' + _esc + ':%0d}", txn_seq);')
+            L.append("    end")
+        L.append("  end")
+        L.append("")
+
+    if _tail_endmodule is not None:
+        L.append(_tail_endmodule)
     src = "\n".join(L) + "\n"
     notes.extend(plan.warnings)
     return src, notes
@@ -1022,12 +1136,129 @@ def tool_emit_harness(
                 "all clock domains toggle (never tied off)",
                 "each bus/generic interface receives structural stimulus",
                 "no multi-driver conflict (DUT outputs are read, not driven)",
+                "every successful transfer is recorded as a HARNESS_TXN JSON "
+                "line (parse with parse_harness_transactions, compare with "
+                "compare_transactions)",
             ],
             "does_not_verify": [
-                "data transformation correctness (needs a golden model)",
+                "data transformation correctness - the harness RECORDS "
+                "transactions but has no reference model; compare them "
+                "yourself against your golden model's expectation "
+                "(compare_transactions(txns, expected) does the diff)",
                 "protocol compliance beyond handshake liveness",
                 "coverage closure",
             ],
+            # 给调用方的现成入口，省得自己去翻 API
+            "scoreboard_hint": (
+                "Run the script, capture stdout, then: "
+                "from fpga_toolbox.emitters.multi_port import "
+                "parse_harness_transactions, compare_transactions; "
+                "txns = parse_harness_transactions(log); "
+                "compare_transactions(txns, expected_from_your_golden_model)"),
         },
         diagnostics=diags,
     )
+
+
+# ---------------------------------------------------------------------------
+# 事务解析与跨接口 Scoreboard 比对（审计三.2：功能级验证）
+# ---------------------------------------------------------------------------
+def parse_harness_transactions(log_text: str) -> List[Dict[str, Any]]:
+    """从 harness 的 stdout 里解析出事务记录。
+
+    harness 每次成功握手打一行：
+        HARNESS_TXN {"iface": "axi4_stream:s0_axis", "kind": "axi4_stream",
+                     "group": "s0_axis", "sig": "tdata", "data": 4096,
+                     "edge": 1}
+
+    本函数把这些行还原成 Python 列表，供调用方的 golden model 比对。
+    解析不出 JSON 的行**跳过而不是抛异常** —— 仿真日志里混有 DUT 自己的
+    `$display` 输出是常态，不能因为一行读不懂就整体失败。
+    """
+    out: List[Dict[str, Any]] = []
+    for line in (log_text or "").splitlines():
+        idx = line.find("HARNESS_TXN")
+        if idx < 0:
+            continue
+        payload = line[idx + len("HARNESS_TXN"):].strip()
+        if not payload.startswith("{"):
+            continue
+        try:
+            rec = json.loads(payload)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def compare_transactions(
+    actual: Sequence[Dict[str, Any]],
+    expected: Sequence[Dict[str, Any]],
+    *,
+    keys: Sequence[str] = ("iface", "data"),
+) -> Dict[str, Any]:
+    """把 harness 实录的事务与**调用方给的**参考事务逐条比对。
+
+    ## 为什么参考事务必须由调用方提供
+
+    工具不可能知道 `out_data` 应该是 `s0_data + s1_data` 还是 CRC、还是别的
+    变换 —— 那是**设计意图**，只有写测试的人（或 LLM 从规格推导）知道。
+    硬编码一个猜测的参考模型会产生两种坏结果：猜错 -> 大量假失败让工具不可用；
+    猜对 -> 假通过，比没有更危险。
+
+    ## 比对语义
+
+    * 按 `keys` 抽取可比较字段（默认 `iface` + `data`）组成元组序列；
+    * **顺序敏感**（事务流的顺序是行为的一部分）；
+    * 数量不等直接判失败（少一条 = 丢了传输，多一条 = 多了传输，都是缺陷）；
+    * 返回首个不匹配位置的详细信息（而不是只给一句 "mismatch"）。
+
+    返回 `{ok, matched, total_expected, total_actual, first_mismatch}`。
+    """
+    def _sig(rec: Dict[str, Any]) -> Tuple[Any, ...]:
+        return tuple(rec.get(k) for k in keys)
+
+    exp = [_sig(r) for r in expected]
+    act = [_sig(r) for r in actual]
+
+    result: Dict[str, Any] = {
+        "ok": True,
+        "matched": 0,
+        "total_expected": len(exp),
+        "total_actual": len(act),
+        "first_mismatch": None,
+        "keys": list(keys),
+    }
+    if len(exp) != len(act):
+        result["ok"] = False
+        result["first_mismatch"] = {
+            "index": min(len(exp), len(act)),
+            "reason": ("transaction count differs: the DUT produced a "
+                       "different number of transfers than the reference "
+                       "model (a missing transfer means data was dropped, an "
+                       "extra one means a spurious transfer)"),
+            "expected_count": len(exp),
+            "actual_count": len(act),
+        }
+        # 仍然统计能对上的前缀长度，便于定位
+        n = 0
+        while n < min(len(exp), len(act)) and exp[n] == act[n]:
+            n += 1
+        result["matched"] = n
+        return result
+
+    for i, (e, a) in enumerate(zip(exp, act)):
+        if e != a:
+            result["ok"] = False
+            result["first_mismatch"] = {
+                "index": i,
+                "expected": dict(zip(keys, e)),
+                "actual": dict(zip(keys, a)),
+                "reason": "transaction payload differs at this position",
+            }
+            result["matched"] = i
+            return result
+
+    result["matched"] = len(exp)
+    return result

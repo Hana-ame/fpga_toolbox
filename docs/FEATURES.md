@@ -308,9 +308,37 @@ bash /tmp/h/run_combo_top_harness.sh
 所有接口的驱动**并发执行**（`fork/join`）——顺序驱动会让消费者采样时生产者
 已收工，看到"数据正确但 valid=0"，极易误读成 DUT 没实现。
 
-返回体显式区分 `verifies` 与 `does_not_verify`：本工具保证连通性与 liveness，
-**不**验证数据变换正确性（需要上层 golden model）。这一节必须看，否则
-`errs=0` 会被误读成功能正确。
+**事务级 Scoreboard**：每次成功传输都会打一行机器可读记录
+
+```
+HARNESS_TXN {"iface":"handshake:out","kind":"handshake","group":"out",
+             "sig":"out_data","data":2000,"edge":1}
+```
+
+Python 侧用现成 API 解析并与**你提供的**参考模型比对：
+
+```python
+from fpga_toolbox.emitters.multi_port import (
+    parse_harness_transactions, compare_transactions)
+txns = parse_harness_transactions(sim_stdout)     # 容忍日志里的其它噪声
+result = compare_transactions(txns, expected)      # 顺序敏感、逐条比对
+# result["ok"] / result["matched"] / result["first_mismatch"]
+```
+
+比对区分两种失败（含义完全不同，不能混谈）：**载荷不符** = 数据变换错了
+（DUT 逻辑 bug）；**数量不符** = 丢传输/多传输（握手 bug）。且都给出首个不
+匹配的位置与原因，而不是一句 `mismatch`。
+
+> **工具不提供参考模型**，这是刻意的。参考模型只能来自**设计意图** ——
+> 工具不知道 `out_data` 该是 `s0_data + s1_data` 还是 CRC。硬编码一个猜测的
+> 模型会产生两种坏结果：猜错 → 大量假失败让工具不可用；猜对 → 假通过，比
+> 没有更危险。所以 harness **记录**事务，比对交给你（或 LLM 从规格推导）。
+
+返回体显式区分 `verifies` 与 `does_not_verify`：本工具保证连通性、liveness
+与事务可观测性，**不**验证数据变换正确性（需要上层 golden model）。这一节
+必须看，否则 `errs=0` 会被误读成功能正确。`does_not_verify` 里也写明了
+「harness RECORDS transactions but has no reference model」，并附
+`scoreboard_hint` 给出调用示例。
 
 **SV interface 端口会被真正驱动**。DUT 端口若是 `apb_if.slave apb` 这种
 modport 形态，harness 会（1）实例化 `apb_if h_apb_if();` 并把它接到 DUT；
