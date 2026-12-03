@@ -118,7 +118,13 @@ def test_sibling_include_dir_is_in_search_path() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = _build_ifdef_tree(Path(td))
         _extra, inc_dirs, _defs = _find_slang_context(root / "rtl" / "top_ifdef.sv")
-        assert str(root / "inc") in inc_dirs, (
+        # **必须用 Path 规范化后比较，不能直接比字符串**。Windows 上
+        # `tempfile` 给的路径大小写与分隔符都可能与 `str(root / "inc")` 不一致
+        # （实测 CI windows 报"inc/ 不在路径里"，而它就在列表最后一个：
+        #   C:\...\proj\inc
+        # 与断言里的路径字面量只差大小写/分隔符）。功能是对的，断言写错了。
+        _inc_norm = {Path(d).resolve() for d in inc_dirs}
+        assert (root / "inc").resolve() in _inc_norm, (
             f"兄弟目录 inc/ 必须在 include 搜索路径里，实际 inc_dirs={inc_dirs}")
         # 不能把**所有**子目录都塞进去（-I 顺序决定同名 header 胜负）
         inc_names = {Path(d).name for d in inc_dirs}
@@ -131,7 +137,8 @@ def test_sibling_include_dir_is_in_search_path() -> None:
         (root / "random_stuff").mkdir()
         (root / "rtl" / "x.sv").write_text("module x; endmodule\n", encoding="utf-8")
         _e, incs, _d = _find_slang_context(root / "rtl" / "x.sv")
-        assert str(root / "random_stuff") not in incs, (
+        _incs_norm = {Path(d).resolve() for d in incs}
+        assert (root / "random_stuff").resolve() not in _incs_norm, (
             f"非 include 语义的子目录不该被加进 -I（会引入错误优先）: {incs}")
 
 
