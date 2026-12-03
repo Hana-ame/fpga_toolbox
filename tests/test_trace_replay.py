@@ -482,11 +482,11 @@ def test_backpressure_injection_is_generated() -> None:
         f"种子必须固化进生成物，否则失败无法复现: "
         f"{[ln for ln in src.splitlines() if 'bp_state' in ln][:3]}")
     # 反压信号必须由反压块独占驱动（不能同时出现在 case 表里）
-    _case_lines = [ln for ln in src.splitlines() if "out_ready =" in ln]
+    _case_lines = [ln for ln in src.splitlines() if ("out_ready <=" in ln or "out_ready =" in ln)]
     assert len(_case_lines) == 1, (
         f"反压信号被多处驱动会冲突: {_case_lines}")
     # 非反压的输入仍要按记录重放
-    assert "in_data =" in src or "in_data=" in src, src[:800]
+    assert "in_data <=" in src or "in_data =" in src, src[:800]
 
 
 def test_backpressure_rejects_non_input_signal() -> None:

@@ -876,6 +876,47 @@ def _clock_domain_map(mod: Any, clocks: List[Any]) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _apply_param_overrides(
+    mod: SVModuleAST, param_overrides: Dict[str, Any]
+) -> Tuple[SVModuleAST, Dict[str, Any]]:
+    """Merge caller-supplied parameter overrides (e.g. from instantiation_params) and re-evaluate port widths."""
+    from dataclasses import replace as _dc_replace
+    from .core.lexer import eval_int_expr
+    applied: Dict[str, Any] = {}
+    if not param_overrides:
+        return mod, applied
+    merged = dict(mod.parameters or {})
+    for k, v in param_overrides.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            iv = int(v)
+            merged[str(k)] = iv
+            applied[str(k)] = iv
+        elif isinstance(v, str):
+            ev = eval_int_expr(v, merged)
+            if ev is not None:
+                merged[str(k)] = ev
+                applied[str(k)] = ev
+            else:
+                applied[str(k)] = v
+    new_ports: List[SVPortAST] = []
+    for port in mod.ports:
+        wexpr = (getattr(port, "width_expr", "") or "").strip()
+        new_w = port.width
+        if wexpr and wexpr not in ("<error>", "logic", "wire", "reg", "bit"):
+            m_rng = re.match(r"^\[?\s*(.+?)\s*:\s*(.+?)\s*\]?$", wexpr)
+            if m_rng:
+                hi = eval_int_expr(m_rng.group(1), merged)
+                lo = eval_int_expr(m_rng.group(2), merged)
+                if hi is not None and lo is not None:
+                    new_w = abs(hi - lo) + 1
+            else:
+                ev = eval_int_expr(wexpr, merged)
+                if ev is not None and ev > 0:
+                    new_w = ev
+        new_ports.append(_dc_replace(port, width=new_w) if new_w != port.width else port)
+    return _dc_replace(mod, parameters=merged, ports=tuple(new_ports) if isinstance(mod.ports, tuple) else new_ports), applied
+
+
 def tool_extract_interfaces(
     rtl_file: str,
     module_name: Optional[str] = None,
@@ -883,6 +924,7 @@ def tool_extract_interfaces(
     staged_rtl_files: Optional[List[str]] = None,
     parser_backend: str = "auto",
     filelist: Optional[str] = None,
+    param_overrides: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     p = Path(rtl_file)
     if not p.is_file():
@@ -954,6 +996,14 @@ def tool_extract_interfaces(
     selected = [m for m in mods if m.name == module_name] if module_name else mods
     if not selected:
         return err_result("extract_interfaces", f"Module '{module_name}' not found.")
+    _applied_overrides: Dict[str, Dict[str, Any]] = {}
+    if param_overrides:
+        _new_sel: List[SVModuleAST] = []
+        for _m in selected:
+            _m2, _ov = _apply_param_overrides(_m, param_overrides)
+            _new_sel.append(_m2)
+            _applied_overrides[_m2.name] = _ov
+        selected = _new_sel
 
     # **收集 interface 定义**：目标文件里可能直接定义 interface，也可能在
     # 同批编译文件（`staged_rtl_files` / filelist）里。两处都扫，按名去重。
@@ -1030,6 +1080,11 @@ def tool_extract_interfaces(
 
     extracted = [classify_module(m, _iface_defs, _struct_defs)
                  for m in selected]
+    if _applied_overrides:
+        for _em in extracted:
+            _ov = _applied_overrides.get(_em["module_name"])
+            if _ov:
+                _em["applied_param_overrides"] = _ov
     data: Dict[str, Any] = {"rtl_file": str(p.resolve()), "modules": extracted}
     if _ctx is not None:
         # 把生效的编译上下文**回显**给调用方：宏有没有真的传进去、include 顺序

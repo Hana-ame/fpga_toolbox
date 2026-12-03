@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import tempfile
 from collections import deque
@@ -211,22 +213,96 @@ def _module_body(name: str, src: str) -> str:
     return "\n".join(lines[start - 1:end_idx])
 
 
-def tool_index_repo(project_root: str) -> Dict[str, Any]:
+def _build_index_context(
+    filelist: Optional[str],
+    defines: Optional[List[str]],
+    inc_dirs: Optional[List[str]],
+) -> Tuple[Any, List[str]]:
+    """合并 filelist + 显式 defines/inc_dirs 为 ProjectContext。"""
+    if not filelist and not defines and not inc_dirs:
+        return None, []
+    from .project_context import ProjectContext
+    ctx: Optional[ProjectContext] = None
+    warns: List[str] = []
+    if filelist:
+        ctx, warns = ProjectContext.try_from_filelist(filelist)
+    if ctx is None:
+        ctx = ProjectContext()
+    for d in (defines or []):
+        ds = str(d).strip()
+        if ds and ds not in ctx.defines:
+            ctx.defines.append(ds)
+    for inc in (inc_dirs or []):
+        ip = Path(inc).resolve()
+        if ip not in ctx.include_dirs:
+            ctx.include_dirs.append(ip)
+    return ctx, warns
+
+
+def _compute_repo_fingerprint(
+    root: Path,
+    rtl_files: List[Path],
+    vhdl_files: List[Path],
+    ctx_sig: Dict[str, Any],
+) -> Dict[str, Any]:
+    """计算仓库文件指纹（relpath -> [mtime_ns, size, sha256_16]）与上下文签名。"""
+    files_fp: Dict[str, List[Any]] = {}
+    for fp in rtl_files + vhdl_files:
+        try:
+            st = fp.stat()
+            h = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
+            files_fp[fp.relative_to(root).as_posix()] = [st.st_mtime_ns, st.st_size, h]
+        except OSError:
+            continue
+    return {"version": 1, "context": ctx_sig, "files": files_fp}
+
+
+def tool_index_repo(
+    project_root: str,
+    filelist: Optional[str] = None,
+    defines: Optional[List[str]] = None,
+    inc_dirs: Optional[List[str]] = None,
+    use_cache: bool = False,
+    cache_path: Optional[str] = None,
+) -> Dict[str, Any]:
     root = Path(project_root)
     if not root.is_dir():
         return err_result("index_repo", f"Directory not found: {project_root}")
+
+    _ctx, _ctx_warnings = _build_index_context(filelist, defines, inc_dirs)
+    _ctx_sig = {
+        "filelist": str(Path(filelist).resolve()) if filelist else None,
+        "defines": list(_ctx.defines) if _ctx else [],
+        "inc_dirs": [str(d) for d in _ctx.include_dirs] if _ctx else [],
+    }
 
     # Verilog/SV 与 VHDL 分开收集：两者解析器完全不同，混在一个列表里会让
     # `parse_sv_file` 去解析 .vhd（得到垃圾 AST）或反过来。`rtl_files` 保持
     # 纯 Verilog 语义（下游大量代码依赖它），VHDL 单独一份。
     rtl_files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in RTL_EXTS)
     vhdl_files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VHDL_EXTS)
+
+    _cache_file = Path(cache_path) if cache_path else (root / ".fpga_toolbox_index_cache.json")
+    _fingerprint: Optional[Dict[str, Any]] = None
+    if use_cache:
+        _fingerprint = _compute_repo_fingerprint(root, rtl_files, vhdl_files, _ctx_sig)
+        if _cache_file.is_file():
+            try:
+                _cached = json.loads(_cache_file.read_text(encoding="utf-8"))
+                if _cached.get("fingerprint") == _fingerprint and isinstance(_cached.get("data"), dict):
+                    _cdata = dict(_cached["data"])
+                    _cdata["cache_hit"] = True
+                    _cdata["cache_path"] = str(_cache_file.resolve())
+                    return ok_result("index_repo", _cdata, diagnostics=list(_cached.get("diagnostics") or []))
+            except Exception:      # noqa: BLE001 - 损坏的缓存静默重建
+                pass
+
     sources: Dict[Path, str] = {}
     parsed: List[Tuple[Path, SVModuleAST]] = []
     for fpath in rtl_files:
         sources[fpath] = fpath.read_text(encoding="utf-8", errors="ignore")
         if fpath.suffix.lower() in {".v", ".sv"}:
-            parsed.extend((fpath, m) for m in parse_sv_file(fpath))
+            parsed.extend((fpath, m) for m in parse_sv_file(fpath, project_ctx=_ctx))
 
     # ---- VHDL entity 索引（用户审计第 3 条）----
     # 只解析 entity 的**名字与端口**，不建完整 AST：依赖闭包只需要"这个
@@ -531,12 +607,12 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
     except Exception:            # noqa: BLE001 - 清缓存失败不该影响索引结果
         pass
 
-    return ok_result("index_repo", {
+    for _cw in _ctx_warnings:
+        diags.append({"severity": "WARNING", "code": "W101", "path": str(filelist or project_root), "message": _cw})
+
+    _result_data: Dict[str, Any] = {
         "project_root": str(root.resolve()),
         "total_rtl_files": len(rtl_files),
-        # VHDL 单列一份：调用方要能知道"仓库里还有多少个 VHDL 模块"。
-        # 旧实现 `total_rtl_files` 只数 Verilog，一个混语言工程会显示
-        # "1 个文件"，而实际有几十个 VHDL IP —— 用户据此误判工程规模。
         "total_vhdl_files": len(vhdl_files),
         "vhdl_entities": [e.as_dict() for e in vhdl_entities],
         "vhdl_warnings": vhdl_warnings,
@@ -548,7 +624,21 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
         "modules": modules,
         "unresolved_instantiations": unresolved,
         "unresolved_includes": unresolved_includes,
-    }, diagnostics=diags)
+    }
+    if _ctx is not None:
+        _result_data["project_context"] = _ctx.summary()
+    if use_cache and _fingerprint is not None:
+        _result_data["cache_hit"] = False
+        _result_data["cache_path"] = str(_cache_file.resolve())
+        try:
+            _cache_file.parent.mkdir(parents=True, exist_ok=True)
+            _cache_file.write_text(
+                json.dumps({"fingerprint": _fingerprint, "data": _result_data, "diagnostics": diags}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    return ok_result("index_repo", _result_data, diagnostics=diags)
 
 
 def _resolve_include(

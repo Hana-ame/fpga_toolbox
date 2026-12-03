@@ -1098,17 +1098,17 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
-- **183** · [大 VCD 扫描热点缓存（2.4 倍加速）](changelog/183-vcd-scan-hotpath-caching.md)
-- **182** · [事务级 Scoreboard：把"协议烟雾测试"升级为可验证数据变换](changelog/182-transaction-scoreboard.md)
-- **181** · [切面回放的随机反压注入](changelog/181-replay-backpressure-injection.md)
-- **180** · [SV interface 端口在 harness 里的真实驱动](changelog/180-sv-interface-harness.md)
-- **179** · [可组合多端口 harness：零悬空的中间段夹具底座](changelog/179-composable-multi-port-harness.md)
-- **178** · [实例参数传播 + 端口→时钟域映射](changelog/178-param-propagation-clock-domain.md)
-- **177** · [通用（非标准）接口抽象：valid/ready、存储口、控制/状态口](changelog/177-generic-interface-abstraction.md)
-- **176** · [编译上下文自动推导的两个静默盲区（审计第 1 条）](changelog/176-compile-context-autodetect.md)
-- **175** · [真实工程目录布局下的依赖闭包（审计第 2 条）](changelog/175-real-project-layout-closure.md)
-- **174** · [VHDL entity 支持（审计第 3 条：厂商原语 / 加密 IP / VHDL 无法打桩）](changelog/174-vhdl-entity-support.md)
-- **173** · [多时钟域 DUT 的真实 TB 生成（不再拒绝、不再 tie-off）](changelog/173-multi-clock-domain-testbench.md)
-- **172** · [切面录制回放（Trace Replay）](changelog/172-cuttrace-record-replay.md)
+- **197** · [大 VCD 扫描热点缓存（2.4 倍加速）](changelog/197-vcd-scan-hotpath-caching.md)
+- **196** · [`emit_harness` 支持声明式多阶段编排 `phases`](changelog/196-harness-declarative-phases-and-responder.md)
+- **195** · [`trace_replay` 全面升级（NBA / 输出比对 / 握手反压 / 流式向量 / 多时钟 / FST）](changelog/195-trace-replay-nba-export-backpressure-streaming-fst.md)
+- **194** · [修复 `HARNESS_TXN` JSON 引号与完整握手触发条件](changelog/194-harness-txn-json-quoting-and-handshake.md)
+- **193** · [注册 `compare_harness_transactions` MCP 工具（第 32 个原子工具）](changelog/193-mcp-tool-compare-harness-transactions.md)
+- **192** · [修复 `struct packed` 端口位宽退化与 SV `interface` 任务名错配](changelog/192-harness-struct-packed-and-sv-interface.md)
+- **191** · [`multi_port` 标准总线驱动器方向感知（支持 DUT=Master）](changelog/191-harness-master-slave-direction-aware.md)
+- **190** · [`multi_port` 夹具接入 `clock_domains` 按接口分域驱动与监测](changelog/190-harness-per-interface-clock-domain.md)
+- **189** · [实例参数覆盖 `param_overrides` 全链路传播](changelog/189-param-override-propagation.md)
+- **188** · [`repo_indexer` 持久化磁盘增量索引缓存](changelog/188-repo-indexer-persistent-cache.md)
+- **187** · [`ProjectContext` 支持 `.xpr`/`.bd`/`.qsf`/`.core` 与 `emit_harness` VHDL 混合语言感知](changelog/187-project-context-build-systems-and-vhdl-harness.md)
+- **186** · [`vendor_stub` 支持 PLL/FIFO/BRAM 可选最小行为桩](changelog/186-vendor-stub-behavioral-templates.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

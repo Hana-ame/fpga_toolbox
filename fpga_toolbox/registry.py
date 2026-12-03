@@ -23,7 +23,7 @@ from .eda_campaign import (
     tool_run_formal,
     tool_run_yosys_lint,
 )
-from .emitters.multi_port import tool_emit_harness
+from .emitters.multi_port import tool_compare_harness_transactions, tool_emit_harness
 from .iface_extractor import tool_extract_interfaces
 from .mutation_runner import tool_run_mutation
 from .repo_indexer import tool_index_repo, tool_resolve_deps
@@ -41,10 +41,20 @@ from .waveform_diag import tool_diagnose_waveform
 TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "index_repo": {
         "fn": tool_index_repo,
-        "description": "Syntax-parse an RTL repo into a module, instantiation, and header index.",
-        "inputSchema": {"type": "object", "properties": {"project_root": {"type": "string", "description": "Absolute or relative path to the RTL project root to index."}}, "required": ["project_root"],
-            "additionalProperties": False
+        "description": "Syntax-parse an RTL repo into a module, instantiation, and header index, with optional compile context (filelist/defines/inc_dirs) and persistent disk incremental cache.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_root": {"type": "string", "description": "Absolute or relative path to the RTL project root to index."},
+                "filelist": {"type": "string", "description": "Optional project filelist (.f/.lst/.xpr/.qsf/.core) supplying defines and include directories."},
+                "defines": {"type": "array", "items": {"type": "string"}, "description": "Optional preprocessor macro definitions (e.g. ['SIMULATION', 'WIDTH=32'])."},
+                "inc_dirs": {"type": "array", "items": {"type": "string"}, "description": "Optional include search directories."},
+                "use_cache": {"type": "boolean", "description": "Enable persistent disk incremental index cache keyed by file mtime/size/hash and compile context (default false)."},
+                "cache_path": {"type": "string", "description": "Optional path for the persistent index cache JSON (default <project_root>/.fpga_toolbox_index_cache.json)."},
             },
+            "required": ["project_root"],
+            "additionalProperties": False,
+        },
     },
     "resolve_deps": {
         "fn": tool_resolve_deps,
@@ -83,7 +93,8 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "emit_draft_yaml": {"type": "string", "description": "Optional path to write a draft boundary contract YAML for downstream tools."},
                 "staged_rtl_files": {"type": "array", "items": {"type": "string"}, "description": "Optional additional RTL files compiled together (e.g. packages) for cross-file imports."},
                 "parser_backend": {"type": "string", "enum": ["auto", "builtin", "slang"], "description": "Port parser backend: auto (default), builtin, or slang (requires slang on PATH)."},
-                "filelist": {"type": "string", "description": "Optional project filelist (.f/.lst) supplying `+define+` macros, `+incdir+`/`-I` include order, and the full compile file set (supports nested -f and globs). Real RTL uses `ifdef SIMULATION / `ifdef FPGA to switch ports and instantiations: without the project's defines the parsed port list can differ from what is actually synthesized/simulated."},
+                "filelist": {"type": "string", "description": "Optional project filelist (.f/.lst/.xpr/.qsf/.core) supplying `+define+` macros, `+incdir+`/`-I` include order, and the full compile file set (supports nested -f and globs). Real RTL uses `ifdef SIMULATION / `ifdef FPGA to switch ports and instantiations: without the project's defines the parsed port list can differ from what is actually synthesized/simulated."},
+                "param_overrides": {"type": "object", "description": "Optional parameter overrides (e.g. from instantiation_params like {'DATA_W': 64}) used to re-evaluate parameterized port widths."},
             },
             "required": ["rtl_file"],
             "additionalProperties": False
@@ -125,11 +136,31 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "out_dir": {"type": "string", "description": "Output directory for the generated harness SV and run script."},
                 "module_name": {"type": "string", "description": "Optional module to target when the file defines several."},
                 "backend": {"type": "string", "enum": ["iverilog", "verilator"], "description": "Simulation backend for the emitted run script (default iverilog, which needs only the open-source Icarus toolchain)."},
-                "filelist": {"type": "string", "description": "Optional project filelist (.f/.lst) supplying macros/include order and the compile file set, so submodules and packages compile."},
+                "filelist": {"type": "string", "description": "Optional project filelist (.f/.lst/.xpr/.qsf/.core) supplying macros/include order and the compile file set, so submodules and packages compile."},
+                "include_deps": {"type": "boolean", "description": "Auto-resolve dependency closure via resolve_deps and pass submodules, packages, and -I include dirs to the run script (default true)."},
+                "stub_unresolved": {"type": "boolean", "description": "Emit vendor/missing-submodule black-box stubs via resolve_deps and include them in the run script (default false)."},
+                "project_root": {"type": "string", "description": "Optional RTL project root for dependency closure resolution (auto-guessed when omitted)."},
+                "param_overrides": {"type": "object", "description": "Optional parameter overrides (e.g. {'DATA_W': 64}) propagated into port width extraction and DUT instantiation `#(...)`."},
+                "phases": {"type": "array", "items": {"type": "object"}, "description": "Optional declarative multi-phase execution plan (e.g. [{'name':'config','interfaces':['apb:default']}, {'name':'stream','interfaces':['s0_axis','out'],'parallel':true}])."},
             },
             "required": ["rtl_file", "out_dir"],
             "additionalProperties": False
             },
+    },
+    "compare_harness_transactions": {
+        "fn": tool_compare_harness_transactions,
+        "description": "Parse HARNESS_TXN JSON lines from multi-port harness simulation stdout and compare them against expected golden-model transactions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "actual_log": {"type": "string", "description": "Raw simulation stdout containing HARNESS_TXN JSON lines."},
+                "actual_txns": {"type": "array", "items": {"type": "object"}, "description": "Pre-parsed list of actual transaction dicts (alternative to actual_log)."},
+                "expected_txns": {"type": "array", "items": {"type": "object"}, "description": "Optional list of expected golden-model transaction dicts to diff against actual transactions."},
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "Optional fields to compare per transaction (default ['iface', 'data'])."},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
     },
     "normalize_sim_result": {
         "fn": tool_normalize_sim_result,
@@ -479,6 +510,10 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "backpressure_seed": {"type": "integer", "description": "Fixed seed for the deterministic pseudo-random backpressure sequence, so a failing run is reproducible. Default 12345."},
                 "backpressure_hold_min": {"type": "integer", "description": "Minimum consecutive cycles the backpressure signal stays low. Default 1."},
                 "backpressure_hold_max": {"type": "integer", "description": "Maximum consecutive cycles the backpressure signal stays low. Default 4."},
+                "backpressure_pause_signal": {"type": "string", "description": "Optional handshake ready signal (e.g. upstream in_ready): pauses edge_idx advancement while low so stimulus holds during backpressure."},
+                "streaming": {"type": "boolean", "description": "Use file-backed `$fscanf` streaming vector replay instead of unrolled `case (edge_idx)` (auto-enabled above 2000 edges)."},
+                "clocks": {"type": "array", "items": {"type": "string"}, "description": "Optional list of additional clock signals for multi-clock capture and secondary clock generation in replay TB."},
+                "param_overrides": {"type": "object", "description": "Optional DUT parameter overrides emitted in `dut #(...) u_dut (...)`."},
                 "tb_module": {"type": "string", "description": "Module name for the generated replay testbench."},
                 "clk_port": {"type": "string", "description": "Clock port name on the DUT (default: derived from `clock`)."},
                 "max_time": {"type": "integer", "description": "Stop capturing after this VCD time (limits memory on large waveforms)."},

@@ -1,6 +1,6 @@
 # `fpga_toolbox` 完整使用说明书、设计原理与实战示例
 
-> 版本：`v0.19.0`（31 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
+> 版本：`v0.19.0`（32 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
 
 ---
 
@@ -56,7 +56,7 @@ python3 -m fpga_toolbox serve-mcp
 ### MCP 服务入口（`serve-mcp`）
 
 `serve-mcp` 在 **stdio** 上提供 MCP（Model Context Protocol，JSON-RPC 2.0）
-服务，让 Agent 客户端直接调用这 31 个原子工具。**零外部依赖** —— 只用标准库，
+服务，让 Agent 客户端直接调用这 32 个原子工具。**零外部依赖** —— 只用标准库，
 不需要安装 `mcp` 包，与「仅 PyYAML」的部署口径一致。
 
 Claude Desktop 配置示例（`claude_desktop_config.json`）：
@@ -92,7 +92,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 
 ---
 
-## 3. 31 个注册原子工具使用说明
+## 3. 32 个注册原子工具使用说明
 
 支持三种调用方式：
 - **统一 CLI**：`python3 -m fpga_toolbox <tool_name> --param value`（object/array 参数支持 `@file.json` 或行内 JSON）
@@ -132,6 +132,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 | 29 | `parse_openlane_qor` | `[--metrics-text\|--metrics-path] [--min-wns-ns] [--require-drc-clean] [--require-timing-clean]` | 解析 OpenLane/OpenROAD `metrics.json` 或 `summary.rpt` 为流片门禁（die/core 面积、利用率、功耗、setup/hold WNS/TNS、DRC、LVS、flow errors）。**关键失败面**：OpenLane 流程失败时也写出完整 metrics，故以 `flow_errors`/`lvs_errors`（`E107`）、`drc_violations`（`E108`）、负 WNS（`E061`）判定，**缺失 DRC 证据不算通过** |
 | 30 | `trace_replay` | `--waveform-path [--scope] [--rtl-file] [--module-name] [--inputs] [--outputs] [--clock] [--out-trace] [--out-driver] [--tb-module] [--clk-port] [--max-time]` | 切面录制回放：从 VCD 按实例路径截取子模块边界信号，导出事务级 trace JSON（`ftb.trace.v1`，每次 posedge 的采样值）+ 生成可编译的 SV 回放驱动。段级回归/变异测试可直接复用全系统仿真的激励，无需重写。方向来源：显式 `inputs`/`outputs` 或 `rtl_file` 端口表；**两者都缺时拒绝而非猜测**（猜错会把激励注入 DUT 输出造成多驱动冲突）。时钟由驱动自行产生，从激励里剔除并在 `clock_signals` 单独报告 |
 | 31 | `emit_harness` | `--rtl-file --out-dir [--module-name] [--backend] [--filelist]` | 可组合多端口 harness：**不看协议组合**，机械地为每个接口挂驱动，硬保证**零悬空**（生成后自检例化体，有悬空即拒绝输出）。解决 `emit_testbench` 只采一个协议、其余端口悬空（W056）的问题 —— 实测「APB + 2×AXI-Stream + 自定义输出」的 DUT 走旧路径时 `s1_axis_*`/`out_valid`/`out_data` 一个都不出现。四类驱动：标准总线做握手合规、generic valid/ready **按方向分 source/sink**、mem_port 写读几个地址、ctrl_status 脉冲 start + 有界等 done；未建模端口 tie 非活跃值+ 观察输出并如实报告。所有接口驱动**并发**（`fork/join`）——顺序驱动会让消费者采样时生产者已收工，看到「数据正确但 valid=0」。返回体显式分开 `verifies` / `does_not_verify`（不验证数据变换正确性，需上层 golden model），防 `errs=0` 被误读成功能正确 |
+| 32 | `compare_harness_transactions` | `--actual-log`, `--actual-txns`, `--expected-txns`, `--keys` | 解析 `HARNESS_TXN` 仿真日志并与 golden model 期望事务逐条比对 |
 
 ---
 

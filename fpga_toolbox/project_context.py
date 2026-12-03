@@ -92,15 +92,162 @@ class ProjectContext:
     # -- 构造 -----------------------------------------------------------
     @classmethod
     def from_filelist(cls, filelist: str | Path) -> "ProjectContext":
-        """从 `.f` 文件构建上下文。**不存在时抛 FileNotFoundError**。
+        """从 `.f` / `.xpr` / `.bd` / `.qsf` / `.core` 构建上下文。**不存在时抛 FileNotFoundError**。
 
         调用方应先用 `try_from_filelist` 做容错版本。
         """
         p = Path(filelist)
         if not p.is_file():
             raise FileNotFoundError(f"filelist not found: {p}")
+        suf = p.suffix.lower()
+        if suf == ".xpr":
+            return cls.from_vivado_xpr(p)
+        if suf == ".bd":
+            return cls.from_vivado_bd(p)
+        if suf == ".qsf":
+            return cls.from_quartus_qsf(p)
+        if suf == ".core":
+            return cls.from_fusesoc_core(p)
         ctx = cls()
         ctx._add_filelist(p.resolve(), depth=0)
+        return ctx
+
+    @classmethod
+    def from_vivado_xpr(cls, xpr_path: str | Path) -> "ProjectContext":
+        """解析 Vivado `.xpr` XML 工程文件，提取 RTL/VHDL 文件、IncludeDirs 与 VerilogDefines。"""
+        import xml.etree.ElementTree as ET
+        p = Path(xpr_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Vivado .xpr not found: {p}")
+        ctx = cls()
+        root = ET.parse(p).getroot()
+        base = p.parent
+        for fnode in root.iter("File"):
+            raw = fnode.attrib.get("Path") or ""
+            if not raw:
+                continue
+            resolved_str = raw.replace("$PPRDIR", str(base)).replace("$PSRCDIR", str(base / (p.stem + ".srcs")))
+            fp = Path(resolved_str)
+            if not fp.is_absolute():
+                fp = (base / fp).resolve()
+            if fp.suffix.lower() in (RTL_SUFFIXES | {".vhd", ".vhdl"}):
+                if fp.is_file():
+                    if fp not in ctx.rtl_files:
+                        ctx.rtl_files.append(fp)
+                else:
+                    ctx.warnings.append(f"Vivado .xpr file not found on disk: {raw}")
+        for onode in root.iter("Option"):
+            oname = onode.attrib.get("Name") or ""
+            oval = (onode.attrib.get("Val") or "").strip()
+            if not oval:
+                continue
+            if oname == "IncludeDirs":
+                for part in re.split(r"[\s;]+", oval):
+                    if not part:
+                        continue
+                    dp = Path(part.replace("$PPRDIR", str(base)))
+                    if not dp.is_absolute():
+                        dp = (base / dp).resolve()
+                    if dp not in ctx.include_dirs:
+                        ctx.include_dirs.append(dp)
+            elif oname == "VerilogDefines":
+                for part in re.split(r"[\s;]+", oval):
+                    if part and part not in ctx.defines:
+                        ctx.defines.append(part)
+        return ctx
+
+    @classmethod
+    def from_vivado_bd(cls, bd_path: str | Path) -> "ProjectContext":
+        """解析 Vivado Block Design `.bd` JSON，提取其中的 IP 组件名与告警提示。"""
+        import json as _json
+        p = Path(bd_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Vivado .bd not found: {p}")
+        ctx = cls()
+        data = _json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        comps = ((data.get("design") or {}).get("components") or {})
+        for cname, cinfo in comps.items():
+            vlnv = (cinfo or {}).get("vlnv") or ""
+            ctx.warnings.append(f"Vivado BD component '{cname}' ({vlnv or 'unknown VLNV'}) — requires Vivado generated HDL wrapper/stubs")
+        return ctx
+
+    @classmethod
+    def from_quartus_qsf(cls, qsf_path: str | Path) -> "ProjectContext":
+        """解析 Intel Quartus `.qsf` 工程文件，提取 Verilog/SV/VHDL 文件、SEARCH_PATH 与 VERILOG_MACRO。"""
+        p = Path(qsf_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Quartus .qsf not found: {p}")
+        ctx = cls()
+        base = p.parent
+        _re_assign = re.compile(
+            r'^\s*set_global_assignment\s+-name\s+([A-Z0-9_]+)\s+(?:"([^"]+)"|(\S+))',
+            re.IGNORECASE,
+        )
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = _re_assign.match(line)
+            if not m:
+                continue
+            key = m.group(1).upper()
+            val = (m.group(2) or m.group(3) or "").strip()
+            if not val:
+                continue
+            if key in ("VERILOG_FILE", "SYSTEMVERILOG_FILE", "VHDL_FILE"):
+                fp = Path(val)
+                if not fp.is_absolute():
+                    fp = (base / fp).resolve()
+                if fp.is_file():
+                    if fp not in ctx.rtl_files:
+                        ctx.rtl_files.append(fp)
+                else:
+                    ctx.warnings.append(f"Quartus .qsf {key} not found on disk: {val}")
+            elif key == "SEARCH_PATH":
+                dp = Path(val)
+                if not dp.is_absolute():
+                    dp = (base / dp).resolve()
+                if dp not in ctx.include_dirs:
+                    ctx.include_dirs.append(dp)
+            elif key == "VERILOG_MACRO":
+                macro = val.strip('"').strip("'")
+                if macro and macro not in ctx.defines:
+                    ctx.defines.append(macro)
+        return ctx
+
+    @classmethod
+    def from_fusesoc_core(cls, core_path: str | Path) -> "ProjectContext":
+        """解析 FuseSoC CAPI2 `.core` YAML 文件，提取 filesets 中的 RTL 与 include_dirs。"""
+        import yaml as _yaml
+        p = Path(core_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"FuseSoC .core not found: {p}")
+        ctx = cls()
+        base = p.parent
+        raw_lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if raw_lines and raw_lines[0].strip().startswith("CAPI="):
+            raw_lines = raw_lines[1:]
+        doc = _yaml.safe_load("\n".join(raw_lines)) or {}
+        filesets = doc.get("filesets") or {}
+        for _fs_name, fs in filesets.items():
+            if not isinstance(fs, dict):
+                continue
+            for item in (fs.get("files") or []):
+                is_inc = False
+                if isinstance(item, str):
+                    rel = item
+                elif isinstance(item, dict) and item:
+                    rel = next(iter(item.keys()))
+                    meta = item[rel] or {}
+                    is_inc = bool(isinstance(meta, dict) and meta.get("is_include_file"))
+                else:
+                    continue
+                fp = (base / rel).resolve()
+                if is_inc:
+                    if fp.parent not in ctx.include_dirs:
+                        ctx.include_dirs.append(fp.parent)
+                elif fp.is_file():
+                    if fp not in ctx.rtl_files:
+                        ctx.rtl_files.append(fp)
+                else:
+                    ctx.warnings.append(f"FuseSoC .core file not found on disk: {rel}")
         return ctx
 
     @classmethod

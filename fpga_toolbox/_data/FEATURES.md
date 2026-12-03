@@ -1,6 +1,6 @@
 # fpga_toolbox 功能手册
 
-面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。31 个原子工具，统一信封、
+面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。32 个原子工具，统一信封、
 统一错误码、可直接从 MCP / CLI / Python 三处调用。
 
 ---
@@ -35,7 +35,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
-                    │  31 个原子工具（纯函数）      │
+                    │  32 个原子工具（纯函数）      │
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，31 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，32 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -252,20 +252,6 @@ python3 -m fpga_toolbox copy_sandbox \
 ---
 
 ### 3.2 接口与契约（4–6）
-
-#### `diagnose_waveform` — 波形诊断
-
-扫描 VCD / `.vcd.gz`（FST 需先 `fst2vcd`），报告 X 传播、握手死锁、复位窗口、
-stuck 信号。解析是**流式**的（不整文件读进内存）。
-
-大文件性能：判据热点做了纯函数缓存（信号名 → 复位极性、信号名 → 是否握手类），
-因为这些判据原先在**每条值变化行**上都被重新计算，而信号名只有几十个。实测
-71 MB VCD / 60 信号 / 180 万条值变化行：**7.05s → 2.93s（2.4 倍）**。
-
-握手变迁历史有 `_MAX_TRANSITIONS_PER_SIGNAL` 上限。超限时不再追加，并把信号名
-记进返回体的 `transitions_truncated` —— **截断会让"跑到末尾才死锁"漏报**，所以
-必须如实披露而不是静默（假阴性比报错更危险）。看到该字段非空时应加大
-`max_time` 分段重扫。
 
 #### `trace_replay` — 切面录制回放
 
@@ -1156,7 +1142,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 31 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 32 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

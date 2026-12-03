@@ -84,6 +84,16 @@ STUB_BANNER = """// ============================================================
 #: **权威声明**，不是"从例化处猜的"；而且那个 entity 明明**就在仓库里**
 #: （`fifo_ctrl.vhd`），说它 "not defined in this repository" 会误导用户去
 #: 补一个不存在的文件。这类"技术上生成了、文字上撒谎"的产物比不生成更坏。
+STUB_BANNER_BEHAVIORAL = """// ============================================================
+// AUTO-GENERATED BEHAVIORAL STUB ({kind}) — NOT REAL VENDOR SILICON
+// ============================================================
+// Module '{module}' is instantiated by {source}.
+// This behavioral stub provides minimal functional liveness ({kind}) so
+// downstream logic does not deadlock on locked=0 / empty=1 / X propagation.
+// It is NOT cycle-accurate vendor IP; replace before sign-off.
+// ============================================================
+"""
+
 STUB_BANNER_FROM_VHDL = """// ============================================================
 // AUTO-GENERATED STUB — NOT A REAL IMPLEMENTATION
 // ============================================================
@@ -127,11 +137,27 @@ class StubModule:
     provenance: str = "instantiation"
     warnings: List[str] = field(default_factory=list)
 
-    def to_verilog(self) -> str:
-        """渲染成可编译的空壳模块。"""
-        _banner = (STUB_BANNER_FROM_VHDL if self.provenance == "vhdl_entity"
-                   else STUB_BANNER)
-        body: List[str] = [_banner.format(module=self.name, source=self.source)]
+    def detect_primitive_kind(self) -> Optional[str]:
+        """识别常见原语类别（pll / fifo / bram），用于可选行为桩生成。"""
+        nl = self.name.lower()
+        if any(k in nl for k in ("mmcm", "pll", "clk_wiz", "clocking")):
+            return "pll"
+        if "fifo" in nl:
+            return "fifo"
+        if any(k in nl for k in ("bram", "blk_mem", "ram", "rom")):
+            return "bram"
+        return None
+
+    def to_verilog(self, *, behavioral: bool = False) -> str:
+        """渲染成可编译的模块；behavioral=True 时对常见原语（PLL/FIFO/BRAM）生成最小行为桩。"""
+        kind = self.detect_primitive_kind() if behavioral else None
+        if kind:
+            body: List[str] = [STUB_BANNER_BEHAVIORAL.format(
+                kind=kind.upper(), module=self.name, source=self.source)]
+        else:
+            _banner = (STUB_BANNER_FROM_VHDL if self.provenance == "vhdl_entity"
+                       else STUB_BANNER)
+            body = [_banner.format(module=self.name, source=self.source)]
         port_names = ", ".join(p.name for p in self.ports)
         body.append(f"module {self.name} ({port_names});")
         for prm in self.parameters:
@@ -141,9 +167,84 @@ class StubModule:
         for p in self.ports:
             rng = f" [{p.width - 1}:0]" if p.width > 1 else ""
             body.append(f"  {p.direction}{rng} {p.name};  // {p.reason}")
-        # output 显式驱动 0：避免 SIM 里 X 传播放大成"到处都是 X"的噪声，
-        # 同时让"这个桩没有真实行为"一眼可见（全 0 比 X 更容易识别为桩）。
-        outputs = [p for p in self.ports if p.direction == "output" and p.width > 1]
+
+        driven: Set[str] = set()
+        if kind == "pll":
+            clkin = next((p.name for p in self.ports
+                          if p.direction == "input" and "clk" in p.name.lower()), None)
+            body.append("")
+            body.append("  // Behavioral PLL/MMCM stub: forward clock & assert locked")
+            for p in self.ports:
+                if p.direction != "output":
+                    continue
+                pl = p.name.lower()
+                if "lock" in pl:
+                    body.append(f"  assign {p.name} = 1'b1;")
+                    driven.add(p.name)
+                elif ("clk" in pl or pl.startswith("c0")) and clkin:
+                    body.append(f"  assign {p.name} = {clkin};")
+                    driven.add(p.name)
+        elif kind == "fifo":
+            clk = next((p.name for p in self.ports
+                        if p.direction == "input" and "clk" in p.name.lower()), None)
+            wr = next((p.name for p in self.ports
+                       if p.direction == "input" and ("wr" in p.name.lower() or "push" in p.name.lower())), None)
+            rd = next((p.name for p in self.ports
+                       if p.direction == "input" and ("rd" in p.name.lower() or "pop" in p.name.lower())), None)
+            din = next((p for p in self.ports
+                        if p.direction == "input" and any(k in p.name.lower() for k in ("din", "wdata", "data_in"))), None)
+            dout = next((p for p in self.ports
+                         if p.direction == "output" and any(k in p.name.lower() for k in ("dout", "rdata", "data_out"))), None)
+            full = next((p.name for p in self.ports if p.direction == "output" and "full" in p.name.lower()), None)
+            empty = next((p.name for p in self.ports if p.direction == "output" and "empty" in p.name.lower()), None)
+            if clk and din and dout:
+                dw = max(din.width, dout.width, 1)
+                body.append("")
+                body.append("  // Behavioral 16-entry ring-buffer FIFO stub")
+                body.append(f"  reg [{dw - 1}:0] _mem [0:15];")
+                body.append("  reg [4:0] _wptr = 0, _rptr = 0;")
+                body.append(f"  reg [{dw - 1}:0] _dout_r = '0;")
+                body.append(f"  always @(posedge {clk}) begin")
+                if wr:
+                    body.append(f"    if ({wr} && (_wptr - _rptr < 16)) begin _mem[_wptr[3:0]] <= {din.name}; _wptr <= _wptr + 1; end")
+                if rd:
+                    body.append(f"    if ({rd} && (_wptr != _rptr)) begin _dout_r <= _mem[_rptr[3:0]]; _rptr <= _rptr + 1; end")
+                body.append("  end")
+                body.append(f"  assign {dout.name} = _dout_r;")
+                driven.add(dout.name)
+                if full:
+                    body.append(f"  assign {full} = ((_wptr - _rptr) == 5'd16);")
+                    driven.add(full)
+                if empty:
+                    body.append(f"  assign {empty} = (_wptr == _rptr);")
+                    driven.add(empty)
+        elif kind == "bram":
+            clk = next((p.name for p in self.ports
+                        if p.direction == "input" and "clk" in p.name.lower()), None)
+            we = next((p.name for p in self.ports
+                       if p.direction == "input" and ("we" in p.name.lower() or "wr" in p.name.lower())), None)
+            addr = next((p for p in self.ports
+                         if p.direction == "input" and "addr" in p.name.lower()), None)
+            din = next((p for p in self.ports
+                        if p.direction == "input" and any(k in p.name.lower() for k in ("din", "dina", "wdata"))), None)
+            dout = next((p for p in self.ports
+                         if p.direction == "output" and any(k in p.name.lower() for k in ("dout", "douta", "rdata"))), None)
+            if clk and addr and dout:
+                dw = max(dout.width, din.width if din else 1, 1)
+                body.append("")
+                body.append("  // Behavioral 256-entry synchronous BRAM stub")
+                body.append(f"  reg [{dw - 1}:0] _mem [0:255];")
+                body.append(f"  reg [{dw - 1}:0] _dout_r = '0;")
+                body.append(f"  always @(posedge {clk}) begin")
+                if we and din:
+                    body.append(f"    if ({we}) _mem[{addr.name}[7:0]] <= {din.name};")
+                body.append(f"    _dout_r <= _mem[{addr.name}[7:0]];")
+                body.append("  end")
+                body.append(f"  assign {dout.name} = _dout_r;")
+                driven.add(dout.name)
+
+        outputs = [p for p in self.ports
+                   if p.direction == "output" and p.name not in driven and (p.width > 1 or kind is not None)]
         if outputs:
             body.append("")
             body.append("  // Stub drives 0 so X does not propagate through the design.")

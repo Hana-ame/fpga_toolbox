@@ -134,6 +134,26 @@ def parse_vcd_traces(
     p = Path(path)
     if not p.is_file():
         return None, f"waveform file not found: {path}"
+    _tmp_vcd: Optional[Path] = None
+    if p.suffix.lower() == ".fst":
+        import os as _os
+        import shutil as _shutil
+        import subprocess as _sp
+        import tempfile as _tf
+        _fst2vcd = _shutil.which("fst2vcd")
+        if not _fst2vcd:
+            return None, (
+                f"FST waveform '{p.name}' requires `fst2vcd` (from GTKWave) on PATH "
+                "to convert to VCD for trace_replay. Install gtkwave or pass a .vcd/.vcd.gz file."
+            )
+        _fd, _tname = _tf.mkstemp(prefix="ftb_fst_", suffix=".vcd")
+        _os.close(_fd)
+        _tmp_vcd = Path(_tname)
+        _res = _sp.run([_fst2vcd, str(p), str(_tmp_vcd)], capture_output=True, text=True)
+        if _res.returncode != 0 or not _tmp_vcd.is_file():
+            _tmp_vcd.unlink(missing_ok=True)
+            return None, f"fst2vcd failed on '{p.name}': {_res.stderr.strip() or _res.stdout.strip()}"
+        p = _tmp_vcd
     cap = TraceCapture(scope=scope)
     want = {s.lower() for s in (signals or [])}
 
@@ -216,6 +236,8 @@ def parse_vcd_traces(
         return None, (
             f"{hint}. The scope prefix must match the VCD hierarchy "
             f"(e.g. 'tb.u_dut'). Pass scope='' to capture everything.")
+    if _tmp_vcd is not None:
+        _tmp_vcd.unlink(missing_ok=True)
     return cap, None
 
 
@@ -273,6 +295,18 @@ def sample_at_edges(
     out: Dict[str, List[str]] = {}
     for name, tr in sigs.items():
         out[name] = [tr.value_at(t) or "x" for t in edges]
+    return out
+
+
+def find_multi_clock_edges(
+    cap: TraceCapture,
+    clocks: List[str],
+) -> Dict[str, List[int]]:
+    """对多个时钟信号分别提取上升沿时刻表（支持多时钟域切面录制）。"""
+    out: Dict[str, List[int]] = {}
+    for c in clocks:
+        if c:
+            out[c] = find_clock_edges(cap, c)
     return out
 
 
@@ -444,6 +478,11 @@ def render_replay_driver(
     dut_module: Optional[str] = None,
     clk_port: str = "clk",
     backpressure: Optional[Dict[str, Any]] = None,
+    param_overrides: Optional[Dict[str, Any]] = None,
+    pause_signal: Optional[str] = None,
+    streaming: bool = False,
+    vector_file: Optional[str] = None,
+    extra_clocks: Optional[List[str]] = None,
 ) -> str:
     """生成一个 SV 驱动：按记录在 posedge 上把输入打到 DUT，并采样输出。
 
@@ -526,14 +565,28 @@ def render_replay_driver(
     L.append("  int edge_idx = 0;")
     L.append("")
 
-    # ---- DUT 例化：只连记录里真实有的端口 ----
-    L.append(f"  {dut} u_dut (")
+    # 次级时钟（多时钟域录制回放）
+    _xclks = [c.split(".")[-1] for c in (extra_clocks or []) if c.split(".")[-1].lower() != _clk_base.lower()]
+    for _xc in _xclks:
+        if _xc not in ins:
+            L.append(f"  logic {_xc} = 1'b0;")
+
+    # ---- DUT 例化：只连记录里真实有的端口（支持 param_overrides） ----
+    if param_overrides:
+        L.append(f"  {dut} #(")
+        _pitems = [f"    .{k}({v})" for k, v in param_overrides.items()]
+        L.append(",\n".join(_pitems))
+        L.append("  ) u_dut (")
+    else:
+        L.append(f"  {dut} u_dut (")
     conns: List[str] = [f".{clk_port}({clk_port})"]
+    for _xc in _xclks:
+        if _xc not in ins:
+            conns.append(f".{_xc}({_xc})")
     for name in sorted(ins):
         conns.append(f".{name}({name})")
     for name in sorted(outs):
         conns.append(f".{name}({name}_cur)")
-    # 最后一个去掉逗号
     for i, c in enumerate(conns):
         suffix = "," if i < len(conns) - 1 else ""
         L.append(f"    {c}{suffix}")
@@ -541,6 +594,9 @@ def render_replay_driver(
     L.append("")
 
     L.append(f"  always #5 {clk_port} = ~{clk_port};")
+    for _idx, _xc in enumerate(_xclks):
+        _half = (7, 11, 13, 17)[_idx % 4]
+        L.append(f"  always #{_half} {_xc} = ~{_xc};")
     L.append("")
 
     # ---- 随机反压注入（确定性种子，可复现）----
@@ -587,32 +643,88 @@ def render_replay_driver(
         L.append("        bp_active = 1'b0;")
         L.append("      end")
         L.append("    end")
-        L.append(f"    {_bp_sig} = bp_active ? 1'b0 : 1'b1;")
+        L.append(f"    {_bp_sig} <= bp_active ? 1'b0 : 1'b1;")
         L.append("  end")
         L.append("")
 
-    L.append("  // Drive inputs at each posedge, then sample outputs.")
-    L.append(f"  always @(posedge {clk_port}) begin")
-    L.append("    if (edge_idx < EDGE_COUNT) begin")
-    L.append("      case (edge_idx)")
-    for i in range(n):
-        assigns: List[str] = []
-        for name, info in sorted(ins.items()):
-            # 反压信号由上面的反压注入块独占驱动，否则会多驱动冲突
-            # （同一个 always 里两处赋值，或两个 always 驱动同一变量）。
-            if _bp_sig is not None and name == _bp_sig:
-                continue
-            vals = (info or {}).get("values") or []
-            v = vals[i] if i < len(vals) else "x"
-            w = int((info or {}).get("width") or 1)
-            assigns.append(f"{name} = {_sv_literal(v, w)};")
-        L.append(f"        {i}: begin {' '.join(assigns)} end")
-    L.append("        default: ;")
-    L.append("      endcase")
-    for name in sorted(outs):
-        L.append(f"      observed_{name}[edge_idx] = {name}_cur;")
-    L.append("      edge_idx <= edge_idx + 1;")
-    L.append("    end else begin")
+    _driven_ins = [nm for nm in sorted(ins) if not (_bp_sig is not None and nm == _bp_sig)]
+    _pause_expr = None
+    if pause_signal:
+        _ps = pause_signal.split(".")[-1]
+        if _ps in outs:
+            _pause_expr = f"({_ps}_cur === 1'b1)"
+        elif _ps in ins:
+            _pause_expr = f"({_ps} === 1'b1)"
+
+    if streaming:
+        _vfile = vector_file or f"{tb_module}_vectors.vec"
+        L.append("  // Streaming file-backed vector replay ($fscanf) for large traces.")
+        L.append("  integer _vec_fd;")
+        L.append("  integer _vec_rc;")
+        for name in _driven_ins:
+            w = int((ins[name] or {}).get("width") or 1)
+            rng = f" [{w - 1}:0]" if w > 1 else ""
+            L.append(f"  logic{rng} _v_{name};")
+        L.append("  initial begin")
+        L.append(f'    _vec_fd = $fopen("{_vfile}", "r");')
+        L.append('    if (_vec_fd == 0) begin $display("TRACE_REPLAY_ERROR cannot open vector file"); $fatal(1); end')
+        L.append("  end")
+        L.append(f"  always @(posedge {clk_port}) begin")
+        L.append("    if (edge_idx < EDGE_COUNT) begin")
+        _ind = "      "
+        if _pause_expr:
+            L.append(f"      if ({_pause_expr}) begin  // handshake-aware advance")
+            _ind = "        "
+        if _driven_ins:
+            _fmt = " ".join("%b" for _ in _driven_ins)
+            _vars = ", ".join(f"_v_{nm}" for nm in _driven_ins)
+            L.append(f'{_ind}_vec_rc = $fscanf(_vec_fd, "{_fmt}\n", {_vars});')
+            for nm in _driven_ins:
+                L.append(f"{_ind}{nm} <= _v_{nm};")
+        for name in sorted(outs):
+            L.append(f"{_ind}observed_{name}[edge_idx] <= {name}_cur;")
+        L.append(f"{_ind}edge_idx <= edge_idx + 1;")
+        if _pause_expr:
+            L.append("      end")
+        L.append("    end else begin")
+        L.append("      if (_vec_fd != 0) $fclose(_vec_fd);")
+    else:
+        L.append("  // Drive inputs with non-blocking assignments (NBA <=) to avoid C1 clocking race.")
+        L.append(f"  always @(posedge {clk_port}) begin")
+        L.append("    if (edge_idx < EDGE_COUNT) begin")
+        _ind = "      "
+        if _pause_expr:
+            L.append(f"      if ({_pause_expr}) begin  // handshake-aware advance")
+            _ind = "        "
+        L.append(f"{_ind}case (edge_idx)")
+        for i in range(n):
+            assigns: List[str] = []
+            for name in _driven_ins:
+                info = ins[name]
+                vals = (info or {}).get("values") or []
+                v = vals[i] if i < len(vals) else "x"
+                w = int((info or {}).get("width") or 1)
+                assigns.append(f"{name} <= {_sv_literal(v, w)};")
+            L.append(f"{_ind}  {i}: begin {' '.join(assigns)} end")
+        L.append(f"{_ind}  default: ;")
+        L.append(f"{_ind}endcase")
+        for name in sorted(outs):
+            L.append(f"{_ind}observed_{name}[edge_idx] <= {name}_cur;")
+        L.append(f"{_ind}edge_idx <= edge_idx + 1;")
+        if _pause_expr:
+            L.append("      end")
+        L.append("    end else begin")
+
+    if outs:
+        L.append("      for (int _oi = 0; _oi < EDGE_COUNT; _oi++) begin")
+        _esc = '\\"'
+        for name in sorted(outs):
+            L.append('        $display("TRACE_OBSERVED {'
+                     + _esc + 'edge' + _esc + ':%0d,'
+                     + _esc + 'sig' + _esc + ':' + _esc + f'{name}' + _esc + ','
+                     + _esc + 'val' + _esc + ':' + _esc + '%0b' + _esc + '}", '
+                     f'_oi, observed_{name}[_oi]);')
+        L.append("      end")
     L.append('      $display("TRACE_REPLAY_DONE edges=%0d", edge_idx);')
     L.append("      $finish;")
     L.append("    end")
@@ -649,6 +761,100 @@ def _sv_literal(val: str, width: int) -> str:
         return f"{width}'bx  /* unsupported VCD value '{val}' */"
     return f"{width}'b{v.zfill(width)}"
 
+
+
+def write_streaming_vectors(
+    rec: Dict[str, Any],
+    vec_path: str | Path,
+    *,
+    clk_port: str = "clk",
+    skip_signal: Optional[str] = None,
+) -> Path:
+    """将录制激励导出为按拍排列的纯二进制向量文件（供 `$fscanf` 流式驱动读取）。"""
+    edges = list(rec.get("clock_edges") or [])
+    sigs = rec.get("signals") or {}
+    _clk_base = clk_port.split(".")[-1].lower()
+    driven = sorted(
+        k for k, v in sigs.items()
+        if (v or {}).get("dir") == "input"
+        and k.lower() != _clk_base
+        and k != skip_signal
+    )
+    lines: List[str] = []
+    for i in range(len(edges)):
+        row: List[str] = []
+        for nm in driven:
+            info = sigs[nm] or {}
+            w = int(info.get("width") or 1)
+            vals = info.get("values") or []
+            raw = str(vals[i] if i < len(vals) else "x").strip().lower()
+            if not raw or any(c not in "01xz" for c in raw):
+                raw = "x" * w
+            elif set(raw) == {"x"}:
+                raw = "x" * w
+            elif set(raw) == {"z"}:
+                raw = "z" * w
+            else:
+                raw = raw.zfill(w)[-w:]
+            row.append(raw)
+        lines.append(" ".join(row))
+    vp = Path(vec_path)
+    vp.parent.mkdir(parents=True, exist_ok=True)
+    vp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return vp
+
+
+def parse_replay_observed(log_text: str) -> Dict[str, List[str]]:
+    """从 trace_replay 仿真 stdout 中解析 `TRACE_OBSERVED {...}` 输出序列。"""
+    by_sig: Dict[str, List[Tuple[int, str]]] = {}
+    for line in (log_text or "").splitlines():
+        idx = line.find("TRACE_OBSERVED")
+        if idx < 0:
+            continue
+        payload = line[idx + len("TRACE_OBSERVED"):].strip()
+        if not payload.startswith("{"):
+            continue
+        try:
+            rec = json.loads(payload)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(rec, dict) and "sig" in rec and "val" in rec:
+            sig = str(rec["sig"])
+            edge = int(rec.get("edge", len(by_sig.get(sig, []))))
+            by_sig.setdefault(sig, []).append((edge, str(rec["val"]).strip().lower()))
+    return {
+        sig: [v for _, v in sorted(items, key=lambda kv: kv[0])]
+        for sig, items in by_sig.items()
+    }
+
+
+def compare_replay_observed(
+    rec: Dict[str, Any],
+    observed: Dict[str, List[str]],
+) -> Dict[str, Any]:
+    """将回放实测输出 `observed` 与录制 JSON 中的期望输出逐拍比对。"""
+    sigs = rec.get("signals") or {}
+    mismatches: List[Dict[str, Any]] = []
+    checked = 0
+    for sig, info in sorted(sigs.items()):
+        if (info or {}).get("dir") != "output":
+            continue
+        exp_vals = [str(v).strip().lower() for v in ((info or {}).get("values") or [])]
+        act_vals = [str(v).strip().lower() for v in (observed.get(sig) or [])]
+        w = int((info or {}).get("width") or 1)
+        for i in range(max(len(exp_vals), len(act_vals))):
+            checked += 1
+            ev = exp_vals[i].zfill(w)[-w:] if i < len(exp_vals) else "<missing>"
+            av = act_vals[i].zfill(w)[-w:] if i < len(act_vals) else "<missing>"
+            if ev != av:
+                mismatches.append({"signal": sig, "edge": i, "expected": ev, "actual": av})
+    return {
+        "ok": len(mismatches) == 0,
+        "checked_samples": checked,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches[:20],
+    }
+
 # ---------------------------------------------------------------------------
 # 工具入口（MCP / CLI）
 # ---------------------------------------------------------------------------
@@ -671,6 +877,10 @@ def tool_trace_replay(
     backpressure_seed: int = 12345,
     backpressure_hold_min: int = 1,
     backpressure_hold_max: int = 4,
+    backpressure_pause_signal: Optional[str] = None,
+    streaming: bool = False,
+    clocks: Optional[List[str]] = None,
+    param_overrides: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """从 VCD 截取模块边界信号，导出可回放的激励 + SV 驱动。
 
@@ -796,18 +1006,29 @@ def tool_trace_replay(
                    "seed": backpressure_seed,
                    "hold_min": backpressure_hold_min,
                    "hold_max": backpressure_hold_max}
-        drv = render_replay_driver(rec, tb_module=tb_module,
-                                   dut_module=_resolved_module,
-                                   clk_port=_clk, backpressure=_bp)
-        # 反压信号不在记录输入里时，render 返回一段 ERROR 注释而不是驱动代码。
-        # 必须**显式失败**，不能把那段注释当成功产物写出去（用户会拿到一个
-        # 只有注释、没有驱动的文件而以为生成成功）。
+        dp = Path(out_driver)
+        _use_streaming = bool(streaming or len(edges) > 2000)
+        _vec_name = f"{dp.stem}_vectors.vec"
+        drv = render_replay_driver(
+            rec, tb_module=tb_module, dut_module=_resolved_module,
+            clk_port=_clk, backpressure=_bp,
+            param_overrides=param_overrides,
+            pause_signal=backpressure_pause_signal,
+            streaming=_use_streaming,
+            vector_file=_vec_name,
+            extra_clocks=clocks,
+        )
         if _bp is not None and drv.lstrip().startswith("// ERROR:"):
             return err_result("trace_replay", drv.strip().splitlines()[0][3:].strip())
-        dp = Path(out_driver)
         dp.parent.mkdir(parents=True, exist_ok=True)
         dp.write_text(drv, encoding="utf-8")
         written.append(str(dp.resolve()))
+        if _use_streaming:
+            _vp = write_streaming_vectors(
+                rec, dp.parent / _vec_name, clk_port=_clk,
+                skip_signal=backpressure_signal,
+            )
+            written.append(str(_vp.resolve()))
 
     data: Dict[str, Any] = {
         "scope": cap.scope,
@@ -823,6 +1044,7 @@ def tool_trace_replay(
             if k.split(".")[-1].lower() == _clk_lower),
         "module": _resolved_module,
         "captured_signal_count": len(cap.signals),
+        "multi_clock_edges": find_multi_clock_edges(cap, clocks) if clocks else {},
         "written_files": written,
         "trace": rec,
     }

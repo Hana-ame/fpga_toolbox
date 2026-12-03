@@ -81,12 +81,17 @@ class PortBinding:
     how: str = "observe"
     #: `how == "sv_interface"` 时的元数据：{interface_type, modport, members}
     sv_interface: Optional[Dict[str, Any]] = None
+    #: packed struct 端口的原始类型名（存在时避免 width==0 退化为 1-bit）
+    struct_type: Optional[str] = None
 
     def as_dict(self) -> Dict[str, Any]:
-        return {"port": self.port, "direction": self.direction,
-                "width": self.width, "iface": self.iface,
-                "role": self.role, "how": self.how,
-                "sv_interface": self.sv_interface}
+        d = {"port": self.port, "direction": self.direction,
+             "width": self.width, "iface": self.iface,
+             "role": self.role, "how": self.how,
+             "sv_interface": self.sv_interface}
+        if self.struct_type:
+            d["struct_type"] = self.struct_type
+        return d
 
 
 @dataclass
@@ -108,12 +113,20 @@ class HarnessPlan:
     # 自己调用的 as_dict 会变成死代码 —— Layer 4 会精确抓出来（实测
     # `Coverage 418/419; uncovered: multi_port.py:as_dict`）。
     warnings: List[str] = field(default_factory=list)
+    #: 端口 -> 时钟域映射（来自 extract_interfaces.clock_domains）
+    clock_domains: Dict[str, Any] = field(default_factory=dict)
+    #: 例化参数覆盖（`{PARAM: value}` -> 生成 `mod #(.PARAM(value)) dut (...)`）
+    param_overrides: Dict[str, Any] = field(default_factory=dict)
+    #: 可选声明式多阶段编排（例如先配置、再并发跑流+Responder、最后检查状态）
+    phases: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def plan_harness(
     module: Dict[str, Any],
     *,
     top_name: Optional[str] = None,
+    param_overrides: Optional[Dict[str, Any]] = None,
+    phases: Optional[List[Dict[str, Any]]] = None,
 ) -> HarnessPlan:
     """根据 `extract_interfaces` 的模块数据规划多端口 harness。
 
@@ -129,6 +142,12 @@ def plan_harness(
     resets = [dict(r) for r in (module.get("resets") or []) if r.get("port")]
     plan.clocks = clocks
     plan.resets = resets
+    plan.clock_domains = dict(module.get("clock_domains") or {})
+    plan.param_overrides = dict(
+        param_overrides if param_overrides is not None
+        else (module.get("applied_param_overrides") or {})
+    )
+    plan.phases = [dict(ph) for ph in (phases or [])]
     clk_names = {str(c["port"]) for c in clocks}
     rst_names = {str(r["port"]) for r in resets}
 
@@ -168,6 +187,19 @@ def plan_harness(
                 row["direction"] = str(p.get("direction") or "")
             if not row["width"]:
                 row["width"] = int(p.get("width") or 0)
+    # packed struct 端口展开宽度回填：避免 width==0 退化成 1-bit logic
+    for pn, sinfo in (module.get("struct_ports") or {}).items():
+        if not isinstance(sinfo, dict):
+            continue
+        row = port_names.setdefault(
+            str(pn), {"name": str(pn), "direction": str(sinfo.get("direction") or ""),
+                      "width": 0})
+        tw = int(sinfo.get("total_width") or 0)
+        if tw > 0 and row["width"] <= 0:
+            row["width"] = tw
+        stype = str(sinfo.get("struct_type") or "")
+        if stype:
+            row["struct_type"] = stype
 
     # ---- 标准总线接口 ----
     # 每个接口的 port_map 是 {canonical_signal: dut_port}
@@ -179,6 +211,7 @@ def plan_harness(
         if not pm:
             continue
         drive = _SUPPORTED_BUS_DRIVE.get(proto)
+        _svif_p = (i.get("sv_interface") or {}).get("port")
         plan.interfaces.append({
             "iface_id": iface_id,
             "kind": "standard",
@@ -186,6 +219,7 @@ def plan_harness(
             "group": group,
             "role_map": dict(pm),
             "drive": drive or "unsupported",
+            **({"sv_interface_port": str(_svif_p)} if _svif_p else {}),
         })
         if drive is None:
             plan.warnings.append(
@@ -317,13 +351,16 @@ def plan_harness(
                 role="interface", how="sv_interface",
                 sv_interface=_sv_if_by_port[pn]))
             continue
+        _stype = row.get("struct_type")
         if row.get("iface"):
             plan.bindings.append(PortBinding(
                 pn, direction, width, iface=str(row["iface"]),
-                role=str(row.get("role") or ""), how="iface"))
+                role=str(row.get("role") or ""), how="iface",
+                struct_type=_stype))
             continue
         # 未归属任何接口：如实列为 unmodeled
-        plan.bindings.append(PortBinding(pn, direction, width, how="observe"))
+        plan.bindings.append(PortBinding(
+            pn, direction, width, how="observe", struct_type=_stype))
         plan.unmodeled.append({"name": pn, "direction": direction,
                                "width": width})
 
@@ -335,13 +372,40 @@ def plan_harness(
             f"elaborates and runs - but nothing exercises those ports. Add a "
             f"generic interface (valid/ready, mem, ctrl) or a bus protocol if "
             f"they matter for this test segment.")
+    # 为每个接口标注解析出的所属时钟域（供诊断与渲染复用）
+    for _iface in plan.interfaces:
+        _iface["clock_domain"] = _iface_clock(_iface, plan)
     return plan
 
 
 def _decl(row: PortBinding) -> str:
     """生成 DUT 端口连接的驱动侧信号声明。"""
     w = f" [{row.width - 1}:0]" if row.width > 1 else ""
+    if row.struct_type:
+        return f"  logic{w} h_{row.port};  // packed struct {row.struct_type} ({row.width}b)"
     return f"  logic{w} h_{row.port};"
+
+
+def _iface_clock(iface: Dict[str, Any], plan: HarnessPlan) -> Optional[str]:
+    """按 clock_domains 映射解析该接口所属的时钟端口；未知时回退到 plan.clocks[0]。"""
+    valid_clks = {str(c["port"]) for c in plan.clocks if c.get("port")}
+    if not valid_clks:
+        return None
+    votes: Dict[str, int] = {}
+    rm = iface.get("role_map") or {}
+    cands = [str(v) for v in rm.values() if v]
+    if iface.get("kind") == "sv_interface" and iface.get("group"):
+        cands.append(str(iface["group"]))
+    for pn in cands:
+        info = plan.clock_domains.get(pn)
+        if not isinstance(info, dict):
+            continue
+        dom = str(info.get("domain") or "")
+        if dom in valid_clks:
+            votes[dom] = votes.get(dom, 0) + 1
+    if votes:
+        return max(votes.items(), key=lambda kv: kv[1])[0]
+    return str(plan.clocks[0]["port"])
 
 
 def _tie_value(row: PortBinding) -> str:
@@ -460,7 +524,13 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
 
     # ---- 例化 ----
     L.append("")
-    L.append(f"  {mod} dut (")
+    if plan.param_overrides:
+        L.append(f"  {mod} #(")
+        _pitems = [f"    .{k}({v})" for k, v in plan.param_overrides.items()]
+        L.append(",\n".join(_pitems))
+        L.append("  ) dut (")
+    else:
+        L.append(f"  {mod} dut (")
     conns: List[str] = []
     for b in plan.bindings:
         conns.append(f"    .{b.port}(h_{b.port})")
@@ -484,9 +554,13 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     # 若同一协议已有 SV interface 版本，跳过标准总线版本：否则两个接口都
     # 用 `{protocol}_{group}` 拼 task 名，生成两个同名 task -> 编译报
     #   'drive_apb_apb' has already been declared in this scope
+    _svif_ports = {str(i.get("group") or "")
+                   for i in plan.interfaces
+                   if str(i.get("kind") or "") == "sv_interface"}
     _svif_protos = {str(i.get("protocol") or "")
                     for i in plan.interfaces
                     if str(i.get("kind") or "") == "sv_interface"}
+    _emitted_tasks: List[Tuple[Dict[str, Any], str]] = []
     for iface in plan.interfaces:
         iface_id = str(iface["iface_id"])
         kind = str(iface.get("kind") or "")
@@ -494,13 +568,19 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
             continue
         if kind == "partial":
             continue
-        if kind == "standard" and str(iface.get("protocol") or "") in _svif_protos:
-            continue          # 已由 sv_interface 版覆盖
+        if kind == "standard" and (
+            str(iface.get("sv_interface_port") or "") in _svif_ports
+            or str(iface.get("protocol") or "") in _svif_protos
+        ):
+            continue          # 已由 sv_interface 版覆盖，避免重复 task 声明
         body = _drive_block(iface, plan)
         if body:
             L.append(f"  // {iface_id}")
             L.extend(body)
             L.append("")
+            _m_task = re.search(r"task\s+automatic\s+(\w+)\s*\(", body[0])
+            if _m_task:
+                _emitted_tasks.append((iface, f"{_m_task.group(1)}();"))
 
     # ---- SV interface 成员驱动 ----
     # 通过 interface 实例的成员名驱动。方向判据：DUT 的 modport 里
@@ -575,21 +655,52 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     L.append("    // out_valid 恒为 0（因为 s0_tvalid & s1_tvalid 已经拉低），")
     L.append("    // 而 out_data 却是对的，极易被误读成「DUT 没实现」。")
     L.append("    // `fork/join` 让每个接口的时序互不阻塞，这才是真实并发总线行为。")
-    _calls: List[str] = []
-    for iface in plan.interfaces:
-        kind = str(iface.get("kind") or "")
-        if kind in ("standard", "generic"):
-            call = _run_call(iface)
-            if call:
-                _calls.append(call)
-    if len(_calls) > 1:
-        L.append("    fork")
-        for c in _calls:
-            L.append(f"      {c}")
-        L.append("    join")
+    if plan.phases:
+        _used: set = set()
+        for _ph_idx, _ph in enumerate(plan.phases):
+            _pname = str(_ph.get("name") or f"phase_{_ph_idx}")
+            _targets = [str(x) for x in (_ph.get("interfaces") or [])]
+            _par = bool(_ph.get("parallel", True))
+            _wait_c = int(_ph.get("wait_cycles") or 0)
+            _ph_calls: List[str] = []
+            for _idx, (_ifc, _cname) in enumerate(_emitted_tasks):
+                _iid = str(_ifc.get("iface_id") or "")
+                _grp = str(_ifc.get("group") or "")
+                _prt = str(_ifc.get("protocol") or "")
+                if any(t in (_iid, _grp, _prt) for t in _targets):
+                    _ph_calls.append(_cname)
+                    _used.add(_idx)
+            L.append(f"    // Phase {_ph_idx}: {_pname}")
+            if len(_ph_calls) > 1 and _par:
+                L.append("    fork")
+                for c in _ph_calls:
+                    L.append(f"      {c}")
+                L.append("    join")
+            else:
+                for c in _ph_calls:
+                    L.append(f"    {c}")
+            if _wait_c > 0 and clk0:
+                L.append(f"    repeat ({_wait_c}) @(posedge {clk0});")
+        _rem = [_cname for _idx, (_, _cname) in enumerate(_emitted_tasks) if _idx not in _used]
+        if _rem:
+            L.append("    // Remaining interfaces not explicitly assigned to a phase")
+            if len(_rem) > 1:
+                L.append("    fork")
+                for c in _rem:
+                    L.append(f"      {c}")
+                L.append("    join")
+            else:
+                L.append(f"    {_rem[0]}")
     else:
-        for c in _calls:
-            L.append(f"    {c}")
+        _calls = [_cname for _, _cname in _emitted_tasks]
+        if len(_calls) > 1:
+            L.append("    fork")
+            for c in _calls:
+                L.append(f"      {c}")
+            L.append("    join")
+        else:
+            for c in _calls:
+                L.append(f"    {c}")
     L.append("  endtask")
 
     # 时钟超时保护：任何"等 done"都必须有上限，否则接口未响应时仿真挂死。
@@ -630,56 +741,50 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     L.append("  // Parse these in Python and compare against YOUR reference model.")
     L.append("  int txn_seq = 0;")
     L.append("")
-    _txn_ifaces = [i for i in plan.interfaces
-                   if str(i.get("kind") or "") in ("standard", "generic")
-                   and not (str(i.get("kind")) == "standard"
-                            and i.get("drive") in (None, "unsupported"))]
+    _txn_ifaces = [
+        i for i in plan.interfaces
+        if str(i.get("kind") or "") in ("standard", "generic", "sv_interface")
+        and not (str(i.get("kind")) == "standard"
+                 and i.get("drive") in (None, "unsupported"))
+        and not (str(i.get("kind")) == "standard"
+                 and (str(i.get("sv_interface_port") or "") in _svif_ports
+                      or str(i.get("protocol") or "") in _svif_protos))
+    ]
     for iface in _txn_ifaces:
         proto = str(iface.get("protocol") or "")
         group = str(iface.get("group") or "default")
         rm = iface.get("role_map") or {}
         iface_id = str(iface.get("iface_id") or f"{proto}:{group}")
-        # 找一个"数据承载"信号与一个"传输完成"信号。
-        # 候选按"更可能是真实 payload"的顺序排列；同一 canonical 只列一次
-        # （早先版本重复写了 `wdata`，无害但会让人以为有两个不同候选）。
         _dat = None
-        _done = None
         for canon in ("tdata", "data", "pwdata", "wdata", "din",
                       "rdata", "prdata", "rdat", "dout"):
             if canon in rm:
                 _dat = str(rm[canon])
                 break
-        for canon in ("tvalid", "valid", "pready", "ready", "ack", "wready",
-                      "bvalid", "rvalid", "done"):
-            if canon in rm:
-                _done = str(rm[canon])
-                break
-        if not _dat and not _done:
-            continue
-        L.append(f"  // monitor {iface_id}")
-        L.append(f"  always @(posedge {plan.clocks[0]['port'] if plan.clocks else 'clk'}) begin")
-        _done_sig = _harness_signal(plan, _done)
+        _cond = _handshake_cond(iface, plan)
         _dat_sig = _harness_signal(plan, _dat)
-        if _done_sig and _dat_sig:
-            L.append(f"    if (({_done_sig} === 1'b1)) begin")
+        if not _cond:
+            continue
+        _mon_clk = _iface_clock(iface, plan) or (
+            plan.clocks[0]["port"] if plan.clocks else "clk")
+        L.append(f"  // monitor {iface_id} (clock: {_mon_clk})")
+        L.append(f"  always @(posedge {_mon_clk}) begin")
+        _esc = '\\"'
+        if _dat_sig:
+            L.append(f"    if ({_cond}) begin")
             L.append("      txn_seq++;")
-            # **SV 字符串里的双引号必须写成 `\"`（反斜杠转义）**。
-            # 直接 `"HARNESS_TXN {"iface":"..."}"` 会让 SV 字符串在第一个
-            # `"` 处结束 -> 编译报 syntax error。实测踩过。
-            _esc = '\\"'
             L.append('      $display("HARNESS_TXN {'
                      + _esc + 'iface' + _esc + ':' + _esc + f'{iface_id}' + _esc
                      + ',' + _esc + 'kind' + _esc + ':' + _esc + f'{proto}' + _esc
                      + ',' + _esc + 'group' + _esc + ':' + _esc + f'{group}' + _esc
                      + ',' + _esc + 'sig' + _esc + ':' + _esc + f'{_dat}' + _esc
-                     + ',' + _esc + 'data' + _esc + ':%0h,'
+                     + ',' + _esc + 'data' + _esc + ':' + _esc + '%0h' + _esc + ','
                      + _esc + 'edge' + _esc + ':%0d}", '
                      f'{_dat_sig}, txn_seq);')
             L.append("    end")
-        elif _done_sig:
-            L.append(f"    if (({_done_sig} === 1'b1)) begin")
+        else:
+            L.append(f"    if ({_cond}) begin")
             L.append("      txn_seq++;")
-            _esc = '\\"'
             L.append('      $display("HARNESS_TXN {'
                      + _esc + 'iface' + _esc + ':' + _esc + f'{iface_id}' + _esc
                      + ',' + _esc + 'kind' + _esc + ':' + _esc + f'{proto}' + _esc
@@ -742,35 +847,71 @@ def _dir_of(plan: HarnessPlan, port: Optional[str]) -> str:
     return ""
 
 
+def _handshake_cond(iface: Dict[str, Any], plan: HarnessPlan) -> Optional[str]:
+    """构造事务监视器的完整握手触发条件（避免单信号 tvalid/pready 误触发）。"""
+    proto = str(iface.get("protocol") or "")
+    rm = iface.get("role_map") or {}
+
+    def _hs(canon: str) -> Optional[str]:
+        pn = rm.get(canon)
+        return _harness_signal(plan, str(pn)) if pn else None
+
+    def _and(canons: Sequence[str]) -> Optional[str]:
+        sigs = [_hs(c) for c in canons]
+        sigs = [s for s in sigs if s]
+        if not sigs:
+            return None
+        return " && ".join(f"({s} === 1'b1)" for s in sigs)
+
+    if proto == "axi4_stream":
+        if _hs("tvalid") and _hs("tready"):
+            return _and(("tvalid", "tready"))
+        return _and(("tvalid",))
+    if proto == "apb":
+        cond = _and(("psel", "penable", "pready"))
+        if cond:
+            return cond
+    if proto in ("axi4_lite", "axi4"):
+        for pair in (("wvalid", "wready"), ("rvalid", "rready"),
+                     ("awvalid", "awready"), ("bvalid", "bready")):
+            if _hs(pair[0]) and _hs(pair[1]):
+                return _and(pair)
+    if proto == "wishbone":
+        cond = _and(("wb_cyc", "wb_stb", "wb_ack"))
+        if cond:
+            return cond
+    if proto == "ahb_lite":
+        if _hs("hsel") and (_hs("hreadyout") or _hs("hready")):
+            return _and(("hsel", "hreadyout" if _hs("hreadyout") else "hready"))
+    if proto == "handshake":
+        if _hs("valid") and _hs("ready"):
+            return _and(("valid", "ready"))
+        return _and(("valid",))
+    for canon in ("tvalid", "valid", "pready", "ready", "ack", "wready",
+                  "bvalid", "rvalid", "done"):
+        s = _hs(canon)
+        if s:
+            return f"({s} === 1'b1)"
+    return None
+
+
 def _drive_block(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
-    """为一个接口生成驱动 task。返回源码行。"""
+    """为一个接口生成驱动/响应 task（方向感知：支持 DUT=Slave 与 DUT=Master）。"""
     proto = str(iface.get("protocol") or "")
     group = str(iface.get("group") or "default")
     rm = iface.get("role_map") or {}
     safe = re.sub(r"\W", "_", f"{proto}_{group}")
+    clk = _iface_clock(iface, plan)
     if iface.get("kind") == "generic":
-        return _generic_drive_block(proto, group, safe, rm, plan)
-    # 标准总线：只做握手合规的最小驱动
+        return _generic_drive_block(proto, group, safe, rm, plan, clk=clk)
     if proto == "axi4_stream":
-        return _axis_drive_block(group, safe, rm, plan)
-    # 其它标准总线：给一个"配置写入/读回"的最小动作骨架。
-    # 不假装实现了完整协议序列：注释里明确说明。
-    lines = [f"  task automatic drive_{safe}();",
-             "    // Minimal structural stimulus for a standard bus. This is",
-             "    // NOT a protocol compliance sequence - it only makes the DUT",
-             "    // see traffic so it does not sit idle."]
+        return _axis_drive_block(group, safe, rm, plan, clk=clk)
 
-    # **SV interface 模式下，信号名不是 `h_<member>` 而是 `<iface>_if.<member>`**。
-    # 实测漏掉这一步会编译失败：
-    #   %Error: Can't find definition of variable: 'h_psel'
-    # 因为 interface 模式下根本没有 `h_psel` 这个顶层信号 —— 成员在
-    # interface 实例里。
     def _sig(canon: str) -> Optional[str]:
         pn = rm.get(canon)
         if not pn:
             return None
         pn = str(pn)
-        # 该端口属于某个 sv_interface 吗？
         for b in plan.bindings:
             if b.how != "sv_interface":
                 continue
@@ -779,6 +920,65 @@ def _drive_block(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
                 return f"h_{b.port}_if.{mem[canon]}"
         return f"h_{pn}"
 
+    # 方向检测：若请求信号是 DUT output（例如 m_axi_* / m_apb_*），DUT 是 Master，
+    # harness 必须充当 Slave Responder，绝不能强驱 DUT output 造成多驱动冲突！
+    req_canon = next(
+        (c for c in ("psel", "awvalid", "arvalid", "wb_cyc", "hsel") if c in rm),
+        None,
+    )
+    dut_is_master = bool(req_canon and _dir_of(plan, str(rm[req_canon])) == "output")
+    if iface.get("kind") == "sv_interface" and "master" in str(iface.get("modport") or "").lower():
+        dut_is_master = True
+
+    if dut_is_master:
+        lines = [
+            f"  task automatic drive_{safe}();",
+            "    // DUT is Bus Master: harness acts as a Slave Responder",
+            "    // (drives ready/ack/rdata inputs only; never drives DUT outputs).",
+        ]
+        rdy = (_sig("pready") or _sig("awready") or _sig("arready")
+               or _sig("wb_ack") or _sig("hready"))
+        w_rdy = _sig("wready")
+        b_vld = _sig("bvalid")
+        r_vld = _sig("rvalid")
+        r_dat = _sig("prdata") or _sig("rdata") or _sig("hrdata") or _sig("wb_dat_i")
+        req_sig = _sig(req_canon) if req_canon else None
+        if rdy:
+            lines.append(f"    {rdy} <= 1'b1;")
+        if w_rdy and w_rdy != rdy:
+            lines.append(f"    {w_rdy} <= 1'b1;")
+        if r_dat:
+            lines.append(f"    {r_dat} <= '0;")
+        if clk:
+            lines.append("    for (int i = 0; i < 16; i++) begin")
+            lines.append(f"      @(posedge {clk});")
+            if req_sig:
+                lines.append(f"      if ({req_sig} === 1'b1) begin")
+                if b_vld:
+                    lines.append(f"        {b_vld} <= 1'b1;")
+                if r_vld:
+                    lines.append(f"        {r_vld} <= 1'b1;")
+                if r_dat:
+                    lines.append(f"        {r_dat} <= {r_dat} + 32'h1;")
+                lines.append("        checks++;")
+                lines.append("      end else begin")
+                if b_vld:
+                    lines.append(f"        {b_vld} <= 1'b0;")
+                if r_vld:
+                    lines.append(f"        {r_vld} <= 1'b0;")
+                lines.append("      end")
+            lines.append("    end")
+        if b_vld:
+            lines.append(f"    {b_vld} <= 1'b0;")
+        if r_vld:
+            lines.append(f"    {r_vld} <= 1'b0;")
+        lines.append("  endtask")
+        return lines
+
+    lines = [f"  task automatic drive_{safe}();",
+             "    // Minimal structural stimulus for a standard bus (DUT=Slave).",
+             "    // NOT a protocol compliance sequence - it only makes the DUT",
+             "    // see traffic so it does not sit idle."]
     addr = _sig("paddr") or _sig("awaddr") or _sig("araddr") or _sig("wb_adr")
     if addr:
         lines.append(f"    {addr} <= '0;")
@@ -788,7 +988,6 @@ def _drive_block(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
     en = _sig("penable") or _sig("wvalid")
     if en:
         lines.append(f"    {en} <= 1'b1;")
-    clk = plan.clocks[0]["port"] if plan.clocks else None
     if clk:
         lines.append(f"    repeat (4) @(posedge {clk});")
     if v:
@@ -800,14 +999,34 @@ def _drive_block(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
 
 
 def _axis_drive_block(group: str, safe: str, rm: Dict[str, Any],
-                      plan: HarnessPlan) -> List[str]:
-    """AXI-Stream：按 tvalid/tready 握手推几拍。"""
+                      plan: HarnessPlan, *,
+                      clk: Optional[str] = None) -> List[str]:
+    """AXI-Stream：方向感知驱动（DUT=Slave 时驱动 tvalid/tdata；DUT=Master 时当 Sink 驱动 tready）。"""
     tv = rm.get("tvalid")
     tr = rm.get("tready")
     td = rm.get("tdata")
     if not tv:
         return []
-    clk = plan.clocks[0]["port"] if plan.clocks else None
+    clk = clk or (plan.clocks[0]["port"] if plan.clocks else None)
+    tv_dir = _dir_of(plan, str(tv))
+    tr_dir = _dir_of(plan, str(tr)) if tr else ""
+    if tv_dir == "output":
+        lines = [
+            f"  task automatic drive_{safe}();",
+            "    // DUT is AXI-Stream Master (tvalid is output): harness acts as Sink",
+            "    // responder (drives tready only, never drives DUT outputs).",
+        ]
+        if tr and tr_dir == "input":
+            lines.append(f"    h_{tr} <= 1'b1;")
+        if clk:
+            lines.append("    for (int i = 0; i < 16; i++) begin")
+            lines.append(f"      @(posedge {clk});")
+            lines.append(f"      if (h_{tv} === 1'b1) checks++;")
+            lines.append("    end")
+        if tr and tr_dir == "input":
+            lines.append(f"    h_{tr} <= 1'b0;")
+        lines.append("  endtask")
+        return lines
     lines = [f"  task automatic drive_{safe}();",
              "    // Push a few beats, honoring tready. Tying tvalid to 0 would",
              "    // mean the DUT never sees data - the classic silent-idle bug."]
@@ -828,9 +1047,10 @@ def _axis_drive_block(group: str, safe: str, rm: Dict[str, Any],
 
 
 def _generic_drive_block(kind: str, group: str, safe: str,
-                         rm: Dict[str, Any], plan: HarnessPlan) -> List[str]:
+                         rm: Dict[str, Any], plan: HarnessPlan, *,
+                         clk: Optional[str] = None) -> List[str]:
     """按通用接口类型生成驱动 task。"""
-    clk = plan.clocks[0]["port"] if plan.clocks else None
+    clk = clk or (plan.clocks[0]["port"] if plan.clocks else None)
     lines = [f"  task automatic drive_{safe}();"]
     if kind == "handshake":
         v, r_ = rm.get("valid"), rm.get("ready")
@@ -940,19 +1160,6 @@ def _generic_drive_block(kind: str, group: str, safe: str,
     return lines
 
 
-def _run_call(iface: Dict[str, Any]) -> Optional[str]:
-    """harness_run() 里调用对应驱动 task 的一行。"""
-    proto = str(iface.get("protocol") or "")
-    group = str(iface.get("group") or "default")
-    kind = str(iface.get("kind") or "")
-    if kind == "partial":
-        return None
-    safe = re.sub(r"\W", "_", f"{proto}_{group}")
-    if kind == "standard" and iface.get("drive") in (None, "unsupported"):
-        return None
-    return f"drive_{safe}();"
-
-
 def verify_no_dangling(src: str, plan: HarnessPlan) -> List[str]:
     """自检：每个 DUT 端口都必须在例化里被连接。
 
@@ -981,12 +1188,26 @@ def verify_no_dangling(src: str, plan: HarnessPlan) -> List[str]:
     return missing
 
 
+def _guess_project_root(rtl_path: Any) -> Any:
+    """从 rtl_file 向上推断工程根目录（优先 .git，否则取父目录）。"""
+    cur = rtl_path.resolve().parent
+    for anc in [cur] + list(cur.parents)[:4]:
+        if (anc / ".git").exists():
+            return anc
+    return cur
+
+
 def tool_emit_harness(
     rtl_file: str,
     out_dir: str,
     module_name: Optional[str] = None,
     backend: str = "iverilog",
     filelist: Optional[str] = None,
+    include_deps: bool = True,
+    stub_unresolved: bool = False,
+    project_root: Optional[str] = None,
+    param_overrides: Optional[Dict[str, Any]] = None,
+    phases: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """生成多端口可组合 harness（审计第三部分第一条，P0）。
 
@@ -1013,7 +1234,8 @@ def tool_emit_harness(
                           "out_dir is required (refusing to write into cwd).")
 
     ex = tool_extract_interfaces(rtl_file, module_name=module_name,
-                                 filelist=filelist)
+                                 filelist=filelist,
+                                 param_overrides=param_overrides)
     if not ex.get("ok"):
         return err_result("emit_harness",
                           f"extract_interfaces failed: {ex.get('error')}")
@@ -1024,7 +1246,7 @@ def tool_emit_harness(
     mod = mods[0]
     mname = str(mod.get("module_name") or "dut")
 
-    plan = plan_harness(mod)
+    plan = plan_harness(mod, param_overrides=param_overrides, phases=phases)
     notes: List[str] = []
     # **含 SV interface 端口时必须用 verilator 后端**（硬约束）。
     # 实测 Icarus 不支持 interface 的 modport 端口声明语法：
@@ -1056,29 +1278,100 @@ def tool_emit_harness(
     tb_path = od / f"{top}.sv"
     tb_path.write_text(src, encoding="utf-8")
 
-    # 运行脚本：与 emit_testbench 的 iverilog 路径同口径（-g2012）
+    # 运行脚本：补齐依赖闭包、include 目录、宏定义、vendor_stub 与 VHDL 混合语言检测
     rp = _P(rtl_file).resolve()
     script = _P(od / f"run_{mname}_harness.sh")
-    deps = [str(rp)]
+    _hdr_exts = {".vh", ".svh"}
+    _vhdl_exts = {".vhd", ".vhdl"}
+    deps: List[str] = []
+    inc_dirs: List[str] = []
+    defines_flags: List[str] = []
+    stubbed_modules: List[str] = []
+    vhdl_deps: List[str] = []
+
     if filelist:
         try:
             from ..project_context import ProjectContext
             ctx = ProjectContext.from_filelist(filelist)
-            deps.extend(ProjectContext.rtl_file_strs(ctx))
+            for fstr in ProjectContext.rtl_file_strs(ctx):
+                fp = _P(fstr)
+                if fp.suffix.lower() in _vhdl_exts:
+                    vhdl_deps.append(str(fp))
+                elif fp.suffix.lower() not in _hdr_exts:
+                    deps.append(str(fp))
+            for idir in (ctx.include_dirs or []):
+                if str(idir) not in inc_dirs:
+                    inc_dirs.append(str(idir))
+            for _d in (ctx.defines or []):
+                defines_flags.append(f"-D{_d}")
         except Exception:      # noqa: BLE001 - filelist 坏不该阻断 harness
             pass
-    # interface/package 定义文件要**排在 DUT 之前**（Verilator 能自动处理，
-    # 但显式顺序更可读也避免依赖它的隐式解析）。
-    _svif_files = []
+
+    if include_deps:
+        try:
+            from ..repo_indexer import tool_resolve_deps
+            _proot = _P(project_root).resolve() if project_root else _guess_project_root(rp)
+            _dep_res = tool_resolve_deps(
+                target_module=mname,
+                project_root=str(_proot),
+                stub_unresolved=stub_unresolved,
+                stub_dir=str(od / "stubs"),
+            )
+            if _dep_res.get("ok"):
+                _dd = _dep_res.get("data") or {}
+                for rel in (_dd.get("rtl_files") or []):
+                    _fp = (_proot / rel).resolve() if not _P(rel).is_absolute() else _P(rel)
+                    if not _fp.is_file():
+                        continue
+                    if _fp.suffix.lower() in _vhdl_exts:
+                        if str(_fp) not in vhdl_deps:
+                            vhdl_deps.append(str(_fp))
+                    elif _fp.suffix.lower() not in _hdr_exts:
+                        deps.append(str(_fp))
+                for rel in (_dd.get("all_files") or []):
+                    _fp = (_proot / rel).resolve() if not _P(rel).is_absolute() else _P(rel)
+                    if _fp.is_file() and _fp.suffix.lower() in _vhdl_exts and str(_fp) not in vhdl_deps:
+                        vhdl_deps.append(str(_fp))
+                for rel in (_dd.get("header_files") or []):
+                    _hp = (_proot / rel).resolve() if not _P(rel).is_absolute() else _P(rel)
+                    _pdir = str(_hp.parent)
+                    if _pdir not in inc_dirs:
+                        inc_dirs.append(_pdir)
+                for _sf in (_dd.get("stub_files") or []):
+                    _sfp = _P(_sf).resolve()
+                    if _sfp.is_file():
+                        deps.append(str(_sfp))
+                stubbed_modules = list(_dd.get("stubbed_modules") or [])
+        except Exception:      # noqa: BLE001 - 依赖解析失败不阻断单文件 harness
+            pass
+
+    if vhdl_deps:
+        notes.append(
+            f"mixed-language dependency detected: {len(vhdl_deps)} VHDL file(s) "
+            f"({[_P(v).name for v in vhdl_deps]}) are in the dependency closure. "
+            f"Neither iverilog nor verilator compiles VHDL natively — consider "
+            f"stub_unresolved=True or a mixed-language simulator (GHDL+Verilator / "
+            f"VCS / Questa / Xcelium)."
+        )
+
+    # interface/package 定义文件排在 DUT 之前
+    _svif_files: List[str] = []
     for _b in plan.bindings:
         if _b.how == "sv_interface":
             it = str((_b.sv_interface or {}).get("interface_type") or "")
             if it:
-                # 同目录下的 `<type>.sv` 是最常见的交付方式
                 _cand = rp.parent / f"{it}.sv"
                 if _cand.is_file():
-                    _svif_files.append(str(_cand))
-    _all_deps = " ".join(f'"{d}"' for d in (_svif_files + deps))
+                    _svif_files.append(str(_cand.resolve()))
+    # 去重并确保 DUT 文件存在且不重复
+    _ordered_deps: List[str] = []
+    for _d in (_svif_files + deps + [str(rp)]):
+        if _d not in _ordered_deps:
+            _ordered_deps.append(_d)
+    _all_deps = " ".join(f'"{d}"' for d in _ordered_deps)
+    _inc_flags = " ".join(f'-I "{d}"' for d in inc_dirs)
+    _def_flags = " ".join(defines_flags)
+    _extra_flags = " ".join(x for x in (_inc_flags, _def_flags) if x)
     if backend == "verilator":
         _body = (
             "#!/usr/bin/env bash\n"
@@ -1087,12 +1380,9 @@ def tool_emit_harness(
             "VLT=\"${VERILATOR:-verilator}\"\n"
             f'OUT="$HERE/obj_{mname}"\n'
             'mkdir -p "$OUT"\n'
-            # --binary 直接产出可执行模型（等价 --cc + make），无需外部
-            # makefile；-Wno-fatal 让 timescale/PINMISSING 这类告警不阻断构建
-            # （harness 已零悬空，但 DUT 自身可能缺 timescale）。
             f'VLT_ARGS=(-Wno-fatal -Wno-TIMESCALEMOD --top-module {top} '
             f'-Mdir "$OUT" --binary)\n'
-            f'"$VLT" "${{VLT_ARGS[@]}}" {_all_deps} "$HERE/{top}.sv"\n'
+            f'"$VLT" "${{VLT_ARGS[@]}}" {_extra_flags} {_all_deps} "$HERE/{top}.sv"\n'
             f'"$OUT/V{top}"\n'
         )
     else:
@@ -1104,8 +1394,7 @@ def tool_emit_harness(
             "VVP=\"${VVP:-vvp}\"\n"
             f'OUT="$HERE/obj_{mname}"\n'
             'mkdir -p "$OUT"\n'
-            # -g2012：harness 与协议模板一样用 logic / always_ff 等 SV 语法
-            f'"$IVL" -g2012 -o "$OUT/{top}.vvp" {_all_deps} "$HERE/{top}.sv"\n'
+            f'"$IVL" -g2012 {_extra_flags} -o "$OUT/{top}.vvp" {_all_deps} "$HERE/{top}.sv"\n'
             f'"$VVP" "$OUT/{top}.vvp"\n'
         )
     script.write_text(_body, encoding="utf-8")
@@ -1131,6 +1420,11 @@ def tool_emit_harness(
             "bindings": [b.as_dict() for b in plan.bindings],
             "clocks": plan.clocks,
             "resets": plan.resets,
+            "resolved_deps": _ordered_deps,
+            "include_dirs": inc_dirs,
+            "stubbed_modules": stubbed_modules,
+            "vhdl_deps": vhdl_deps,
+            "param_overrides": plan.param_overrides,
             # 报告必须如实说明边界，否则 PASS 会被误读成功能正确
             "verifies": [
                 "every DUT port is connected (zero dangling)",
@@ -1189,6 +1483,14 @@ def parse_harness_transactions(log_text: str) -> List[Dict[str, Any]]:
         except (ValueError, TypeError):
             continue
         if isinstance(rec, dict):
+            _dv = rec.get("data")
+            if isinstance(_dv, str):
+                _s = _dv.strip()
+                rec["data_hex"] = _s.lower()
+                if re.fullmatch(r"[0-9a-fA-F]+", _s):
+                    rec["data"] = int(_s, 16)
+                else:
+                    rec["has_unknown"] = True
             out.append(rec)
     return out
 
@@ -1217,8 +1519,17 @@ def compare_transactions(
 
     返回 `{ok, matched, total_expected, total_actual, first_mismatch}`。
     """
+    def _norm(val: Any) -> Any:
+        if isinstance(val, str):
+            _s = val.strip()
+            if _s.lower().startswith("0x") and re.fullmatch(r"0[xX][0-9a-fA-F]+", _s):
+                return int(_s, 16)
+            if re.fullmatch(r"[0-9a-fA-F]+", _s) and any(c in "abcdefABCDEF" for c in _s):
+                return int(_s, 16)
+        return val
+
     def _sig(rec: Dict[str, Any]) -> Tuple[Any, ...]:
-        return tuple(rec.get(k) for k in keys)
+        return tuple(_norm(rec.get(k)) if k == "data" else rec.get(k) for k in keys)
 
     exp = [_sig(r) for r in expected]
     act = [_sig(r) for r in actual]
@@ -1263,3 +1574,39 @@ def compare_transactions(
 
     result["matched"] = len(exp)
     return result
+
+
+def tool_compare_harness_transactions(
+    actual_log: Optional[str] = None,
+    actual_txns: Optional[List[Dict[str, Any]]] = None,
+    expected_txns: Optional[List[Dict[str, Any]]] = None,
+    keys: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """MCP 工具入口：解析 HARNESS_TXN 仿真日志并与 golden model 期望事务比对。"""
+    from ..core.types import err_result, ok_result
+
+    if actual_txns is None and actual_log is None:
+        return err_result(
+            "compare_harness_transactions",
+            "Provide either actual_log (raw simulation stdout) or actual_txns (parsed list).",
+        )
+    parsed = list(actual_txns) if actual_txns is not None else parse_harness_transactions(actual_log or "")
+    if expected_txns is None:
+        return ok_result(
+            "compare_harness_transactions",
+            {
+                "parsed_count": len(parsed),
+                "transactions": parsed,
+                "compared": False,
+            },
+        )
+    cmp_keys = tuple(keys) if keys else ("iface", "data")
+    diff = compare_transactions(parsed, expected_txns, keys=cmp_keys)
+    return ok_result(
+        "compare_harness_transactions",
+        {
+            "parsed_count": len(parsed),
+            "compared": True,
+            **diff,
+        },
+    )

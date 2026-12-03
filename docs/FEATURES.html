@@ -123,7 +123,6 @@ blockquote ul { margin:8px 0; }
     <a class="lv4" href="#resolve_deps-依赖闭包">resolve_deps — 依赖闭包</a>
     <a class="lv4" href="#copy_sandbox-隔离沙箱">copy_sandbox — 隔离沙箱</a>
     <a class="lv3" href="#32-接口与契约46">3.2 接口与契约（4–6）</a>
-    <a class="lv4" href="#diagnose_waveform-波形诊断">diagnose_waveform — 波形诊断</a>
     <a class="lv4" href="#trace_replay-切面录制回放">trace_replay — 切面录制回放</a>
     <a class="lv4" href="#emit_harness-可组合多端口-harness">emit_harness — 可组合多端口 harness</a>
     <a class="lv4" href="#extract_interfaces-多协议接口识别">extract_interfaces — 多协议接口识别</a>
@@ -163,7 +162,7 @@ blockquote ul { margin:8px 0; }
 <div class="kicker">功能手册</div>
 <h1>fpga_toolbox 功能手册</h1>
 <p class="deck">13 个原子工具、统一信封、47 个诊断码 —— 面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱</p>
-<p>面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。31 个原子工具，统一信封、 统一错误码、可直接从 MCP / CLI / Python 三处调用。</p>
+<p>面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。32 个原子工具，统一信封、 统一错误码、可直接从 MCP / CLI / Python 三处调用。</p>
 <hr>
 <h2 id="1-它解决什么问题">1. 它解决什么问题</h2>
 <p>FPGA 验证里最常见的失败不是"断言失败"，而是<strong>看起来通过了</strong>：</p>
@@ -180,7 +179,7 @@ blockquote ul { margin:8px 0; }
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
-                    │  31 个原子工具（纯函数）      │
+                    │  32 个原子工具（纯函数）      │
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
@@ -188,7 +187,7 @@ blockquote ul { margin:8px 0; }
                     │  {ok, tool, data,           │
                     │   diagnostics, error}       │
                     └─────────────────────────────┘</code></pre></div>
-<p><strong>统一信封</strong>意味着调用方只需写一次错误处理，31 个工具全部适用：</p>
+<p><strong>统一信封</strong>意味着调用方只需写一次错误处理，32 个工具全部适用：</p>
 <div class="code-block"><div class="code-lang">python</div><pre><code>r = call_tool("index_repo", {"project_root": "."})
 if not r["ok"]:
     print(r["error"])                       # 人类可读的一句话
@@ -275,10 +274,6 @@ if not r["ok"]:
 <p>最后一条是实测发现的：<code>rtl/link.sv -&gt; /outside/creds.txt</code> 这样的符号链接 曾能把项目外文件内容搬进沙箱。项目<strong>内部</strong>的符号链接（解析后仍在根内）正常放行。</p>
 <hr>
 <h3 id="32-接口与契约46">3.2 接口与契约（4–6）</h3>
-<h4 id="diagnose_waveform-波形诊断"><code>diagnose_waveform</code> — 波形诊断</h4>
-<p>扫描 VCD / <code>.vcd.gz</code>（FST 需先 <code>fst2vcd</code>），报告 X 传播、握手死锁、复位窗口、 stuck 信号。解析是<strong>流式</strong>的（不整文件读进内存）。</p>
-<p>大文件性能：判据热点做了纯函数缓存（信号名 → 复位极性、信号名 → 是否握手类）， 因为这些判据原先在<strong>每条值变化行</strong>上都被重新计算，而信号名只有几十个。实测 71 MB VCD / 60 信号 / 180 万条值变化行：<strong>7.05s → 2.93s（2.4 倍）</strong>。</p>
-<p>握手变迁历史有 <code>_MAX_TRANSITIONS_PER_SIGNAL</code> 上限。超限时不再追加，并把信号名 记进返回体的 <code>transitions_truncated</code> —— <strong>截断会让"跑到末尾才死锁"漏报</strong>，所以 必须如实披露而不是静默（假阴性比报错更危险）。看到该字段非空时应加大 <code>max_time</code> 分段重扫。</p>
 <h4 id="trace_replay-切面录制回放"><code>trace_replay</code> — 切面录制回放</h4>
 <p>从顶层仿真录下某子模块边界的输入/输出序列，在独立沙箱里重放。除了<strong>忠实 重放</strong>，还支持<strong>注入随机反压</strong>（审计第三部分明确要求的能力）。</p>
 <div class="code-block"><div class="code-lang">shell</div><pre><code>python3 -m fpga_toolbox trace_replay --waveform-path wave.vcd \
@@ -609,7 +604,7 @@ python3 -m fpga_toolbox @params.json                  # 从 JSON 文件传参</c
   }
 }</code></pre></div>
 <p>协议能力：</p>
-<div class="table-wrap"><table><thead><tr><th>方法</th><th>说明</th></tr></thead><tbody><tr><td><code>initialize</code></td><td>版本协商：<code>2025-06-18</code> / <code>2025-03-26</code> / <code>2024-11-05</code> / <code>2024-10-07</code>，未知版本回落最新</td></tr><tr><td><code>tools/list</code> / <code>tools/call</code></td><td>31 个工具；响应同时含 <code>content[0].text</code> 与 <strong><code>structuredContent</code></strong></td></tr><tr><td><code>resources/list</code> / <code>resources/read</code></td><td>只读上下文：诊断码速查表、11 类协议规范、工具清单</td></tr><tr><td><code>prompts/list</code> / <code>prompts/get</code></td><td><code>rtl-to-mutation-audit</code> / <code>debug-failing-simulation</code> / <code>analyze-eda-campaign</code></td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>方法</th><th>说明</th></tr></thead><tbody><tr><td><code>initialize</code></td><td>版本协商：<code>2025-06-18</code> / <code>2025-03-26</code> / <code>2024-11-05</code> / <code>2024-10-07</code>，未知版本回落最新</td></tr><tr><td><code>tools/list</code> / <code>tools/call</code></td><td>32 个工具；响应同时含 <code>content[0].text</code> 与 <strong><code>structuredContent</code></strong></td></tr><tr><td><code>resources/list</code> / <code>resources/read</code></td><td>只读上下文：诊断码速查表、11 类协议规范、工具清单</td></tr><tr><td><code>prompts/list</code> / <code>prompts/get</code></td><td><code>rtl-to-mutation-audit</code> / <code>debug-failing-simulation</code> / <code>analyze-eda-campaign</code></td></tr></tbody></table></div>
 <p><code>structuredContent</code> 与 <code>content[0].text</code> 内容<strong>完全一致</strong>：强类型客户端直接读前者 （不用再解析文本里的 JSON），只认文本的客户端读后者。两个出口都填，才不会让其中 一半客户端拿到空结构。</p>
 <p>resources 的内容来自仓库内的<strong>唯一事实源</strong>（<code>docs/FEATURES.md</code> 的诊断码表、 <code>canonical_iface.py</code> 的协议声明），不额外维护副本，因此不会与代码漂移。</p>
 <p>三条硬约定（都是实现时踩过的坑）：</p>
