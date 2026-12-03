@@ -62,7 +62,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .lexer import SVToken, sv_tokenize
 
@@ -484,52 +484,4 @@ def parse_struct_typedefs(source: str) -> Dict[str, StructDef]:
                 out[toks[i].value] = StructDef(name=toks[i].value, fields=fields)
             continue
         i += 1
-    return out
-
-
-def interface_port_maps(
-    iface_defs: Dict[str, IfaceDef],
-    struct_defs: Optional[Dict[str, StructDef]] = None,
-) -> Dict[str, Dict[str, Any]]:
-    """把解析出的 interface 定义转成「可绑定」的成员表。
-
-    返回 ``{interface 名: {members, modports, parameters, structs}}``，
-    供 `iface_extractor` 填进 `port_map`。
-    """
-    out: Dict[str, Dict[str, Any]] = {}
-    for iname, idef in iface_defs.items():
-        mp: Dict[str, Dict[str, Any]] = {}
-        for mpname in idef.modports:
-            members = idef.member_map(mpname)
-            mp[mpname] = {
-                "members": {
-                    m.name: {
-                        "width_expr": m.width_expr,
-                        "width": m.width,
-                        "direction": m.direction,
-                        "is_signed": m.is_signed,
-                    }
-                    for m in members.values()
-                },
-            }
-        # 无 modport 时也提供一份（方向未知）
-        if not mp:
-            members = idef.member_map("")
-            mp[""] = {
-                "members": {
-                    m.name: {
-                        "width_expr": m.width_expr,
-                        "width": m.width,
-                        "direction": "",
-                        "is_signed": m.is_signed,
-                    }
-                    for m in members.values()
-                },
-            }
-        out[iname] = {
-            "parameters": dict(idef.parameters),
-            "modports": mp,
-            "structs": {k: [f.name for f in v.fields]
-                        for k, v in (struct_defs or {}).items()},
-        }
     return out
