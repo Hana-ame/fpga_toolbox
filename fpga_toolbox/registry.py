@@ -23,6 +23,7 @@ from .eda_campaign import (
     tool_run_formal,
     tool_run_yosys_lint,
 )
+from .emitters.multi_port import tool_emit_harness
 from .iface_extractor import tool_extract_interfaces
 from .mutation_runner import tool_run_mutation
 from .repo_indexer import tool_index_repo, tool_resolve_deps
@@ -33,7 +34,6 @@ from .sim_runner import tool_run_sim
 from .suggest_mutations import tool_suggest_mutations
 from .tb_emitter import tool_emit_testbench, tool_validate_contract
 from .tb_linter import tool_lint_tb
-from .emitters.multi_port import tool_emit_harness
 from .trace_replay import tool_trace_replay
 from .visual_renderer import tool_render_visual_report
 from .waveform_diag import tool_diagnose_waveform

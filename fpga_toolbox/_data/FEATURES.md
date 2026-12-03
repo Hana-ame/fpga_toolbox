@@ -940,6 +940,7 @@ python3 -m fpga_toolbox audit_harness
 | `W116` | `detect_cdc`：异步复位未经本域同步（多为**直接来自输入端口**的电源/按键复位）。这是标准 `async assert / sync deassert` 写法本身正常，但若该端口实际由**另一时钟域**驱动，撤销就是异步的，必须先同步 |
 | `W117` | `trace_replay`：方向/信号匹配有歧义 —— 同一端口名在捕获范围内匹配到多个层次信号（取了最短路径），或没有匹配到任何 **INPUT** 信号（激励为空，输出单独无法重现场景）。需显式传 `inputs`/`outputs` 或收窄 `scope` |
 | `W118` | `resolve_deps`：`` `include `` 的 header **同名歧义**（如 `ip_a/defs.svh` 与 `ip_b/defs.svh` 同时存在）。闭包无法裁决该带哪一份，**猜一个会让宏值不同**（编译能过但设计行为变了），比缺失更危险。此时 `closure_is_complete=false`，需在 `` `include `` 写完整相对路径或修正 `-I` 顺序 |
+| `W120` | `emit_harness`：多端口 harness 生成时的接口覆盖告警。三种情形：①某标准总线协议**没有实现驱动**（端口只接成观察者，DUT 在该接口上保持空闲）；②`partial_handshake`（只有 valid 或只有 ready）无法握手，可能要显式等若干拍；③**未建模端口**（不属于任何已识别接口）被 tie 到非活跃值并观察输出 —— DUT 能 elaborate 能跑，但那些端口没有被激励。三者都是「夹具不完全」的如实披露，不是失败；但看到它们就不该把 `errs=0` 当成功能全部正确 |
 | `E095` | 波形格式无法处理：输入是二进制格式（FST/LXT2/WLF）且**找不到** `fst2vcd` 转换器，或转换器执行失败。设 `FPGA_TOOLBOX_FST2VCD=/path/to/fst2vcd` 可启用透明转换；FST 是 Verilator `--trace-fst` 的推荐格式 |
 | `E082` | `aggregate_seed_medians`：`runs` 为空列表。对 0 个 run 求种子中位数不构成结论，返回 ok=False（避免把「没有运行数据」当成「聚合成功」） |
 | `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
