@@ -619,14 +619,19 @@ def tool_emit_testbench(
     rtl_file: Optional[str] = None,
     protocol: Optional[str] = None,
     backend: str = "verilator",
+    filelist: Optional[str] = None,
+    staged_rtl_files: Optional[List[str]] = None,
+    include_deps: bool = True,
 ) -> Dict[str, Any]:
     if protocol is not None:
         if not rtl_file:
             return err_result("emit_testbench", "rtl_file is required when protocol is specified.")
         from .protocol_tb_emitter import emit_protocol_testbench
 
-        return emit_protocol_testbench(rtl_file=rtl_file, out_dir=out_dir,
-                                       protocol=protocol, backend=backend)
+        return emit_protocol_testbench(
+            rtl_file=rtl_file, out_dir=out_dir, protocol=protocol,
+            backend=backend, filelist=filelist,
+            staged_rtl_files=staged_rtl_files, include_deps=include_deps)
     sp = Path(spec_path)
     if not sp.is_file():
         # 准确归因：用户给了 rtl_file 却没给 protocol 时，本工具**不使用**

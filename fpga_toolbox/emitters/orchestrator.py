@@ -47,8 +47,28 @@ def emit_protocol_testbench(
     out_dir: str,
     protocol: Optional[str] = None,
     backend: str = "verilator",
+    filelist: Optional[str] = None,
+    staged_rtl_files: Optional[List[str]] = None,
+    include_deps: bool = True,
 ) -> Dict[str, Any]:
-    """Emit a self-checking SV testbench + Verilator runner from RTL AST for any supported bus protocol."""
+    """Emit a self-checking SV testbench + Verilator runner from RTL AST for any supported bus protocol.
+
+    **多文件依赖（真实工程）**：生成的 ``run.sh`` 曾只把**单个** DUT 文件传给
+    仿真器。真实项目里几乎没有单文件子模块 —— DUT 只要例化了子模块或
+    ``import`` package，脚本就必然编译失败（``%Error: Cannot find file
+    containing module ...``），而 emit 仍报 ``ok=True``。
+
+    现在按以下优先级组装编译文件集：
+
+    1. ``filelist``（`.f`）：给宏、include 顺序与**权威**文件列表
+       （见 `ProjectContext`）；
+    2. ``staged_rtl_files``：调用方显式给的额外文件；
+    3. ``include_deps=True``（默认）：用 `resolve_deps` 自动求依赖闭包 ——
+       这是"单文件入参也能生成可编译脚本"的关键，否则每个调用方都得自己
+       先算闭包。
+
+    所有宏/include 也一并写进脚本（缺宏会让 ``ifdef`` 分支与真实形态不符）。
+    """
     rp = Path(rtl_file).resolve()
     if not rp.is_file():
         return err_result("emit_testbench", f"RTL file not found: {rtl_file}")
@@ -536,14 +556,78 @@ def emit_protocol_testbench(
     tb_with_dump = add_waveform_dump(tb_src, top_module)
     tb_path.write_text(add_lint_off(tb_with_dump), encoding="utf-8")
 
+    # ---- 组装编译文件集（依赖闭包 + 宏 + include）----------------------
+    # 这一步是「生成的脚本能不能真的跑起来」的关键。旧实现只传 rp（单个
+    # DUT 文件），DUT 例化子模块时脚本必然编译失败。
+    _extra_files: List[str] = []
+    _compile_args: List[str] = []
+    _ctx_warnings: List[str] = []
+
+    # 1) filelist：宏 / include 顺序 / 权威文件列表
+    if filelist:
+        from ..project_context import ProjectContext
+        _ctx, _w = ProjectContext.try_from_filelist(filelist)
+        _ctx_warnings.extend(_w)
+        if _ctx is not None:
+            _extra_files.extend(_ctx.rtl_file_strs())
+            # verilator 用 +define+ / +incdir+ 形式（与 -D/-I 不同）
+            _compile_args = _ctx.verilator_args()
+
+    # 2) 调用方显式给的额外文件
+    for _st in (staged_rtl_files or []):
+        _sp = Path(_st)
+        if _sp.is_file():
+            _extra_files.append(str(_sp.resolve()))
+
+    # 3) 自动求依赖闭包（默认开）：让"单文件入参"也能生成可编译脚本。
+    #    用 top 模块名求闭包；失败只告警不阻断（DUT 可能真的是单文件）。
+    if include_deps:
+        try:
+            from ..registry import call_tool as _ct
+            _dm = _ct("resolve_deps", {
+                "target_module": mod_name,
+                "project_root": str(rp.parent),
+            })
+            if _dm.get("ok"):
+                _dd = _dm.get("data") or {}
+                # **路径必须绝对化**：`resolve_deps` 返回的是**相对 project_root**
+                # 的路径（`apb_sub.sv`）。生成的 run.sh 用 `HERE="$(dirname $0)"`
+                # 定位自己，相对路径会相对**脚本目录**解析 —— 而脚本在
+                # `out_dir/` 下，project_root 通常是它的父目录，于是
+                # `apb_sub.sv` 找不到（`%Error: Cannot find file`）。
+                # 实测：不加绝对化时脚本里出现裸 `apb_sub.sv`。
+                _proot = Path(_dd.get("project_root") or rp.parent)
+                for _f in (_dd.get("all_files") or []):
+                    _fp = Path(_f)
+                    _extra_files.append(str(_fp if _fp.is_absolute()
+                                            else (_proot / _fp).resolve()))
+                if not _dd.get("closure_is_complete", True):
+                    _ctx_warnings.append(
+                        f"dependency closure is INCOMPLETE for {mod_name}; the "
+                        f"generated script may fail to elaborate. Run "
+                        f"resolve_deps for details (look for W101/W102/W118).")
+        except Exception as _exc:          # noqa: BLE001 - 闭包失败不该阻断 emit
+            _ctx_warnings.append(f"dependency closure resolution failed: {_exc}")
+
+    # 去重 + 排除 DUT 自身（避免 verilator 重复模块）
+    _self = str(rp)
+    _seen_f: set = set()
+    _extra_files = [f for f in _extra_files
+                    if f and f != _self and not (f in _seen_f or _seen_f.add(f))]
+
     # 按后端选运行脚本生成器：iverilog 走 -g2012（协议模板是 SystemVerilog，
     # Icarus 默认 Verilog-2005 解析会报 "Net data type requires SystemVerilog"），
     # 其余走 Verilator。
     sim_src = (
         _emit_icarus_script(proto, mod_name, rp, tb_path,
-                            pcie_suites=pcie_suites, pcie_matrix=pcie_matrix)
+                            pcie_suites=pcie_suites, pcie_matrix=pcie_matrix,
+                            extra_rtl_files=_extra_files,
+                            compile_args=_compile_args)
         if backend == "iverilog" else
-        _emit_run_script(proto, mod_name, rp, tb_path, pcie_suites=pcie_suites, pcie_matrix=pcie_matrix)
+        _emit_run_script(proto, mod_name, rp, tb_path, pcie_suites=pcie_suites,
+                         pcie_matrix=pcie_matrix,
+                         extra_rtl_files=_extra_files,
+                         compile_args=_compile_args)
     )
     sim_path.write_text(sim_src, encoding="utf-8")
     os.chmod(sim_path, os.stat(sim_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

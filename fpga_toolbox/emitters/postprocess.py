@@ -105,6 +105,8 @@ def _emit_run_script(
     *,
     pcie_suites: Optional[List[str]] = None,
     pcie_matrix: bool = False,
+    extra_rtl_files: Optional[List[str]] = None,
+    compile_args: Optional[List[str]] = None,
 ) -> str:
     """生成 suite 派发脚本。
 
@@ -115,6 +117,16 @@ def _emit_run_script(
       对没有该参数的设计跑 ``verilator -GGEN=3`` 会得到
       ``Parameters from the command line were not found in the design`` 并以
       非 0 退出，9 个「suite」全部是编译失败（旧 `sim.sh` 就踩过这个）。
+
+    **多文件依赖闭包（真实工程）**：旧实现只把单个 `rtl_abs` 传给 verilator。
+    真实项目里几乎没有单文件子模块 —— DUT 只要例化了子模块或 import package，
+    生成的 `/tmp/.../run.sh` 就必然编译失败（`%Error: Cannot find file
+    containing module ...`）。
+
+    ``extra_rtl_files`` 来自 `resolve_deps` 的闭包 / `ProjectContext` 的文件集；
+    ``compile_args`` 是宏与 include 目录（`-D`/`+define+`、`-I`/`+incdir+`）。
+    两者都直接拼进 verilator 命令行，且在**目标文件之前**（参数顺序对
+    verilator 无影响，但让日志先显示配置、便于排查）。
     """
     # top 必须等于 TB 文件里实际声明的 module 名。直接取 tb_abs.stem ——
     # 调用方保证文件名 == module 名（协议模板与桥接模板都遵守），这样桥接
@@ -122,6 +134,26 @@ def _emit_run_script(
     # 旧实现用 f"tb_{mod}_{proto}" 硬算，桥接下会生成 --top-module tb_x_axi4
     # 而实际 module 是 tb_x_bridge，Verilator 报 "not found in design"。
     top = tb_abs.stem
+    # **依赖闭包与编译参数**：拼成 shell 安全的参数串，插在目标文件之前。
+    # 去重且排除 rtl_abs 自身（避免 verilator 报 duplicate module）。
+    _rtl_self = str(rtl_abs)
+    # 只做**非空**与去自身过滤，不要求文件此刻存在：emit 阶段调用方可能
+    # 给的是即将写入沙箱的路径（copy_sandbox 之后再生成脚本）。存在性由
+    # 调用方保证 —— 这里硬要求 is_file() 会把合法调用静默变成"只用单文件"，
+    # 而那正是本次要修的缺陷（实测：`_extra` 被过滤空，命令退化成单文件）。
+    _extra = [f for f in (extra_rtl_files or [])
+              if f and str(f) != _rtl_self]
+    _seen = set()
+    _extra = [f for f in _extra if not (str(f) in _seen or _seen.add(str(f)))]
+    # **顺序**：`_extra` 里可能含 package 定义，而 SystemVerilog 要求 package
+    # 必须在 importer **之前**编译。DUT 自身是 importer，所以 extra 排在
+    # rtl_abs 之前。实测：顺序反了会报
+    # `%Error-PKGNODECL: Package/class 'apb_pkg' not found`。
+    _extra_s = (" " + " ".join(shlex.quote(str(f)) for f in _extra)) if _extra else ""
+    # 编译参数（宏/include）：原样拼接，调用方负责保证每个 token 已安全
+    # （`ProjectContext.compile_args()` 输出的是 `-D`/值成对的形式）。
+    _cargs = [str(a) for a in (compile_args or []) if str(a)]
+    _cargs_s = (" " + " ".join(shlex.quote(a) for a in _cargs)) if _cargs else ""
     if proto == "pcie":
         names = list(pcie_suites or [])
         if not names:
@@ -135,14 +167,16 @@ def _emit_run_script(
                 if mm:
                     flags = f" -GGEN={mm.group(1)} -GLANES={mm.group(2)}"
             cases.append(
-                f'  {sname}) run_one {sname} {top}{flags} '
-                f'{shlex.quote(str(rtl_abs))} {shlex.quote(str(tb_abs))} ;;')
+                f'  {sname}) run_one {sname} {top}{flags}{_cargs_s} '
+                f'{_extra_s} {shlex.quote(str(rtl_abs))} '
+                f'{shlex.quote(str(tb_abs))} ;;')
         all_s = " ".join(names)
     else:
         all_s = proto
         cases = [
-            f'  {proto}) run_one {proto} {top} '
-            f'{shlex.quote(str(rtl_abs))} {shlex.quote(str(tb_abs))} ;;']
+            f'  {proto}) run_one {proto} {top}{_cargs_s} '
+            f'{_extra_s} {shlex.quote(str(rtl_abs))} '
+            f'{shlex.quote(str(tb_abs))} ;;']
     cases_s = "\n".join(cases)
 
     return f"""#!/usr/bin/env bash
@@ -242,6 +276,8 @@ def _emit_icarus_script(
     *,
     pcie_suites: Optional[List[str]] = None,
     pcie_matrix: bool = False,
+    extra_rtl_files: Optional[List[str]] = None,
+    compile_args: Optional[List[str]] = None,
 ) -> str:
     """生成 Icarus Verilog（iverilog + vvp）派发脚本，**必须带 -g2012**。
 
@@ -267,6 +303,25 @@ def _emit_icarus_script(
             names = [f"pcie_g{g}x{n}" for g in _PCIE_GENS for n in _PCIE_LANES]
     else:
         names = [proto]
+    # 依赖闭包与编译参数（同 _emit_run_script 的理由：单文件脚本在真实项目里
+    # 必然编译失败）。iverilog 的宏/include 用 `-D` / `-I` 形式。
+    _self = str(rtl_abs)
+    _extra = [f for f in (extra_rtl_files or []) if f and str(f) != _self]
+    _seen_f: set = set()
+    _extra = [f for f in _extra if not (str(f) in _seen_f or _seen_f.add(str(f)))]
+    _extra_s = (" " + " ".join(shlex.quote(str(f)) for f in _extra)) if _extra else ""
+    # 调用方给的 compile_args 可能是 verilator 形式（+define+/+incdir+）；
+    # iverilog 只认 `-D`/`-I`，必须转换，否则宏**静默不生效**。
+    _cargs: List[str] = []
+    for _a in (compile_args or []):
+        _a = str(_a)
+        if _a.startswith("+define+"):
+            _cargs.extend(["-D", _a[len("+define+"):]])
+        elif _a.startswith("+incdir+"):
+            _cargs.extend(["-I", _a[len("+incdir+"):]])
+        elif _a:
+            _cargs.append(_a)
+    _cargs_s = (" " + " ".join(shlex.quote(a) for a in _cargs)) if _cargs else ""
     cases: List[str] = []
     for sname in names:
         flags = ""
@@ -282,8 +337,9 @@ def _emit_icarus_script(
         # 展开。实测路径 `/tmp/a$b"x` 生成 `"/tmp/a$b"x/dut.sv"`，`$b` 会被展开
         # （bash 注入面）。shlex.quote 产出单引号安全形式。
         cases.append(
-            f'  {sname}) run_one {sname} {top} '
-            f'{shlex.quote(str(rtl_abs))} {shlex.quote(str(tb_abs))}{flags} ;;')
+            f'  {sname}) run_one {sname} {top}{_cargs_s} '
+            f'{_extra_s} {shlex.quote(str(rtl_abs))} '
+            f'{shlex.quote(str(tb_abs))}{flags} ;;')
     cases_s = "\n".join(cases)
     all_s = " ".join(names)
 

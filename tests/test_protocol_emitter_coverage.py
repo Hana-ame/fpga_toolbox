@@ -1736,6 +1736,123 @@ endmodule
 
 
 
+def test_emitted_run_script_compiles_multi_file_dependency_closure() -> None:
+    """生成的 run.sh 必须编译**依赖闭包**，不能只传单文件。
+
+    真实项目里几乎没有单文件子模块。旧实现只把单个 `rtl_abs` 传给仿真器，
+    DUT 只要例化子模块或 `import` package，脚本就必然编译失败 —— 而 emit
+    仍报 `ok=True`。实测（修复前）：
+
+        run_one apb tb_apb_top_apb /tmp/x/apb_top.sv /tmp/x/out/tb.sv
+        %Error: apb_top.sv:10:3: Cannot find file containing module: 'apb_sub'
+
+    修好后同一份 DUT 的脚本会带上 `apb_sub.sv` 与 `apb_pkg.sv`，并按
+    **package 在 importer 之前**的顺序排列。
+
+    这里只断言脚本内容（不跑仿真）：跑仿真需要 verilator，且我的 APB 桩 DUT
+    不满足模板的寄存器语义（会 FAIL），那属于功能层面而非本次修复的范围。
+    编译能否通过已在手工验证里确认（真的跑到 CHECK 输出了）。
+    """
+    print("coverage: emit 脚本含依赖闭包且顺序正确")
+    from fpga_toolbox.registry import call_tool
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # package（被 import）+ 子模块（被例化）+ 顶层
+        (root / "apb_pkg.sv").write_text(
+            "package apb_pkg;\n"
+            "  typedef enum logic [1:0] { OKAY = 2'b00, SLVERR = 2'b10 } resp_t;\n"
+            "endpackage\n", encoding="utf-8")
+        (root / "apb_sub.sv").write_text(
+            "module apb_sub(input logic pclk, presetn,\n"
+            "               input logic [31:0] pwdata, output logic [31:0] prdata);\n"
+            "  assign prdata = pwdata;\n"
+            "endmodule\n", encoding="utf-8")
+        (root / "apb_top.sv").write_text(
+            "module apb_top(\n"
+            "  input  logic pclk, presetn,\n"
+            "  input  logic [31:0] paddr,\n"
+            "  input  logic        psel, penable, pwrite,\n"
+            "  input  logic [3:0]  pstrb,\n"
+            "  input  logic [31:0] pwdata,\n"
+            "  output logic [31:0] prdata,\n"
+            "  output logic        pready, pslverr\n"
+            ");\n"
+            "  import apb_pkg::*;\n"
+            "  resp_t r;\n"
+            "  apb_sub u_sub(.pclk(pclk), .presetn(presetn),\n"
+            "                .pwdata(pwdata), .prdata(prdata));\n"
+            "  assign pready = 1'b1;\n"
+            "  assign pslverr = (r == SLVERR);\n"
+            "endmodule\n", encoding="utf-8")
+
+        out = root / "out"
+        # include_deps 默认 True：单文件入参也要能生成可编译脚本
+        r = call_tool("emit_testbench", {
+            "rtl_file": str(root / "apb_top.sv"),
+            "out_dir": str(out), "protocol": "apb"})
+        assert r["ok"], r.get("error")
+
+        scripts = list(out.glob("run_*.sh"))
+        assert scripts, f"没有生成 run 脚本: {sorted(p.name for p in out.iterdir())}"
+        sh = scripts[0].read_text(encoding="utf-8")
+
+        # 依赖必须出现在命令里
+        assert "apb_sub.sv" in sh, (
+            "子模块必须被编进脚本（否则 Cannot find file containing module）")
+        assert "apb_pkg.sv" in sh, (
+            "被 import 的 package 必须被编进脚本（否则 PKGNODECL）")
+        # **绝对路径**：脚本用 HERE 定位自己，相对路径会相对脚本目录解析
+        assert str(root / "apb_sub.sv") in sh, (
+            f"必须是绝对路径; script 片段: {sh[sh.find('run_one'):][:300]}")
+
+        # **顺序**：package 必须在 importer（r 所在的 DUT）之前
+        i_pkg = sh.find("apb_pkg.sv")
+        i_top = sh.find("apb_top.sv")
+        assert 0 <= i_pkg < i_top, (
+            f"package 必须排在 importer 之前（SystemVerilog 要求）；"
+            f"pkg@{i_pkg} top@{i_top}\n参考: {sh[sh.find('run_one'):][:300]}")
+
+        # 反方向：include_deps=False 时不应自动带上子模块（显式关闭要有效）
+        out2 = root / "out2"
+        r2 = call_tool("emit_testbench", {
+            "rtl_file": str(root / "apb_top.sv"),
+            "out_dir": str(out2), "protocol": "apb", "include_deps": False})
+        assert r2["ok"], r2.get("error")
+        sh2 = list(out2.glob("run_*.sh"))[0].read_text(encoding="utf-8")
+        assert "apb_sub.sv" not in sh2, (
+            "include_deps=False 时必须跳过依赖扫描（显式关闭要有效）")
+
+
+def test_run_script_renders_compile_args_for_both_backends() -> None:
+    """宏/include 必须进脚本，且两个后端的**语法不同**不能混用。
+
+    * Verilator：`+define+` / `+incdir+`
+    * iverilog：`-D` / `-I`（传 `+define+` 会被当文件名，宏静默不生效）
+
+    这是"`ifdef 缺宏导致 AST 与真实形态不符"在**生成物**侧的对应缺陷：
+    侧（解析）修好了，出口（脚本）不传宏等于白修。
+    """
+    print("coverage: 两后端 compile_args 语法")
+    from fpga_toolbox.emitters.postprocess import _emit_icarus_script, _emit_run_script
+
+    cargs = ["+define+SIMULATION", "+define+WIDTH=32", "+incdir+/r/inc"]
+
+    vl = _emit_run_script("apb", "m", Path("/r/top.sv"), Path("/r/tb.sv"),
+                          compile_args=cargs)
+    assert "+define+SIMULATION" in vl, "verilator 用 +define+ 形式"
+    assert "+incdir+/r/inc" in vl, vl[vl.find("run_one"):][:200]
+
+    iv = _emit_icarus_script("apb", "m", Path("/r/top.sv"), Path("/r/tb.sv"),
+                             compile_args=cargs)
+    assert "-D SIMULATION" in iv or "-DSIMULATION" in iv, (
+        f"iverilog 必须转成 -D；直接传 +define+ 会被当文件名; "
+        f"{iv[iv.find('run_one'):][:250]}")
+    assert "-I /r/inc" in iv or "-I/r/inc" in iv, (
+        f"iverilog 用 -I; {iv[iv.find('run_one'):][:250]}")
+    assert "+define+" not in iv, "iverilog 脚本不该残留 +define+ 语法"
+
+
 def main() -> int:
     test_protocol_tb_emitter_axi4_ahb_ddr4()
     test_pcie_tb_matches_dut_parameterization()
@@ -1757,6 +1874,8 @@ def main() -> int:
     test_master_role_is_explained_on_direction_mismatch()
     test_axi4_stream_template_runs_and_catches_stuck_ready()
     test_ddr5_spi_ethernet_templates_run_and_detect_faults()
+    test_emitted_run_script_compiles_multi_file_dependency_closure()
+    test_run_script_renders_compile_args_for_both_backends()
     # 以下用例原本定义了却从未登记进 main() —— Layer 4 (runpy/__main__ 追踪)
     # 只跑 main() 里登记的函数，未登记的等于死测试：既没在 CI 的
     # `python tests/test_xxx.py` 里跑，也没被覆盖率 tracer 计入，直接导致
