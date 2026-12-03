@@ -638,12 +638,13 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
         proto = str(iface.get("protocol") or "")
         group = str(iface.get("group") or "default")
         rm = iface.get("role_map") or {}
-        safe = re.sub(r"\W", "_", f"{proto}_{group}")
         iface_id = str(iface.get("iface_id") or f"{proto}:{group}")
-        # 找一个"数据承载"信号与一个"传输完成"信号
+        # 找一个"数据承载"信号与一个"传输完成"信号。
+        # 候选按"更可能是真实 payload"的顺序排列；同一 canonical 只列一次
+        # （早先版本重复写了 `wdata`，无害但会让人以为有两个不同候选）。
         _dat = None
         _done = None
-        for canon in ("tdata", "data", "pwdata", "wdata", "wdata", "din",
+        for canon in ("tdata", "data", "pwdata", "wdata", "din",
                       "rdata", "prdata", "rdat", "dout"):
             if canon in rm:
                 _dat = str(rm[canon])
