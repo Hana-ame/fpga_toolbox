@@ -49,7 +49,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "description": "Compute BFS transitive dependency closure and DAG edges for a target module.",
         "inputSchema": {
             "type": "object",
-            "properties": {"target_module": {"type": "string", "description": "Name of the module whose transitive dependency closure should be computed."}, "repo_index": {"type": "object", "description": "Optional repo index output from index_repo (recomputed if omitted)."}, "project_root": {"type": "string", "description": "Path to the RTL project root."}},
+            "properties": {"target_module": {"type": "string", "description": "Name of the module whose transitive dependency closure should be computed."}, "repo_index": {"type": "object", "description": "Optional repo index output from index_repo (recomputed if omitted)."}, "project_root": {"type": "string", "description": "Path to the RTL project root."}, "stub_unresolved": {"type": "boolean", "description": "Emit port-level black-box stubs for unresolved instantiations (vendor primitives like MMCME2_BASE / xpm_fifo_sync, encrypted IP, missing submodules), inferred from the instantiation sites. The stub paths are appended to all_files so the design can elaborate in a sandbox. Default false: stubs have EMPTY behavior, so generating them silently would let 'compiles' mask 'functionally missing'. stubbed_modules lists what was stubbed."}, "stub_dir": {"type": "string", "description": "Directory for generated stub files (default <project_root>/.fpga_toolbox_stubs)."}},
             "required": ["target_module"],
             "additionalProperties": False
             },

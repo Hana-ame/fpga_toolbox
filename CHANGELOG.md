@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **170** · [厂商原语 / 加密 IP 的端口级黑盒 Stub](changelog/170-vendor-primitive-stub.md)
 - **169** · [生成的 run.sh 编译依赖闭包（多文件 + 宏 + package 顺序）](changelog/169-run-script-dependency-closure.md)
 - **168** · [多时钟/多复位：全部报告 + 不再 tie 死 + emit 明确拒绝](changelog/168-multi-clock-domain-and-tieoff.md)
 - **167** · [真实工程编译上下文：filelist / -D 宏 / -I 顺序 / 同名 header](changelog/167-project-compile-context.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **161** · [MCP P2：协作式取消 + progressToken 归属修正](changelog/161-mcp-cancel-and-progress-token.md)
 - **160** · [PyPI 元数据补齐 + 打包配置门禁（P3-2 可逆部分）](changelog/160-pypi-metadata-and-packaging-gate.md)
 - **159** · [补上「诊断码可达性」门禁：13 个码从未被任何测试触达](changelog/159-diag-code-reachability-gate.md)
-- **158** · [补上「Layer 4 分母完整性」检查：4 个纯函数被误标 `@_requires_tool`](changelog/158-layer4-denominator-integrity.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

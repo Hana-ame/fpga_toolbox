@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -443,7 +444,23 @@ def tool_resolve_deps(
     target_module: str,
     repo_index: Optional[Dict[str, Any]] = None,
     project_root: Optional[str] = None,
+    stub_unresolved: bool = False,
+    stub_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """解开目标的依赖闭包。
+
+    **厂商原语 / 加密 IP 的 Stub（``stub_unresolved=True``）**：真实 FPGA 工程
+    大量例化仓库里没有定义的模块（`MMCME2_BASE`、`xpm_fifo_sync`、`IBUFDS`、
+    加密 IP、未 clone 的子模块）。旧行为只报 W102 就停在那里 —— 对"知道有问题"
+    有用，对"能跑起来"没用：沙箱里 `%error: Cannot find file containing module`
+    直接编译失败。
+
+    开了之后从**例化处**反推端口（方向/位宽），生成端口级空壳模块文件，并把
+    它们的路径追加进 ``all_files``，于是「拿这份清单去 copy_sandbox 就能编译」。
+
+    **默认关闭**：桩不是真实行为，静默生成会让「编译通过」掩盖「功能缺失」。
+    开了之后 ``stubbed_modules`` 会明确列出桩化了哪些模块。
+    """
     if repo_index is None:
         if not project_root:
             return err_result("resolve_deps", "Provide 'repo_index' or 'project_root'.")
@@ -601,6 +618,72 @@ def tool_resolve_deps(
                 _pkg_files.add(_pf2)
                 _pkg_todo.append(_pf2)
     rtl_set |= _pkg_files
+
+    # ---- 厂商原语 / 加密 IP 的 Stub ----
+    stub_files_generated: List[str] = []
+    stubbed_modules: List[str] = []
+    stub_warnings: List[str] = []
+    if stub_unresolved and unresolved_in_closure:
+        try:
+            from .core.sv_parser import parse_sv_file as _psf
+            from .vendor_stub import infer_signal_usage, infer_stubs, render_stub_files
+
+            # 收集闭包内模块的源码与端口信息（方向/位宽推断需要）
+            _sources: Dict[str, str] = {}
+            _widths: Dict[str, Dict[str, int]] = {}
+            _inputs: Dict[str, Set[str]] = {}
+            _outputs: Dict[str, Set[str]] = {}
+            _usage: Dict[str, Dict[str, str]] = {}
+            _root = Path(project_root) if project_root else None
+            if _root is not None:
+                for _mname in closure:
+                    _finfo = mods.get(_mname) or {}
+                    _rel = _finfo.get("file_path") or ""
+                    _fp = (_root / _rel) if _rel else None
+                    if _fp is None or not _fp.is_file():
+                        continue
+                    _txt = _fp.read_text(encoding="utf-8", errors="ignore")
+                    _sources[_rel] = _txt
+                    # 用解析器拿端口方向与位宽（比正则可靠）
+                    _wmap: Dict[str, int] = {}
+                    _ins: Set[str] = set()
+                    _outs: Set[str] = set()
+                    try:
+                        for _pm in _psf(_fp):
+                            if _pm.name != _mname:
+                                continue
+                            for _pt in _pm.ports:
+                                _wmap[_pt.name] = _pt.width or 1
+                                if _pt.direction == "input":
+                                    _ins.add(_pt.name)
+                                elif _pt.direction == "output":
+                                    _outs.add(_pt.name)
+                    except Exception:      # noqa: BLE001
+                        pass
+                    _widths[_mname] = _wmap
+                    _inputs[_mname] = _ins
+                    _outputs[_mname] = _outs
+                    _usage[_mname] = infer_signal_usage(_txt)
+
+            _stubs = infer_stubs(_sources, unresolved_in_closure,
+                                 widths=_widths, module_dirs=_inputs,
+                                 module_outputs=_outputs, module_usage=_usage)
+            for _sn, _sv in _stubs.items():
+                stub_warnings.extend(f"{_sn}: {w}" for w in _sv.warnings)
+
+            # 写到 stub_dir（默认写进项目根的 .fpga_toolbox_stubs/，避免污染 RTL）
+            _outdir = Path(stub_dir) if stub_dir else (
+                (_root / ".fpga_toolbox_stubs") if _root is not None
+                else Path(tempfile.mkdtemp(prefix="ftb_stubs_")))
+            _outdir.mkdir(parents=True, exist_ok=True)
+            for _fn, _content in render_stub_files(_stubs).items():
+                _dst = _outdir / _fn
+                _dst.write_text(_content, encoding="utf-8")
+                stub_files_generated.append(str(_dst.resolve()))
+            stubbed_modules = sorted(_stubs)
+        except Exception as _exc:      # noqa: BLE001 - 桩生成失败不该打死闭包
+            stub_warnings.append(f"stub generation failed: {_exc}")
+
     return ok_result("resolve_deps", {
         "target_module": target_module,
         "target_file": mods[target_module]["file_path"],
@@ -622,7 +705,16 @@ def tool_resolve_deps(
         # 因此只剔除「不属于任何闭包模块定义文件」的 include 目标。
         "rtl_files": sorted(rtl_set - (_inc_by_closure & _closure_files)),
         "header_files": sorted(hdr_set),
-        "all_files": sorted(rtl_set | hdr_set),
+        # 桩文件也进 all_files：调用方拿这份清单去 copy_sandbox 就能编译
+        "all_files": sorted(rtl_set | hdr_set
+                            | {Path(x).relative_to(Path(project_root)).as_posix()
+                               for x in stub_files_generated
+                               if project_root
+                               and Path(x).is_relative_to(Path(project_root))}
+                            if stub_files_generated else rtl_set | hdr_set),
+        "stubbed_modules": stubbed_modules,
+        "stub_files": stub_files_generated,
+        "stub_warnings": stub_warnings,
     }, diagnostics=diags)
 
 
