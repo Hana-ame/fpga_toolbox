@@ -23,12 +23,6 @@ from .lexer import SVModuleAST, SVPortAST, eval_int_expr
 # 在单次工具调用内缓存安全。
 _GLOB_CACHE: Dict[Tuple[str, str], Tuple[float, List[Path]]] = {}
 
-# 目录条目数缓存：绝对路径 -> (目录 mtime_ns, 条目数)。
-# 见 `_cached_glob` 里的说明：每次 glob 都重扫目录会让大工程索引退化到
-# O(调用次数 × 目录大小)，221 个文件实测 8.6s。按目录 + mtime 绑定缓存后
-# 同一目录只扫一次。
-_ENTRY_COUNT_CACHE: Dict[str, Tuple[int, int]] = {}
-
 
 def _cached_glob(d: Path, pattern: str) -> List[Path]:
     """带**目录 mtime 失效**的 glob 缓存。
@@ -61,15 +55,23 @@ def _cached_glob(d: Path, pattern: str) -> List[Path]:
         #     mtime 判据负责）；
         #   * 同一目录的 N 次查询只扫 1 次 -> 性能从 O(N*entries) 降到
         #     O(entries + N)。
-        _ecache = _ENTRY_COUNT_CACHE.get(str(d))
-        if _ecache is not None and _ecache[0] == st.st_mtime_ns:
-            _entries = _ecache[1]
-        else:
-            try:
-                _entries = len(list(d.iterdir()))
-            except OSError:
-                _entries = -1
-            _ENTRY_COUNT_CACHE[str(d)] = (st.st_mtime_ns, _entries)
+        # **条目数必须每��都真的数一遍**，不能按 mtime 复用上次数出来的值。
+        #
+        # 这是我在 index_repo 性能优化时踩的坑：为了省掉重复 iterdir，把
+        # "条目数"也按目录 mtime 缓存了。但 Windows 上目录 mtime 更新**不可
+        # 靠**（NTFS 粒度/时机与 POSIX 不同，同一秒内新增文件后 mtime 可能
+        # 不变）——这恰恰是当初引入"条目数"作为第二判据的原因。用不可靠的
+        # mtime 去缓存"用来弥补 mtime 不可靠的那个判据"，逻辑上自相矛盾：
+        # 新增 `new_pkg.sv` 后 mtime 不变 -> 复用旧条目数 -> stamp 不变 ->
+        # 命中旧 glob 结果 -> slang 上下文**静默漏掉新 package**。
+        # 实测由 tests/test_repo_and_sandbox_coverage.py 抓出（Windows job）。
+        #
+        # 性能上仍可接受：iterdir 只是列目录，比每个文件起一次 slang 子进程
+        # 便宜两个数量级；真正的瓶颈是子进程数（已由 AST/CST 缓存解决）。
+        try:
+            _entries = len(list(d.iterdir()))
+        except OSError:
+            _entries = -1
         stamp = (st.st_mtime_ns, _entries)
     except OSError:
         return sorted(d.glob(pattern))
@@ -81,21 +83,35 @@ def _cached_glob(d: Path, pattern: str) -> List[Path]:
     return files
 
 
-#: 子目录列表缓存：绝对路径 -> 该目录下的子目录（排序后）。
+#: 子目录列表缓存：绝对路径 -> ((目录 mtime_ns, 条目数), 子目录列表)。
+#:
 #: 见 `_find_slang_context` 里的说明：`index_repo` 对每个文件都会走一遍祖先
-#: 目录的 sibling 扫描，不缓存就是重复列目录。与 `_ENTRY_COUNT_CACHE` 同理，
-#: 随 `clear_slang_ast_cache()` 一起清空。
-_SUBDIRS_CACHE: Dict[str, List[Path]] = {}
+#: 目录的 sibling 扫描，不缓存就是重复列目录。
+#:
+#: **必须带 (mtime, 条目数) 版本号**，不能像第一版那样纯按路径缓存到进程结束：
+#: 真实场景是"进程内新增一个 `inc/` 目录后重新解析"，纯路径缓存会一直返回
+#: 旧的子目录列表 -> 新的 include 目录永远进不了 `-I` -> header 找不到。
+#: 这与 `_cached_glob` 的失效策略保持一致（同样的坑踩两次没必要）。
+_SUBDIRS_CACHE: Dict[str, Tuple[Tuple[int, int], List[Path]]] = {}
 
 
 def _subdirs_cached(d: Path) -> List[Path]:
-    """列出目录的直接子目录（排序后），进程内缓存。"""
+    """列出目录的直接子目录（排序后），进程内缓存（带版本号失效）。"""
     key = str(d)
+    try:
+        st = d.stat()
+        # 条目数每都数一遍（理由见 `_cached_glob` 里对 Windows mtime 不可靠的
+        # 说明：用不可靠的 mtime 去缓存"本用于弥补 mtime 不可靠的判据"是自相
+        # 矛盾的）。
+        entries = len(list(d.iterdir()))
+        stamp = (st.st_mtime_ns, entries)
+    except OSError:
+        return sorted(c for c in d.iterdir() if c.is_dir())
     hit = _SUBDIRS_CACHE.get(key)
-    if hit is not None:
-        return hit
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
     subs = sorted(c for c in d.iterdir() if c.is_dir())
-    _SUBDIRS_CACHE[key] = subs
+    _SUBDIRS_CACHE[key] = (stamp, subs)
     return subs
 
 
