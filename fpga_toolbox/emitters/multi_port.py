@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 #: 标准总线协议 -> 该协议在 harness 里怎么驱动。
 #:
@@ -301,18 +301,18 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     top = plan.top_name
 
     L.append("`timescale 1ns/1ps")
-    L.append(f"// ============================================================")
+    L.append("// ============================================================")
     L.append(f"// AUTO-GENERATED multi-port harness for `{mod}`")
-    L.append(f"//")
-    L.append(f"// NOT a functional testbench: it drives every interface with a")
-    L.append(f"// structural minimal stimulus (handshake compliance, one config")
-    L.append(f"// write, one start pulse) and reports what it observed. Data")
-    L.append(f"// transformation correctness needs a golden model on top of this.")
-    L.append(f"//")
-    L.append(f"// Hard guarantee: NO DUT port is left dangling. Ports belonging")
-    L.append(f"// to no modeled interface are tied to their inactive value and")
-    L.append(f"// listed in `unmodeled_ports` of the tool result.")
-    L.append(f"// ============================================================")
+    L.append("//")
+    L.append("// NOT a functional testbench: it drives every interface with a")
+    L.append("// structural minimal stimulus (handshake compliance, one config")
+    L.append("// write, one start pulse) and reports what it observed. Data")
+    L.append("// transformation correctness needs a golden model on top of this.")
+    L.append("//")
+    L.append("// Hard guarantee: NO DUT port is left dangling. Ports belonging")
+    L.append("// to no modeled interface are tied to their inactive value and")
+    L.append("// listed in `unmodeled_ports` of the tool result.")
+    L.append("// ============================================================")
     L.append(f"module {top};")
 
     # ---- 端口驱动信号声明 ----
@@ -533,7 +533,7 @@ def _axis_drive_block(group: str, safe: str, rm: Dict[str, Any],
         lines.append(f"    h_{td} <= 32'h1000;")
     lines.append(f"    h_{tv} <= 1'b1;")
     if clk:
-        lines.append(f"    for (int i = 0; i < 4; i++) begin")
+        lines.append("    for (int i = 0; i < 4; i++) begin")
         lines.append(f"      @(posedge {clk});")
         if tr:
             lines.append(f"      wait (h_{tr} === 1'b1) @(posedge {clk});")
