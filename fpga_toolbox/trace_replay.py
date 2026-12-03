@@ -567,7 +567,7 @@ def render_replay_driver(
                  f"hold={_hmin}..{_hmax}")
         L.append(f"  int bp_state = {_seed};")
         L.append("  int bp_hold = 0;")
-        L.append(f"  logic bp_active = 1'b0;")
+        L.append("  logic bp_active = 1'b0;")
         L.append("  function automatic int bp_rand();")
         L.append("    // Numerical Recipes LCG: 确定性、不依赖 $random 的仿真器实现")
         L.append("    bp_state = (bp_state * 1103515245 + 12345) & 32'h7FFFFFFF;")

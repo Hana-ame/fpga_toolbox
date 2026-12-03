@@ -480,7 +480,7 @@ def test_backpressure_injection_is_generated() -> None:
     # **种子必须写死在生成物里** —— 随机测试不可复现等于没测
     assert "seed=7" in src or "bp_state = 7" in src, (
         f"种子必须固化进生成物，否则失败无法复现: "
-        f"{[l for l in src.splitlines() if 'bp_state' in l][:3]}")
+        f"{[ln for ln in src.splitlines() if 'bp_state' in ln][:3]}")
     # 反压信号必须由反压块独占驱动（不能同时出现在 case 表里）
     _case_lines = [ln for ln in src.splitlines() if "out_ready =" in ln]
     assert len(_case_lines) == 1, (
