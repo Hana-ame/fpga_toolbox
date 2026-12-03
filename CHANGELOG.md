@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **171** · [SV interface / struct packed 成员展开](changelog/171-sv-interface-struct-expansion.md)
 - **170** · [厂商原语 / 加密 IP 的端口级黑盒 Stub](changelog/170-vendor-primitive-stub.md)
 - **169** · [生成的 run.sh 编译依赖闭包（多文件 + 宏 + package 顺序）](changelog/169-run-script-dependency-closure.md)
 - **168** · [多时钟/多复位：全部报告 + 不再 tie 死 + emit 明确拒绝](changelog/168-multi-clock-domain-and-tieoff.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **162** · [P2-2 深化：Quartus 默认表格排版 + OpenLane 真实字段](changelog/162-quartus-table-and-openlane-fields.md)
 - **161** · [MCP P2：协作式取消 + progressToken 归属修正](changelog/161-mcp-cancel-and-progress-token.md)
 - **160** · [PyPI 元数据补齐 + 打包配置门禁（P3-2 可逆部分）](changelog/160-pypi-metadata-and-packaging-gate.md)
-- **159** · [补上「诊断码可达性」门禁：13 个码从未被任何测试触达](changelog/159-diag-code-reachability-gate.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

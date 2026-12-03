@@ -403,13 +403,30 @@ def test_unexpanded_sv_interface_ports_are_reported() -> None:
         ex = call_tool("extract_interfaces", {"rtl_file": str(f)})
         assert ex["ok"], str(ex.get("error"))[:200]
         mod = ex["data"]["modules"][0]
-        # 如实标记：接口未展开
-        assert mod["interfaces_expandable"] is False, mod.get("interfaces_expandable")
-        unexp = mod["unexpanded_sv_interfaces"]
-        assert len(unexp) == 1, unexp
-        assert unexp[0]["port"] == "apb", unexp[0]
-        assert unexp[0]["interface_type"] == "apb_if", unexp[0]
-        assert unexp[0]["modport"] == "slave", unexp[0]
+
+        # **changelog/171 之后**：interface 定义就在目标文件里时，成员会被
+        # **展开**（此前 `port_map` 恒为 {}）。所以这里的断言从「必须标记为
+        # 未展开」改成「必须**要么**展开出 port_map、**要么**如实标记未展开」
+        # —— 不变的核心要求是：调用方永远能区分「已展开」与「没展开」，
+        # 不存在「protocol=apb + port_map={} + 零诊断」那种静默状态。
+        if mod["interfaces_expandable"]:
+            pm = mod["interfaces"][0].get("port_map") or {}
+            assert pm, "标了 expandable 就必须真有 port_map"
+            # 展开后 apb 的成员必须指到 `apb.<member>`
+            assert pm.get("psel") == "apb.psel", pm
+            assert pm.get("pready") == "apb.pready", pm
+            assert not mod["unexpanded_sv_interfaces"], (
+                "已展开就不该同时出现在 unexpanded 列表里")
+            # 位宽也要对（apb_if 里 paddr 是 [7:0]、pwdata 是 [31:0]）
+            sigs = mod["interfaces"][0].get("member_signals") or {}
+            assert sigs["paddr"]["width"] == 8, sigs.get("paddr")
+            assert sigs["pwdata"]["width"] == 32, sigs.get("pwdata")
+        else:
+            unexp = mod["unexpanded_sv_interfaces"]
+            assert len(unexp) == 1, unexp
+            assert unexp[0]["port"] == "apb", unexp[0]
+            assert unexp[0]["interface_type"] == "apb_if", unexp[0]
+            assert unexp[0]["modport"] == "slave", unexp[0]
 
         # 下游错误信息必须指向 interface，而不是「DUT 缺端口」
         from fpga_toolbox.protocol_tb_emitter import emit_protocol_testbench
@@ -418,9 +435,15 @@ def test_unexpanded_sv_interface_ports_are_reported() -> None:
         err = str(r.get("error"))
         assert "SV interface port" in err, err[:300]
         assert "apb_if" in err, err[:300]
-        # 不再把根因说成「DUT 缺少端口」
+        # **不再把根因说成「DUT 缺少端口」**（缺陷 140 的核心断言）。
+        # changelog/171 让 interface 成员可展开后，这条仍然必须成立：
+        # 展开 ≠ 扁平模板能驱动 interface 端口。第一版改完这里就退化成了
+        # 「DUT is missing port(s) psel->apb.psel ...」，被本断言当场抓住。
         assert "DUT is missing port(s)" not in err, err[:300]
-        assert (r.get("data") or {}).get("sv_interface", {}).get("interface_type") == "apb_if"
+        _d = r.get("data") or {}
+        assert (_d.get("sv_interface") or {}).get("interface_type") == "apb_if"
+        # 展开信息应随错误一起给出（调用方据此自己接线）
+        assert _d.get("expanded_member_count", 0) >= 1, _d
 
         # 扁平端口的 DUT 必须仍然可解析且 expandable=True
         flat = Path(td) / "flat.sv"

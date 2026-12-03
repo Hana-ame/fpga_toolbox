@@ -338,7 +338,14 @@ def emit_protocol_testbench(
         # 这种情况如实说明成因。
         _sv_if = chosen.get("sv_interface") if isinstance(chosen, dict) else None
         _if_type = (_sv_if or {}).get("interface_type") or ""
-        if _sv_if and not (chosen.get("port_map") or {}):
+        # **判据是「端口是 SV interface 类型」，与是否展开无关**。
+        #
+        # 旧条件还要求 `not port_map`（未展开）。changelog/171 让 interface
+        # 成员可以**展开**后，port_map 非空 -> 跳过这条专门报错 -> 落到下面的
+        # 「DUT is missing port(s) psel->apb.psel ...」—— 这正是缺陷 140 要消灭
+        # 的误导：把「端口是 interface 类型」误述成「DUT 漏了端口」。
+        # 展开只是让**调用方**看到字段，不代表扁平模板能驱动 interface 端口。
+        if _sv_if:
             return err_result(
                 "emit_testbench",
                 f"Cannot emit a '{proto}' testbench for {mod_name}: the '{proto}' bus is "
@@ -349,9 +356,16 @@ def emit_protocol_testbench(
                 f"be driven as flat DUT ports; the template would need the individual "
                 f"signals ({', '.join(missing_ports)}). Either flatten the bus into plain "
                 "ports in the RTL, or instantiate the interface in your own testbench "
-                "and bind it to the DUT.",
+                "and bind it to the DUT."
+                + (f" NOTE: the interface members ARE expanded in extract_interfaces "
+                   f"({len(chosen.get('port_map') or {})} member signals under "
+                   f"'{_sv_if.get('port')}.<name>'), so you can generate the flat "
+                   f"signal list from there."
+                   if chosen.get("port_map") else ""),
                 data={"protocol": proto, "sv_interface": _sv_if,
-                      "unexpanded_signal_count": len(missing_ports)},
+                      "unexpanded_signal_count": len(missing_ports),
+                      "expanded_member_count": len(chosen.get("port_map") or {}),
+                      "port_map": chosen.get("port_map") or {}},
             )
         return err_result(
             "emit_testbench",

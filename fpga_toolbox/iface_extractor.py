@@ -311,7 +311,22 @@ def _infer_sv_iface_protocol(iface_type: str, port_name: str) -> str:
     return "sv_interface"
 
 
-def classify_module(mod: SVModuleAST) -> Dict[str, Any]:
+def classify_module(mod: SVModuleAST,
+                    iface_defs: Optional[Dict[str, Any]] = None,
+                    struct_defs: Optional[Dict[str, Any]] = None
+                    ) -> Dict[str, Any]:
+    """把一个模块的端口分类成接口/时钟/复位/其它。
+
+    ``iface_defs`` 是 ``{interface 类型名: IfaceDef}`` —— 提供时会把 SV
+    interface 端口的**内部成员展开**成 ``port_map``（否则只标记为
+    `unexpanded_sv_interfaces`）。见 `core/sv_iface_expand.py` 的说明。
+
+    ``struct_defs`` 是 ``{struct 类型名: StructDef}`` —— 提供时会为
+    packued-struct 类型的端口输出 ``struct_fields``（字段名 + 位宽），
+    让 LLM 看到打包总线内部结构。
+    """
+    iface_defs = iface_defs or {}
+    struct_defs = struct_defs or {}
     # **多时钟/多复位（真实工程缺陷）**：旧实现只认**第一个** clk 和第一个 rst
     # （`if clk is None`），其余时钟/复位落进 out_of_scope_ports 并被
     # `tie_off=1'b0`。大型 FPGA 子系统（配置面 pclk + 数据面 aclk + PHY
@@ -369,13 +384,36 @@ def classify_module(mod: SVModuleAST) -> Dict[str, Any]:
         proto = _infer_sv_iface_protocol(p.interface_type, p.name)
         mp = p.modport.lower()
         role = "slave" if "slave" in mp or "slv" in mp else ("master" if "master" in mp or "mst" in mp else "unknown")
+        # **展开 interface 内部成员**（真实工程关键能力）。
+        #
+        # 此前 `port_map` 恒为 {}，`unexpanded_sv_interfaces` 如实标记了限制
+        # （不是静默），但 LLM/下游看不到 `awaddr`/`wdata`/`bresp` 这些字段，
+        # 生成不了细粒度激励，`emit_testbench` 也只能拒绝生成。
+        #
+        # 有 interface 定义时按 modport 展开成 `{canonical: "s.awaddr"}`，
+        # 与扁平端口的 port_map **同构** —— 下游不需要改就能按成员名接线。
+        _pmap: Dict[str, str] = {}
+        _member_meta: Dict[str, Dict[str, Any]] = {}
+        _idef = (iface_defs or {}).get(p.interface_type)
+        if _idef is not None:
+            _mpname = p.modport or ""
+            _members = _idef.member_map(_mpname)
+            for _mname, _mem in _members.items():
+                _pmap[_mname] = f"{p.name}.{_mname}"
+                _member_meta[_mname] = {
+                    "width_expr": _mem.width_expr,
+                    "width": _mem.width,
+                    "direction": _mem.direction,
+                    "is_signed": _mem.is_signed,
+                }
         ifaces.append({
             "protocol": proto,
             "group_prefix": p.name,
             "role": role,
             "addr_width": mod.parameters.get("AW"),
             "data_width": mod.parameters.get("DW"),
-            "port_map": {},
+            "port_map": _pmap,
+            "member_signals": _member_meta,
             "sv_interface": {"port": p.name, "interface_type": p.interface_type, "modport": p.modport},
             "missing_signals": [],
         })
@@ -544,6 +582,53 @@ def classify_module(mod: SVModuleAST) -> Dict[str, Any]:
         clk = clocks[0] if clocks else None
         rst = resets[0] if resets else None
 
+    # **struct packed 端口展开**：`input req_t req` 只给一行端口，LLM 看不到
+    # `addr`/`len`/`valid`。真实工程用它打包总线（比 interface 更轻量）。
+    # 契约/YAML 导出要走这些字段，所以单独列 `struct_fields`。
+    _struct_ports: Dict[str, Any] = {}
+    # builtin 解析器对 `types_pkg::req_t req` 这类**非内建类型**给出
+    # width_expr='<error>'（它不认识 package 限定名）。所以还要按**端口名**
+    # 去原始源码里找它的类型声明，否则 struct 端口永远展开不了（实测
+    # `struct_ports` 恒为 {}）。这是"解析器能力边界"与"展开能力"的接线问题。
+    _decl_types: Dict[str, str] = {}
+    try:
+        _src_for_types = Path(mod.file_path).read_text(encoding="utf-8",
+                                                       errors="ignore")
+        # module 名字之后的端口列表 `( ... )` 里找 `TypeName name`
+        _hm = re.search(r"\bmodule\s+" + re.escape(mod.name) + r"\b", _src_for_types)
+        if _hm:
+            _after = _src_for_types[_hm.end():]
+            _po = _after.find("(")
+            _pc = _after.find(");", _po) if _po >= 0 else -1
+            if _po >= 0 and _pc > _po:
+                _plist = _after[_po + 1:_pc]
+                # `[input|output|inout] [pkg::]TypeName [ranges] portname`
+                for _dm in re.finditer(
+                        r"(?:input|output|inout)\s+(?:logic\s+|wire\s+|reg\s+)?"
+                        r"([A-Za-z_][A-Za-z0-9_$]*(?:::[A-Za-z_][A-Za-z0-9_$]*)?)"
+                        r"\s*(?:\[[^\]]*\]\s*)?"
+                        r"([A-Za-z_][A-Za-z0-9_$]*)", _plist):
+                    _decl_types[_dm.group(2)] = _dm.group(1)
+    except OSError:
+        pass
+    for _p in mod.ports:
+        _ty = (getattr(_p, "width_expr", "") or "").strip()
+        if _ty in ("", "<error>", "logic", "wire", "reg", "bit"):
+            _ty = _decl_types.get(_p.name, _ty)
+        _tname = _ty.rsplit("::", 1)[-1].strip()
+        _sd = struct_defs.get(_tname)
+        if _sd is None:
+            continue
+        _struct_ports[_p.name] = {
+            "struct_type": _ty,
+            "direction": _p.direction,
+            "fields": [
+                {"name": f.name, "width": f.width, "width_expr": f.width_expr}
+                for f in _sd.fields
+            ],
+            "total_width": sum(f.width for f in _sd.fields),
+        }
+
     return {
         "module_name": mod.name,
         "rtl_file": mod.file_path,
@@ -579,6 +664,7 @@ def classify_module(mod: SVModuleAST) -> Dict[str, Any]:
             for i in ifaces
             if i.get("sv_interface") and not i.get("port_map")
         ],
+        "struct_ports": _struct_ports,
         "out_of_scope_ports": oos,
     }
 
@@ -662,7 +748,52 @@ def tool_extract_interfaces(
     if not selected:
         return err_result("extract_interfaces", f"Module '{module_name}' not found.")
 
-    extracted = [classify_module(m) for m in selected]
+    # **收集 interface 定义**：目标文件里可能直接定义 interface，也可能在
+    # 同批编译文件（`staged_rtl_files` / filelist）里。两处都扫，按名去重。
+    #
+    # 为什么要多文件：真实工程把 interface 放在单独的 `*_if.sv` 里，DUT 文件
+    # 只有 `axi_lite_if.slave s` 这一行。只扫目标文件等于永远展开不了。
+    _iface_defs: Dict[str, Any] = {}
+    _struct_defs: Dict[str, Any] = {}
+    try:
+        from .core.sv_iface_expand import parse_interface
+        _cands = [p] + [Path(x) for x in (staged_rtl_files or [])]
+        if _ctx is not None:
+            _cands.extend(Path(x) for x in (_ctx.rtl_file_strs() or []))
+        _seen_src: set = set()
+        for _cf in _cands:
+            _key = str(_cf.resolve()) if _cf.exists() else str(_cf)
+            if _key in _seen_src:
+                continue
+            _seen_src.add(_key)
+            try:
+                _txt = _cf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            # struct typedef 也从同一批文件收（package 里常见）
+            if "struct" in _txt:
+                from .core.sv_iface_expand import parse_struct_typedefs
+                try:
+                    for _sname, _sdef in parse_struct_typedefs(_txt).items():
+                        _struct_defs.setdefault(_sname, _sdef)
+                except Exception:      # noqa: BLE001
+                    pass
+            if "interface" not in _txt:
+                continue
+            # 一个文件可能有多个 interface：逐个解析
+            for _im in re.finditer(r"\binterface\s+([A-Za-z_][A-Za-z0-9_$]*)",
+                                   _txt):
+                _iname = _im.group(1)
+                if _iname in _iface_defs:
+                    continue
+                _idef = parse_interface(_txt, _iname)
+                if _idef is not None:
+                    _iface_defs[_iname] = _idef
+    except Exception as _exc:      # noqa: BLE001 - 展开失败不该打死提取
+        parse_diags.append(f"interface expansion failed: {_exc}")
+
+    extracted = [classify_module(m, _iface_defs, _struct_defs)
+                 for m in selected]
     data: Dict[str, Any] = {"rtl_file": str(p.resolve()), "modules": extracted}
     if _ctx is not None:
         # 把生效的编译上下文**回显**给调用方：宏有没有真的传进去、include 顺序
