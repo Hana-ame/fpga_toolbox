@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.types import err_result, ok_result
 from ..iface_extractor import tool_extract_interfaces
+from ..vhdl_parser import VHDL_EXTS
 from .ahb_lite import _emit_ahb_tb
 from .apb import _emit_apb_tb
 from .axi4 import _emit_axi4_tb
@@ -726,6 +727,28 @@ def emit_protocol_testbench(
     _extra_files = [f for f in _extra_files
                     if f and f != _self and not (f in _seen_f or _seen_f.add(f))]
 
+    # ---- 混合语言：Verilator 不支持 VHDL（真实硬约束）----
+    # 依赖闭包里出现 `.vhd` 就说明 DUT 例化了 VHDL 实体（厂商 IP 常见）。
+    # **Verilator 完全不支持 VHDL**（实测 5.020：`%Error-UNSUPPORTED:
+    # ... reserved word not implemented: 'library'`），而 Icarus 的 `-g2012`
+    # 可以正常编译混合语言设计（实测 `iverilog -g2012 tb.sv top.sv foo.vhd`
+    # 编译通过、`vvp` 跑出正确结果）。
+    #
+    # 旧行为：照旧生成 verilator 脚本 -> 用户执行时立刻报 `Unsupported:
+    # ... 'library'`，而工具报 ok=True。**必须在生成期就换后端并说明**，
+    # 不能产出一份注定编译失败、却看起来"生成成功"的脚本。
+    _vhdl_extra = [f for f in _extra_files if Path(f).suffix.lower() in VHDL_EXTS]
+    if _vhdl_extra and backend != "iverilog":
+        _names = ", ".join(Path(f).name for f in _vhdl_extra[:4])
+        _ctx_warnings.append(
+            f"dependency closure contains VHDL source(s) ({_names}); switching "
+            f"the generated run script from verilator to iverilog because "
+            f"Verilator cannot parse VHDL (`Unsupported: ... 'library'`), "
+            f"while Icarus compiles mixed Verilog+VHDL with -g2012. Install "
+            f"iverilog to run the emitted script."
+        )
+        backend = "iverilog"
+
     # 按后端选运行脚本生成器：iverilog 走 -g2012（协议模板是 SystemVerilog，
     # Icarus 默认 Verilog-2005 解析会报 "Net data type requires SystemVerilog"），
     # 其余走 Verilator。
@@ -791,6 +814,12 @@ def emit_protocol_testbench(
             # 哪几个时钟域、各是什么频率、额外复位按什么极性释放"。旧实现
             # 把 add_extra_clocks 的 notes 收集了却没放进返回体（实测 keys
             # 里没有 multi_clock_notes），用户无从判断多域是否真的被接上。
+            # `_ctx_warnings` 里是编译上下文相关的告警（filelist 解析、
+            # 闭包不完整、VHDL 后端切换、……）。**必须回传**：这些都不是
+            # 致命错误（ok=True），但调用方不知道就可能在"生成成功"的
+            # 假象下拿到一份跑不起来的脚本。旧实现收集了却从不放进返回体
+            # （与 multi_clock_notes 完全同型的缺陷，两处一起补）。
+            "warnings": list(_ctx_warnings),
             "multi_clock": len(_clocks) > 1,
             "clock_ports": _clocks,
             "reset_ports": _resets,

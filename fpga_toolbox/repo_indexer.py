@@ -17,8 +17,18 @@ if __package__ in (None, ""):
 
 from .core.sv_parser import SVModuleAST, parse_sv_file, slang_instantiation_targets, sv_tokenize
 from .core.types import err_result, ok_result
+from .vhdl_parser import VHDL_EXTS, parse_vhdl_file
 
 RTL_EXTS = {".v", ".sv", ".vh", ".svh"}
+# **VHDL 也必须扫**（用户审计第 3 条：VHDL 无法打桩）。真实 FPGA 工程里 IP
+# 常以 VHDL 交付，而旧实现只认 Verilog —— 一个 `fifo_ctrl.vhd` 里的 entity
+# 被 Verilog 顶层例化时，闭包报 `W102 has no definition in this repo`，
+# 把用户引向"去补一个不存在的文件"这条错路（那个 entity 明明就在仓库里）。
+#
+# 扩展名集合由 `vhdl_parser.VHDL_EXTS` 提供（**唯一定义处**），这里不重复
+# 定义：两处各写一份迟早漂移，而漂移的表现是"某些 VHDL 文件悄悄不被扫"，
+# 属于最难发现的一类缺陷。RTL_EXTS 保持纯 Verilog 语义不变，因为两者解析器
+# 完全不同（`parse_sv_file` 会把 .vhd 当 Verilog 解析并得到垃圾结果）。
 HDR_EXTS = {".vh", ".svh"}
 _INC_RE = re.compile(r'^\s*`include\s+"([^"]+)"', re.MULTILINE)
 # package 定义与 import：SV `import cfg_pkg::*;` 是**编译单元间**的依赖，与
@@ -101,7 +111,11 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
     if not root.is_dir():
         return err_result("index_repo", f"Directory not found: {project_root}")
 
+    # Verilog/SV 与 VHDL 分开收集：两者解析器完全不同，混在一个列表里会让
+    # `parse_sv_file` 去解析 .vhd（得到垃圾 AST）或反过来。`rtl_files` 保持
+    # 纯 Verilog 语义（下游大量代码依赖它），VHDL 单独一份。
     rtl_files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in RTL_EXTS)
+    vhdl_files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VHDL_EXTS)
     sources: Dict[Path, str] = {}
     parsed: List[Tuple[Path, SVModuleAST]] = []
     for fpath in rtl_files:
@@ -109,7 +123,33 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
         if fpath.suffix.lower() in {".v", ".sv"}:
             parsed.extend((fpath, m) for m in parse_sv_file(fpath))
 
+    # ---- VHDL entity 索引（用户审计第 3 条）----
+    # 只解析 entity 的**名字与端口**，不建完整 AST：依赖闭包只需要"这个
+    # 名字有定义"，厂商黑盒桩只需要"端口形状"。每个 entity 记下定义文件
+    # 与解析告警，供 resolve_deps / 调用方判断。
+    vhdl_entities: List[Any] = []
+    vhdl_warnings: List[str] = []
+    for fpath in vhdl_files:
+        try:
+            _ents = parse_vhdl_file(fpath)
+        except Exception as _exc:      # noqa: BLE001 - 单文件坏了不该让索引崩
+            vhdl_warnings.append(f"{fpath.name}: VHDL parse failed ({_exc})")
+            continue
+        for _e in _ents:
+            _e.file = str(fpath.relative_to(root).as_posix())
+            vhdl_entities.append(_e)
+            vhdl_warnings.extend(f"{_e.file}: {w}" for w in _e.warnings)
+
     known = {m.name for _, m in parsed}
+    # VHDL entity 名必须算「已定义」，否则 Verilog 顶层例化 VHDL IP 时
+    # 闭包会报假的 "has no definition in this repo"。VHDL 不区分大小写，
+    # 但这里 Verilog 例化处是大小写敏感的，所以**两种都收**：
+    # 原名 + 小写名，避免 `FIFO_CTRL` 例化 `fifo_ctrl` 被漏判。
+    _vhdl_names: Set[str] = set()
+    for _e in vhdl_entities:
+        _vhdl_names.add(_e.name)
+        _vhdl_names.add(_e.name.lower())
+    known |= _vhdl_names
     # SV interface 类型名也要算「已定义」：`axi_lite_if slave;` 在 slang CST 里
     # 同样是 HierarchyInstantiation 节点，若不排除会被误报成缺失模块（靶场实测
     # 45 条 W102 里绝大多数是 apb_if / axi_lite_if 这类 interface 声明）。
@@ -344,6 +384,12 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
     return ok_result("index_repo", {
         "project_root": str(root.resolve()),
         "total_rtl_files": len(rtl_files),
+        # VHDL 单列一份：调用方要能知道"仓库里还有多少个 VHDL 模块"。
+        # 旧实现 `total_rtl_files` 只数 Verilog，一个混语言工程会显示
+        # "1 个文件"，而实际有几十个 VHDL IP —— 用户据此误判工程规模。
+        "total_vhdl_files": len(vhdl_files),
+        "vhdl_entities": [e.as_dict() for e in vhdl_entities],
+        "vhdl_warnings": vhdl_warnings,
         "headers": headers,
         "header_basenames": header_basenames,
         "header_includes": header_includes,
@@ -643,6 +689,27 @@ def tool_resolve_deps(
                 _pkg_files.add(_pf2)
                 _pkg_todo.append(_pf2)
     rtl_set |= _pkg_files
+
+    # ---- VHDL entity 的归属文件（用户审计第 3 条）----
+    # 闭包里某个 Verilog 模块例化了一个**定义在 .vhd 里**的 entity 时，那个
+    # .vhd 必须进 all_files，否则调用方拿这份"看起来完整"的清单去编译，
+    # 仍然报 `Cannot find file containing module 'fifo_ctrl'`。
+    #
+    # 这一步只在"闭包内确实例化了该 entity"时才加文件 —— 不能把仓库里所有
+    # VHDL 文件都塞进去：大工程里 VHDL IP 可能几十个，全带上会让构建时间
+    # 爆炸，且其中多数与本次编译无关。
+    _vhdl_defs: Dict[str, str] = {}
+    for _e in (repo_index.get("vhdl_entities") or []):
+        _en = _e.get("entity_name")
+        _ef = _e.get("file")
+        if _en and _ef:
+            _vhdl_defs[_en] = _ef
+            _vhdl_defs.setdefault(_en.lower(), _ef)
+    for _m in closure:
+        for _child in (mods.get(_m, {}) or {}).get("instantiated_modules") or []:
+            _vf = _vhdl_defs.get(_child) or _vhdl_defs.get(_child.lower())
+            if _vf:
+                rtl_set.add(_vf)
 
     # ---- 厂商原语 / 加密 IP 的 Stub ----
     stub_files_generated: List[str] = []

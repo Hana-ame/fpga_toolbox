@@ -105,6 +105,34 @@ python3 -m fpga_toolbox index_repo --project-root examples/multi_bus_ref
 > 为什么重要：这类模块在真实项目里极常见。静默丢弃会让依赖闭包"看起来完整"，
 > 沙箱缺文件、综合缺模块，而所有中间步骤都报成功。
 
+**VHDL entity 也计入"已定义"**。真实 FPGA 工程里 IP 常以 VHDL 交付
+（`.vhd`/`.vhdl`/`.vho`/`.vht`），而 Verilog 顶层可以正常例化 VHDL entity。
+旧实现只认 Verilog 扩展名，于是 `fifo_ctrl.vhd` 里的 entity 被报成
+`W102 ... has no definition in this repo`、`closure_is_complete=False`，
+把用户引向"去补一个不存在的文件"。
+
+现在返回体额外给 `total_vhdl_files`、`vhdl_entities`（含 `generics`、
+`ports` 的方向与位宽、`architectures`、`warnings`）与 `vhdl_warnings`：
+
+```json
+{
+  "total_rtl_files": 1,
+  "total_vhdl_files": 1,
+  "vhdl_entities": [
+    {"entity_name": "fifo_ctrl", "file": "fifo_ctrl.vhd",
+     "generics": {"depth": 16, "width": 32},
+     "ports": [{"name": "din", "direction": "input", "width": 32}],
+     "architectures": ["rtl"], "has_architecture": true, "warnings": []}
+  ]
+}
+```
+
+VHDL 解析刻意保守——只取依赖闭包与打桩需要的信息（entity 名、generic、
+port 方向/位宽、architecture 是否存在），**不做完整 VHDL 前端**。位宽由
+generic 默认值代入求得（`std_logic_vector(WIDTH-1 downto 0)` + `WIDTH:=32`
+→ 32 位）；求不出（含属性/函数调用）返回 `width: 0` 表示未知，**绝不猜**。
+VHDL 标识符**不区分大小写**，所以 `generic(WIDTH)` 与 `width-1` 指同一参数。
+
 #### `resolve_deps` — 依赖闭包
 
 BFS 计算目标模块的传递依赖。带环不死循环，并透传上游的未解析例化信息。
@@ -140,6 +168,20 @@ python3 -m fpga_toolbox resolve_deps --target-module axi_apb_bridge --project-ro
 `.sv` 文件不会出现在 `rtl_files`（否则其中定义的 module 会被编译两次，
 Verilator 默认 warning-as-error 直接失败），但仍保留在 `all_files` 里供沙箱
 复制。`index_repo` 的 `included_files` 字段列出这些文件。
+
+**VHDL 文件进闭包**：闭包内某个 Verilog 模块例化了定义在 `.vhd` 里的
+entity 时，那个 `.vhd` 会出现在 `rtl_files` 与 `all_files` 里。只在"闭包
+内确实例化了该 entity"时才加——不能把仓库里所有 VHDL 都塞进去，大工程里
+几十个无关 VHDL IP 会让构建时间爆炸。少了这一步的后果很具体：只把
+`unresolved_instantiations` 变空是不够的，调用方拿 `all_files` 去编译仍然
+报 `Cannot find file containing module 'fifo_ctrl'`。
+
+用 `stub_unresolved=True` 时还能把 VHDL entity **打成黑盒桩**
+（`stubs_from_vhdl_entities`）。这条路径比从例化处反推更可靠：桩的端口
+**方向与位宽来自 `entity ... port (...)` 这个权威声明**，而不是从
+`.din(din)` 反推。桩文件顶部会明确标注来源（`provenance`），不会误写成
+"inferred from the instantiation site"。适用场景是 VHDL 源码加密（需要厂商
+license）或流程只支持 Verilog 时。
 
 #### `copy_sandbox` — 隔离沙箱
 
@@ -300,6 +342,15 @@ tie-off 成死锁：模板仍在**主时钟域**跑完整激励（测试语义�
 「声明了时钟却没接/没翻转」的半成品。实测三时钟域 APB 寄存器堆：8/8 检查
 通过，VCD 上升沿数 `pclk=27` / `aclk=22` / `user_clk=19`（三数不同即证明
 各域以不同频率真实翻转）。
+
+**混合语言（Verilog 顶层 + VHDL IP）**：依赖闭包里有 `.vhd` 时，生成的运行
+脚本会自动从 Verilator **切到 iverilog**——这不是偏好问题而是硬约束：实测
+Verilator 5.020 对 VHDL 报 `Unsupported: ... 'library'`，而
+`iverilog -g2012` 能编译混合语言设计并正常仿真。切换原因写入返回体的
+`warnings`，不会静默换后端。返回体的 `warnings` 字段汇总了所有
+非致命但影响可运行性的上下文（filelist 解析、闭包不完整、后端切换等）——
+这些都不是 `ok=False`，但调用方不知道就可能在"生成成功"的假象下拿到一份
+跑不起来的脚本。
 
 #### `validate_contract` — 契约校验
 

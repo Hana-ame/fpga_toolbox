@@ -58,7 +58,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 #: 生成的 stub 文件头。**必须显眼**，否则后来者会把桩当成真实实现。
 STUB_BANNER = """// ============================================================
@@ -74,6 +74,30 @@ STUB_BANNER = """// ============================================================
 // Ports and directions were inferred from the instantiation site; widths are
 // best-effort. Replace this file with the real implementation (or point the
 // simulator at the vendor library) before trusting any simulation result.
+// ============================================================
+"""
+
+#: VHDL entity 有声明时用的 banner。
+#:
+#: **必须与 STUB_BANNER 分开**。同一个文本套到两种来源上会写出**假话**：
+#: 从 VHDL entity 生成的桩，端口方向与位宽来自 `entity ... port (...)` 这个
+#: **权威声明**，不是"从例化处猜的"；而且那个 entity 明明**就在仓库里**
+#: （`fifo_ctrl.vhd`），说它 "not defined in this repository" 会误导用户去
+#: 补一个不存在的文件。这类"技术上生成了、文字上撒谎"的产物比不生成更坏。
+STUB_BANNER_FROM_VHDL = """// ============================================================
+// AUTO-GENERATED STUB — NOT A REAL IMPLEMENTATION
+// ============================================================
+// Module '{module}' IS defined in this repository as a VHDL entity
+// ({source}). This stub replaces that entity with an empty black box.
+//
+// Why you might want this: the VHDL source may be encrypted (needs a vendor
+// simulator license), or the flow may be Verilog-only (Verilator cannot parse
+// VHDL). The stub lets the rest of the design ELABORATE.
+//
+// Port names, DIRECTIONS and widths come from the `entity ... port (...)`
+// declaration itself — they are authoritative, NOT inferred from the
+// instantiation site. Behavior is still EMPTY: outputs are tied to 0.
+// Do NOT use it to validate functional correctness.
 // ============================================================
 """
 
@@ -94,11 +118,20 @@ class StubModule:
     parameters: List[str] = field(default_factory=list)
     #: 例化它的源文件（相对路径）
     source: str = ""
+    #: 端口信息的来源：
+    #:   "instantiation" —— 从例化处反推（厂商原语/加密 IP，源码完全不在仓库）
+    #:   "vhdl_entity"   —— VHDL entity 声明（方向/位宽是权威事实）
+    #: 决定渲染哪一份 banner。两种来源的说法**不能混用**：反推的要说
+    #: "inferred from the instantiation site"，entity 的要说"authoritative"，
+    #: 否则产物里的注释就是假话。
+    provenance: str = "instantiation"
     warnings: List[str] = field(default_factory=list)
 
     def to_verilog(self) -> str:
         """渲染成可编译的空壳模块。"""
-        body: List[str] = [STUB_BANNER.format(module=self.name, source=self.source)]
+        _banner = (STUB_BANNER_FROM_VHDL if self.provenance == "vhdl_entity"
+                   else STUB_BANNER)
+        body: List[str] = [_banner.format(module=self.name, source=self.source)]
         port_names = ", ".join(p.name for p in self.ports)
         body.append(f"module {self.name} ({port_names});")
         for prm in self.parameters:
@@ -436,6 +469,70 @@ def _infer_direction(
     return "inout", (
         f"connected to internal signal '{base or e[:20]}'; direction cannot be "
         f"determined from the instantiation alone"), w
+
+
+def stubs_from_vhdl_entities(
+    entities: List[Dict[str, Any]],
+) -> Dict[str, StubModule]:
+    """用 VHDL entity **声明**直接生成黑盒桩（比从例化处反推更可靠）。
+
+    ## 为什么这条路径比反推好
+
+    `infer_stubs` 是**从例化处反推**端口方向：`.clk(clk)` 里 `clk` 是父模块的
+    input -> 猜原语的 `clk` 也是 input。这套启发式对厂商原语（源码完全没有）
+    是唯一办法，但它**会猜错**：
+
+      * 父模块里 `sig` 是 inout —— 反推出来是 inout，而真实 IP 可能是 output；
+      * 端口名与父模块信号名无关（`.CLKOUT0(clk_100m)` 猜得到方向，但猜不到
+        它其实是 `output` 的时钟，而非 `input`）；
+      * 位宽只能从连接信号的声明猜，信号是拼接/常量时完全猜不出。
+
+    而 **VHDL entity 声明是权威事实**：`dout : out std_logic_vector(31 downto 0)`
+    直接给出方向和位宽，不需要猜。所以只要 entity 在仓库里（闭包已能找到它），
+    就应该走这条路径，而不是退化成反推。
+
+    ## 什么时候用
+
+    调用方在 `resolve_deps(stub_unresolved=True)` 里发现某个"未定义"模块
+    其实是 VHDL entity 时（`index_repo` 的 `vhdl_entities` 里有它），应该用它
+    的声明生成桩。注意：**VHDL entity 在仓库里就不算未定义**，所以严格来说
+    这条路径用于两种情况：
+      1. 用户要求"只留一个空壳"（不想把整个 VHDL 源码带进沙箱 —— 加密 IP
+         常见：源码是加密的，仿真器需要厂商 license）；
+      2. VHDL 文件因为工具链限制不参与编译（例如必须用 Verilator 的流程）。
+
+    返回 {entity 名: StubModule}，与 `render_stub_files` 的输入完全兼容。
+    """
+    out: Dict[str, StubModule] = {}
+    for ent in entities or []:
+        name = ent.get("entity_name") or ""
+        if not name or not re.match(r"^[A-Za-z_][A-Za-z0-9_$]*$", name):
+            continue
+        stub = StubModule(name=name, source=ent.get("file") or "",
+                          provenance="vhdl_entity")
+        for prt in ent.get("ports") or []:
+            pname = prt.get("name") or ""
+            if not pname or not re.match(r"^[A-Za-z_][A-Za-z0-9_$]*$", pname):
+                continue
+            stub.ports.append(StubPort(
+                name=pname,
+                direction=prt.get("direction") or "input",
+                width=int(prt.get("width") or 0),
+            ))
+        # 位宽未知的端口要告警：0 会渲染成 `'0`（SV 无尺寸字面量），
+        # 能编译但位宽由上下文决定 —— 若上下文也给不出，编译器会报错。
+        _unknown = [p.name for p in stub.ports if p.width <= 0]
+        if _unknown:
+            stub.warnings.append(
+                f"VHDL entity '{name}': width unknown for port(s) "
+                f"{_unknown} (generic has no default or type is not a plain "
+                f"vector); stub renders them as unsized `'0`")
+        if not ent.get("has_architecture", True):
+            stub.warnings.append(
+                f"VHDL entity '{name}' has no architecture in the repo; "
+                f"the stub is the only implementation available")
+        out[name] = stub
+    return out
 
 
 def render_stub_files(stubs: Dict[str, StubModule]) -> Dict[str, str]:
