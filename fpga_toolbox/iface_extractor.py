@@ -802,11 +802,16 @@ def _clock_domain_map(mod: Any, clocks: List[Any]) -> Dict[str, Dict[str, Any]]:
                 ]
                 prev = out.get(pn)
                 if prev and prev.get("confidence") == "high":
-                    # 多个块引用同一端口（跨域！）—— 这本身是重要信号：
-                    # 要么是 CDC 路径，要么是输入被两个域同时采样。
-                    prev.setdefault("also_in", [])
-                    if owner_clk not in prev["also_in"]:
-                        prev["also_in"].append(owner_clk)
+                    # 多个块引用同一端口。**只有真正跨域才记 `also_in`**：
+                    # 同一端口在同域的两个 always 块里出现是常态（例如
+                    # `presetn` 在两个 pclk 块里），那不是 CDC 线索。
+                    # 旧写法无条件追加当前块所属的域，导致 `also_in` 里出现
+                    # 与主域相同的 `pclk` —— 看着像"跨域"，实际是同域，
+                    # 会让调用方白白去排查一条不存在的 CDC 路径。
+                    if owner_clk != prev.get("domain"):
+                        prev.setdefault("also_in", [])
+                        if owner_clk not in prev["also_in"]:
+                            prev["also_in"].append(owner_clk)
                     # 合并门控条件（不同块可能由不同使能门控）
                     for g in _gates:
                         if g not in prev["gated_by"]:

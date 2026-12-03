@@ -272,25 +272,52 @@ endmodule
 # ---------------------------------------------------------------------------
 # 7. 跨块引用会被记录下来（CDC 线索）
 # ---------------------------------------------------------------------------
-def test_cross_block_reference_is_recorded() -> None:
-    """同一端口被多个时钟域的 always 块引用时，要记录到 `also_in`。
+def test_cross_block_reference_records_only_real_crossings() -> None:
+    """`also_in` 只记**真正跨域**的引用，同域多块引用不记。
 
-    这通常是 CDC（跨时钟域）路径 —— 要么是真实的多域采样（危险，需要同步器），
-    要么是复位这类全局信号。把它记下来，LLM 才知道这条路径要特别处理。
+    同一端口在同域的两个 always 块里出现是常态（`presetn` 就在两个 pclk 块
+    里）—— 那不是 CDC 线索。若把它也记进 `also_in`，调用方会白去排查一条
+    不存在的跨域路径。
+
+    真实跨域场景：同一个输入被两个不同时钟域的块采样（下面 `cross_clk` 的
+    `shared_in`）。这才是需要同步器的地方，必须被记下来。
     """
+    cross_src = """module cross_clk (
+  input  logic       pclk,
+  input  logic       aclk,
+  input  logic       shared_in,
+  output logic [1:0] p_q,
+  output logic [1:0] a_q
+);
+  always_ff @(posedge pclk)
+    p_q <= {p_q[0], shared_in};
+  always_ff @(posedge aclk)
+    a_q <= {a_q[0], shared_in};
+endmodule
+"""
     with tempfile.TemporaryDirectory() as td:
-        f = Path(td) / "two_domain.sv"
-        f.write_text(_TWO_DOMAIN, encoding="utf-8")
+        # (a) 跨域：shared_in 被两个域的块引用 -> 必须记 also_in
+        f = Path(td) / "cross_clk.sv"
+        f.write_text(cross_src, encoding="utf-8")
         r = call_tool("extract_interfaces", {"rtl_file": str(f)})
-        mod = r["data"]["modules"][0]
-        cd = mod["clock_domains"]
-        # presetn 同时出现在两个 pclk 块里（同域），不是跨域；
-        # 这里断言"若存在 also_in，其内容必须不同于主域"这一不变量。
-        for pn, info in cd.items():
-            also = info.get("also_in") or []
-            for d in also:
-                assert d != info["domain"], (
-                    f"{pn}: also_in 里出现了与主域相同的域 {d}（去重失效）")
+        cd = r["data"]["modules"][0]["clock_domains"]
+        also = cd["shared_in"].get("also_in") or []
+        assert also, (
+            f"shared_in 被两个时钟域采样，应记入 also_in 作为 CDC 线索: {cd['shared_in']}")
+        assert cd["shared_in"]["domain"] not in also, (
+            f"also_in 不能包含主域本身: {cd['shared_in']}")
+
+        # (b) 同域多块引用：presetn 在两个 pclk 块里出现 -> **不记** also_in
+        f2 = Path(td) / "two_domain.sv"
+        f2.write_text(_TWO_DOMAIN, encoding="utf-8")
+        r2 = call_tool("extract_interfaces", {"rtl_file": str(f2)})
+        cd2 = r2["data"]["modules"][0]["clock_domains"]
+        for pn, info in cd2.items():
+            same = [d for d in (info.get("also_in") or [])
+                    if d == info["domain"]]
+            assert not same, (
+                f"{pn}: also_in 记了与主域相同的域 {same}（同域多块不是跨域线索，"
+                f"会让调用方白查一条不存在的 CDC 路径）: {info}")
 
 
 def main() -> int:
@@ -309,8 +336,8 @@ def main() -> int:
     test_gated_by_exposes_control_dependency()
     print("== test_unknown_domain_is_explicit_not_guessed ==")
     test_unknown_domain_is_explicit_not_guessed()
-    print("== test_cross_block_reference_is_recorded ==")
-    test_cross_block_reference_is_recorded()
+    print("== test_cross_block_reference_records_only_real_crossings ==")
+    test_cross_block_reference_records_only_real_crossings()
     print("ALL test_param_and_domain.py TESTS PASSED")
     return 0
 
