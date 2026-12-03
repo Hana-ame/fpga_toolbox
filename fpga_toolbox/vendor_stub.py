@@ -169,16 +169,6 @@ def _strip_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
-def _signal_width(name: str, widths: Dict[str, int]) -> Optional[int]:
-    """查某个信号名的位宽（支持 `bus[3:0]` 与 `bus` 两种写法）。"""
-    base = name.strip()
-    # 位选/部分选择：`bus[3:0]` / `bus[0]` —— 取基础名再查
-    m = re.match(r"^([A-Za-z_][A-Za-z0-9_$]*)", base)
-    if m:
-        base = m.group(1)
-    return widths.get(base)
-
-
 def _parse_params(params_src: str) -> List[str]:
     """从 `#(.A(1), .B(2))` 里取出参数名列表（不解析值）。"""
     if not params_src:
