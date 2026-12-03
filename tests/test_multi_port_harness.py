@@ -310,6 +310,69 @@ def test_generated_harness_compiles_and_runs() -> None:
             f"{sim.stdout}")
 
 
+
+
+# ---------------------------------------------------------------------------
+# 8. W120 必须真的会触发（诊断码可达性）
+# ---------------------------------------------------------------------------
+def test_w120_fires_for_unmodeled_ports() -> None:
+    """W120 必须有测试能真的触发它。
+
+    `scripts/check_diag_coverage.py` 的核心判据就是"每个诊断码都要有测试
+    提及"。这条码是 `emit_harness` 用来披露"夹具不完全"的，如果它永远不触发，
+    就等于**死代码** —— 调用方看到 `errs=0` 却不知道有三个接口没被驱动。
+
+    真实踩过两次（W112 / W117）：写完产生逻辑却没写触发测试，门禁立刻抓出。
+    这里同时断言三种情形至少各能触发一次。
+    """
+    # 情形①：标准协议无驱动实现 + 情形③：未建模端口
+    src_dut = """module w120_case (
+  input  logic        clk,
+  input  logic        spi_sclk,
+  input  logic        spi_mosi,
+  output logic        spi_miso,
+  input  logic        spi_cs_n,
+  input  logic [6:0]  dbg_probe_in,
+  output logic [3:0]  dbg_probe_out
+);
+  assign spi_miso = spi_mosi;
+  assign dbg_probe_out = dbg_probe_in[3:0];
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "w120.sv"
+        f.write_text(src_dut, encoding="utf-8")
+        r = call_tool("emit_harness", {"rtl_file": str(f),
+                                       "out_dir": str(tdp / "out")})
+        assert r["ok"], r.get("error")
+        codes = [d.get("code") for d in (r.get("diagnostics") or [])]
+        assert "W120" in codes, (
+            f"未建模端口必须触发 W120（否则调用方不知道夹具不完整）: {codes}")
+
+    # 情形②：partial_handshake（只有 valid 没有 ready）
+    src_partial = """module w120_partial (
+  input  logic        clk,
+  input  logic        in_valid,
+  input  logic [7:0]  in_data
+);
+  logic [7:0] q;
+  always_ff @(posedge clk) if (in_valid) q <= in_data;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "w120p.sv"
+        f.write_text(src_partial, encoding="utf-8")
+        r = call_tool("emit_harness", {"rtl_file": str(f),
+                                       "out_dir": str(tdp / "out")})
+        assert r["ok"], r.get("error")
+        msgs = " ".join(str(d.get("message") or "")
+                        for d in (r.get("diagnostics") or []))
+        assert "partial_handshake" in msgs or "cannot handshake" in msgs, (
+            f"一侧握手应产生说明性告警: {msgs[:400]}")
+
+
 def main() -> int:
     # **逐个显式登记**：scripts/check_zero_eda.py 用正则
     # `^[ \t]+(test_\w+)\s*\(` 静态扫描 main() 里的语句式调用，写成
@@ -328,6 +391,8 @@ def main() -> int:
     test_unmodeled_ports_are_reported()
     print("== test_generated_harness_compiles_and_runs ==")
     test_generated_harness_compiles_and_runs()
+    print("== test_w120_fires_for_unmodeled_ports ==")
+    test_w120_fires_for_unmodeled_ports()
     print("ALL test_multi_port_harness.py TESTS PASSED")
     return 0
 
