@@ -33,6 +33,7 @@ from .sim_runner import tool_run_sim
 from .suggest_mutations import tool_suggest_mutations
 from .tb_emitter import tool_emit_testbench, tool_validate_contract
 from .tb_linter import tool_lint_tb
+from .emitters.multi_port import tool_emit_harness
 from .trace_replay import tool_trace_replay
 from .visual_renderer import tool_render_visual_report
 from .waveform_diag import tool_diagnose_waveform
@@ -111,6 +112,22 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "include_deps": {"type": "boolean", "description": "Auto-resolve the dependency closure via resolve_deps so the generated run script compiles submodules/packages (default true). Set false if you know the DUT is a single file and want to skip the scan."},
             },
             "required": ["out_dir"],
+            "additionalProperties": False
+            },
+    },
+    "emit_harness": {
+        "fn": tool_emit_harness,
+        "description": "Emit a COMPOSABLE multi-port harness: connects EVERY DUT port (zero dangling) and drives each interface with structural stimulus, so a segment with multiple simultaneous interfaces (e.g. APB config + 2x AXI-Stream in + custom out) can actually be exercised. emit_testbench emits ONE protocol template per call and leaves the rest dangling (W056); this tool does not enumerate protocol combinations at all - it mechanically binds each interface. Also keeps all clock domains toggling at different rates. NOT a functional testbench: it verifies liveness/connectivity, not data transformation correctness (use a golden model on top). Reports `verifies` / `does_not_verify` explicitly so a PASS is not misread.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rtl_file": {"type": "string", "description": "DUT RTL file. Its interfaces are detected via extract_interfaces (standard buses plus generic valid/ready, memory, control ports)."},
+                "out_dir": {"type": "string", "description": "Output directory for the generated harness SV and run script."},
+                "module_name": {"type": "string", "description": "Optional module to target when the file defines several."},
+                "backend": {"type": "string", "enum": ["iverilog", "verilator"], "description": "Simulation backend for the emitted run script (default iverilog, which needs only the open-source Icarus toolchain)."},
+                "filelist": {"type": "string", "description": "Optional project filelist (.f/.lst) supplying macros/include order and the compile file set, so submodules and packages compile."},
+            },
+            "required": ["rtl_file", "out_dir"],
             "additionalProperties": False
             },
     },

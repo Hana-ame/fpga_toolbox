@@ -123,6 +123,7 @@ blockquote ul { margin:8px 0; }
     <a class="lv4" href="#resolve_deps-依赖闭包">resolve_deps — 依赖闭包</a>
     <a class="lv4" href="#copy_sandbox-隔离沙箱">copy_sandbox — 隔离沙箱</a>
     <a class="lv3" href="#32-接口与契约46">3.2 接口与契约（4–6）</a>
+    <a class="lv4" href="#emit_harness-可组合多端口-harness">emit_harness — 可组合多端口 harness</a>
     <a class="lv4" href="#extract_interfaces-多协议接口识别">extract_interfaces — 多协议接口识别</a>
     <a class="lv4" href="#extract_interfaces-多协议接口识别续">extract_interfaces — 多协议接口识别（续）</a>
     <a class="lv5" href="#标准接口-绑定层canonical_iface">标准接口 + 绑定层（canonical_iface）</a>
@@ -160,7 +161,7 @@ blockquote ul { margin:8px 0; }
 <div class="kicker">功能手册</div>
 <h1>fpga_toolbox 功能手册</h1>
 <p class="deck">13 个原子工具、统一信封、47 个诊断码 —— 面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱</p>
-<p>面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。30 个原子工具，统一信封、 统一错误码、可直接从 MCP / CLI / Python 三处调用。</p>
+<p>面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。31 个原子工具，统一信封、 统一错误码、可直接从 MCP / CLI / Python 三处调用。</p>
 <hr>
 <h2 id="1-它解决什么问题">1. 它解决什么问题</h2>
 <p>FPGA 验证里最常见的失败不是"断言失败"，而是<strong>看起来通过了</strong>：</p>
@@ -177,7 +178,7 @@ blockquote ul { margin:8px 0; }
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
-                    │  30 个原子工具（纯函数）      │
+                    │  31 个原子工具（纯函数）      │
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
@@ -185,7 +186,7 @@ blockquote ul { margin:8px 0; }
                     │  {ok, tool, data,           │
                     │   diagnostics, error}       │
                     └─────────────────────────────┘</code></pre></div>
-<p><strong>统一信封</strong>意味着调用方只需写一次错误处理，30 个工具全部适用：</p>
+<p><strong>统一信封</strong>意味着调用方只需写一次错误处理，31 个工具全部适用：</p>
 <div class="code-block"><div class="code-lang">python</div><pre><code>r = call_tool("index_repo", {"project_root": "."})
 if not r["ok"]:
     print(r["error"])                       # 人类可读的一句话
@@ -272,6 +273,17 @@ if not r["ok"]:
 <p>最后一条是实测发现的：<code>rtl/link.sv -&gt; /outside/creds.txt</code> 这样的符号链接 曾能把项目外文件内容搬进沙箱。项目<strong>内部</strong>的符号链接（解析后仍在根内）正常放行。</p>
 <hr>
 <h3 id="32-接口与契约46">3.2 接口与契约（4–6）</h3>
+<h4 id="emit_harness-可组合多端口-harness"><code>emit_harness</code> — 可组合多端口 harness</h4>
+<p><code>emit_testbench</code> 按<strong>单一协议</strong>挑一个整体 SV 模板。多接口 DUT 只能覆盖一个 （其余端口悬空 + <code>W056</code>）。但真实分段模块往往<strong>多口并存</strong>：</p>
+<div class="code-block"><div class="code-lang">text</div><pre><code>APB 配寄存器 + 2 路 AXI-Stream 输入 + 1 路自定义输出</code></pre></div>
+<p>靠穷举协议两两组合的静态模板永远覆盖不完。<code>emit_harness</code> 换了个思路： <strong>不看协议组合</strong>，机械地为<strong>每个</strong>接口挂对应驱动，并给出硬保证：</p>
+<ul><li><strong>零悬空</strong> —— 每个 DUT 端口都被连接（生成后自检，若有悬空则拒绝输出）；</li><li><strong>所有时钟域都翻转</strong>，且频率各不相同（同频会让跨域握手退化）；</li><li><strong>DUT 输出只读不驱动</strong>（否则 multi-driver 冲突，实测会编译失败）；</li><li>未建模端口如实列进 <code>unmodeled_ports</code>（tie 到非活跃值 + 观察输出）。</li></ul>
+<div class="code-block"><div class="code-lang">shell</div><pre><code>python3 -m fpga_toolbox emit_harness --rtl-file combo_top.sv --out-dir /tmp/h
+bash /tmp/h/run_combo_top_harness.sh
+# HARNESS_STREAM_VALID out_valid=1 data=2000
+# HARNESS_DONE module=combo_top checks=1 errs=0</code></pre></div>
+<p>驱动是<strong>结构化最小激励</strong>（不验证功能）：valid/ready 按握手推拍、存储口写读 几个地址、控制口脉冲 <code>start</code> 等 <code>done</code>（有超时保护）、标准总线只做握手合规。 所有接口的驱动<strong>并发执行</strong>（<code>fork/join</code>）——顺序驱动会让消费者采样时生产者 已收工，看到"数据正确但 valid=0"，极易误读成 DUT 没实现。</p>
+<p>返回体显式区分 <code>verifies</code> 与 <code>does_not_verify</code>：本工具保证连通性与 liveness， <strong>不</strong>验证数据变换正确性（需要上层 golden model）。这一节必须看，否则 <code>errs=0</code> 会被误读成功能正确。</p>
 <h4 id="extract_interfaces-多协议接口识别"><code>extract_interfaces</code> — 多协议接口识别</h4>
 <p>除了 14 类<strong>标准</strong>总线，返回体里还有一节<strong>通用（非标准）接口抽象</strong> （<code>generic_interfaces</code>）。原因很实际：LLM 把大项目切成测试段时，切出来的 边界很少全是标准 AXI/APB/PCIe，更多是自定义 <code>valid</code>/<code>ready</code> 流、SRAM/FIFO 读写口、<code>start</code>/<code>done</code> 控制口 —— 这些原本全部落进 <code>out_of_scope_ports</code> 并 被 tie 成 <code>1'b0</code>，调用方（尤其 LLM）根本无法据此生成激励。</p>
 <p>识别用<strong>结构证据</strong>而不是猜名字：</p>
@@ -568,7 +580,7 @@ python3 -m fpga_toolbox @params.json                  # 从 JSON 文件传参</c
   }
 }</code></pre></div>
 <p>协议能力：</p>
-<div class="table-wrap"><table><thead><tr><th>方法</th><th>说明</th></tr></thead><tbody><tr><td><code>initialize</code></td><td>版本协商：<code>2025-06-18</code> / <code>2025-03-26</code> / <code>2024-11-05</code> / <code>2024-10-07</code>，未知版本回落最新</td></tr><tr><td><code>tools/list</code> / <code>tools/call</code></td><td>30 个工具；响应同时含 <code>content[0].text</code> 与 <strong><code>structuredContent</code></strong></td></tr><tr><td><code>resources/list</code> / <code>resources/read</code></td><td>只读上下文：诊断码速查表、11 类协议规范、工具清单</td></tr><tr><td><code>prompts/list</code> / <code>prompts/get</code></td><td><code>rtl-to-mutation-audit</code> / <code>debug-failing-simulation</code> / <code>analyze-eda-campaign</code></td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>方法</th><th>说明</th></tr></thead><tbody><tr><td><code>initialize</code></td><td>版本协商：<code>2025-06-18</code> / <code>2025-03-26</code> / <code>2024-11-05</code> / <code>2024-10-07</code>，未知版本回落最新</td></tr><tr><td><code>tools/list</code> / <code>tools/call</code></td><td>31 个工具；响应同时含 <code>content[0].text</code> 与 <strong><code>structuredContent</code></strong></td></tr><tr><td><code>resources/list</code> / <code>resources/read</code></td><td>只读上下文：诊断码速查表、11 类协议规范、工具清单</td></tr><tr><td><code>prompts/list</code> / <code>prompts/get</code></td><td><code>rtl-to-mutation-audit</code> / <code>debug-failing-simulation</code> / <code>analyze-eda-campaign</code></td></tr></tbody></table></div>
 <p><code>structuredContent</code> 与 <code>content[0].text</code> 内容<strong>完全一致</strong>：强类型客户端直接读前者 （不用再解析文本里的 JSON），只认文本的客户端读后者。两个出口都填，才不会让其中 一半客户端拿到空结构。</p>
 <p>resources 的内容来自仓库内的<strong>唯一事实源</strong>（<code>docs/FEATURES.md</code> 的诊断码表、 <code>canonical_iface.py</code> 的协议声明），不额外维护副本，因此不会与代码漂移。</p>
 <p>三条硬约定（都是实现时踩过的坑）：</p>

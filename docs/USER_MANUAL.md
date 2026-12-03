@@ -1,6 +1,6 @@
 # `fpga_toolbox` 完整使用说明书、设计原理与实战示例
 
-> 版本：`v0.19.0`（30 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
+> 版本：`v0.19.0`（31 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
 
 ---
 
@@ -56,7 +56,7 @@ python3 -m fpga_toolbox serve-mcp
 ### MCP 服务入口（`serve-mcp`）
 
 `serve-mcp` 在 **stdio** 上提供 MCP（Model Context Protocol，JSON-RPC 2.0）
-服务，让 Agent 客户端直接调用这 30 个原子工具。**零外部依赖** —— 只用标准库，
+服务，让 Agent 客户端直接调用这 31 个原子工具。**零外部依赖** —— 只用标准库，
 不需要安装 `mcp` 包，与「仅 PyYAML」的部署口径一致。
 
 Claude Desktop 配置示例（`claude_desktop_config.json`）：
@@ -92,7 +92,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 
 ---
 
-## 3. 30 个注册原子工具使用说明
+## 3. 31 个注册原子工具使用说明
 
 支持三种调用方式：
 - **统一 CLI**：`python3 -m fpga_toolbox <tool_name> --param value`（object/array 参数支持 `@file.json` 或行内 JSON）

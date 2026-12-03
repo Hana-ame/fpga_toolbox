@@ -2,7 +2,7 @@
 
 将 **`fpga_toolbox`** 的 AI Agent / MCP 控制面与 **`agent/verilog`** 沉淀出的硬件验证与反静默通过护栏融为一体：
 
-- **控制面（零 EDA 强依赖，仅 PyYAML）**：30 个原子工具统一走 `ToolResult(ok / tool / data / diagnostics / error)` 信封，自动导出 MCP JSON Schema 与 CLI 子命令。
+- **控制面（零 EDA 强依赖，仅 PyYAML）**：31 个原子工具统一走 `ToolResult(ok / tool / data / diagnostics / error)` 信封，自动导出 MCP JSON Schema 与 CLI 子命令。
 - **验证与防假通过护栏**：支持 APB 协议分类、SV `interface/modport` 识别与可选 `slang` AST 后端、位域契约校验（兼容 `apb-regfile-spec/v2`）、三套静态反踩坑 Lint（时钟竞争 / AXI 握手 / 静默通过）、参数化变异测试（`try/finally` 强还原 + 残留拦截）、Verilator ≥ 5.040 封装与故障注入自审计。
 - **参考靶场（`examples/axi_apb_ref/`）**：完整保留原 `agent/verilog` 的 AXI4-Lite ↔ APB 串行/并发桥、25 个 Verilator 测试套件、VIP/UVM-lite 与 `regfile_spec.json` 作为跨库集成回归基准。
 
@@ -38,7 +38,7 @@ python3 -m fpga_toolbox list   # 等价的模块入口
 > `pip install` 主要解决「在别的目录 / 别的项目里调用」以及 MCP 客户端配置
 > （客户端要一个稳定的 `command`，不能依赖当前工作目录）。
 
-## 30 个原子工具一览
+## 31 个原子工具一览
 
 | # | 工具 | 职责 |
 |---|---|---|
@@ -152,7 +152,7 @@ WNS/TNS 全为 0，看起来完美。本工具只查**语法合法但语义空�
 ## 作为 MCP 服务接入 Agent 客户端
 
 `serve-mcp` 在 **stdio** 上提供 MCP（JSON-RPC 2.0）服务，让 Claude Desktop / Cursor
-等客户端直接调用这 30 个原子工具。**零外部依赖** —— 只用标准库，不需要装任何
+等客户端直接调用这 31 个原子工具。**零外部依赖** —— 只用标准库，不需要装任何
 MCP SDK，与「仅 PyYAML」的部署口径一致。
 
 ### Claude Desktop
@@ -208,7 +208,7 @@ printf '%s\n' \
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商（支持 2025-06-18 / 2025-03-26 / 2024-11-05 / 2024-10-07，未知版本回落最新） |
-| `tools/list` / `tools/call` | 30 个工具；结果同时给出 `content[0].text` 与 **`structuredContent`**（强类型客户端可直读） |
+| `tools/list` / `tools/call` | 31 个工具；结果同时给出 `content[0].text` 与 **`structuredContent`**（强类型客户端可直读） |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `diagnose_waveform` | **波形诊断工具**：把 VCD 压缩成文本结论 —— 首个 X/Z 传播点（信号+时刻）、握手死锁窗口（VALID 拉高后 READY 从未拉高）、恒定信号；零外部依赖 |
 | `prompts/list` / `prompts/get` | 标准流程：`rtl-to-mutation-audit`、`debug-failing-simulation`、`analyze-eda-campaign` |
@@ -267,7 +267,7 @@ Markdown 是唯一事实源，HTML 由它派生（带侧栏目录 + 页内搜索
 
 | Markdown | HTML | 内容 |
 |---|---|---|
-| [`docs/FEATURES.md`](docs/FEATURES.md) | [`docs/FEATURES.html`](docs/FEATURES.html) | **功能手册**：30 个工具的用途、参数与真实输出，诊断码总表，三种调用方式，边界与已知限制 |
+| [`docs/FEATURES.md`](docs/FEATURES.md) | [`docs/FEATURES.html`](docs/FEATURES.html) | **功能手册**：31 个工具的用途、参数与真实输出，诊断码总表，三种调用方式，边界与已知限制 |
 | [`docs/EXAMPLES.md`](docs/EXAMPLES.md) | [`docs/EXAMPLES.html`](docs/EXAMPLES.html) | **示例集**：10 个可直接运行的端到端示例（契约生成链、多协议 TB、静默通过检测、变异测试、三源日志归一化、PT 网表清理、自审计、沙箱逃逸） |
 
 重新生成 HTML（改了 md 之后必须执行，CI 会校验同步）：

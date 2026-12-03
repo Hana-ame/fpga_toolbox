@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **179** · [可组合多端口 harness：零悬空的中间段夹具底座](changelog/179-composable-multi-port-harness.md)
 - **178** · [实例参数传播 + 端口→时钟域映射](changelog/178-param-propagation-clock-domain.md)
 - **177** · [通用（非标准）接口抽象：valid/ready、存储口、控制/状态口](changelog/177-generic-interface-abstraction.md)
 - **176** · [编译上下文自动推导的两个静默盲区（审计第 1 条）](changelog/176-compile-context-autodetect.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **170** · [厂商原语 / 加密 IP 的端口级黑盒 Stub](changelog/170-vendor-primitive-stub.md)
 - **169** · [生成的 run.sh 编译依赖闭包（多文件 + 宏 + package 顺序）](changelog/169-run-script-dependency-closure.md)
 - **168** · [多时钟/多复位：全部报告 + 不再 tie 死 + emit 明确拒绝](changelog/168-multi-clock-domain-and-tieoff.md)
-- **167** · [真实工程编译上下文：filelist / -D 宏 / -I 顺序 / 同名 header](changelog/167-project-compile-context.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

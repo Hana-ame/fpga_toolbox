@@ -1,6 +1,6 @@
 # fpga_toolbox 功能手册
 
-面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。30 个原子工具，统一信封、
+面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。31 个原子工具，统一信封、
 统一错误码、可直接从 MCP / CLI / Python 三处调用。
 
 ---
@@ -35,7 +35,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
-                    │  30 个原子工具（纯函数）      │
+                    │  31 个原子工具（纯函数）      │
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，30 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，31 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -252,6 +252,39 @@ python3 -m fpga_toolbox copy_sandbox \
 ---
 
 ### 3.2 接口与契约（4–6）
+
+#### `emit_harness` — 可组合多端口 harness
+
+`emit_testbench` 按**单一协议**挑一个整体 SV 模板。多接口 DUT 只能覆盖一个
+（其余端口悬空 + `W056`）。但真实分段模块往往**多口并存**：
+
+```
+APB 配寄存器 + 2 路 AXI-Stream 输入 + 1 路自定义输出
+```
+
+靠穷举协议两两组合的静态模板永远覆盖不完。`emit_harness` 换了个思路：
+**不看协议组合**，机械地为**每个**接口挂对应驱动，并给出硬保证：
+
+* **零悬空** —— 每个 DUT 端口都被连接（生成后自检，若有悬空则拒绝输出）；
+* **所有时钟域都翻转**，且频率各不相同（同频会让跨域握手退化）；
+* **DUT 输出只读不驱动**（否则 multi-driver 冲突，实测会编译失败）；
+* 未建模端口如实列进 `unmodeled_ports`（tie 到非活跃值 + 观察输出）。
+
+```bash
+python3 -m fpga_toolbox emit_harness --rtl-file combo_top.sv --out-dir /tmp/h
+bash /tmp/h/run_combo_top_harness.sh
+# HARNESS_STREAM_VALID out_valid=1 data=2000
+# HARNESS_DONE module=combo_top checks=1 errs=0
+```
+
+驱动是**结构化最小激励**（不验证功能）：valid/ready 按握手推拍、存储口写读
+几个地址、控制口脉冲 `start` 等 `done`（有超时保护）、标准总线只做握手合规。
+所有接口的驱动**并发执行**（`fork/join`）——顺序驱动会让消费者采样时生产者
+已收工，看到"数据正确但 valid=0"，极易误读成 DUT 没实现。
+
+返回体显式区分 `verifies` 与 `does_not_verify`：本工具保证连通性与 liveness，
+**不**验证数据变换正确性（需要上层 golden model）。这一节必须看，否则
+`errs=0` 会被误读成功能正确。
 
 #### `extract_interfaces` — 多协议接口识别
 
@@ -1042,7 +1075,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 30 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 31 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

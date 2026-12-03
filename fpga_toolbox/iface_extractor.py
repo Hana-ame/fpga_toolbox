@@ -703,6 +703,21 @@ def classify_module(mod: SVModuleAST,
         # 的 clocks/resets 里单独报告）。把"已解释"与"未解释"分开报，
         # LLM 才能区分"我知道怎么驱动"与"这个口我不知道是什么"。
         "unanchored_ports": _unanchored,
+        # **完整端口表**（名字 + 方向 + 位宽 + 位宽表达式）。
+        #
+        # 为什么必须单独给：下游（多端口 harness 生成、LLM 接线、位宽推算）
+        # 需要**全部**端口的位宽，而既有字段都不完整：
+        #   * `out_of_scope_ports` 只含未被协议绑定的端口 —— APB/AXI 绑过的
+        #     端口不在里面，于是生成 harness 时 `paddr` 被当成 1 位；
+        #   * `clock_domains` 只有名字、没有位宽；
+        #   * `interfaces.port_map` 是 canonical->dut_port 映射，也不带位宽。
+        # 用三个不完整来源拼凑是生成错误的温床，所以这里如实给全表。
+        "ports": [
+            {"name": pp.name, "direction": str(pp.direction),
+             "width": int(pp.width),
+             "width_expr": getattr(pp, "width_expr", "") or ""}
+            for pp in mod.ports
+        ],
         # ---- 端口 -> 时钟域映射 ----
         # LLM 做接口分解时，扁平端口列表不足以生成正确激励：它需要在
         # **正确的时钟沿**上驱动、在**正确的域**里采样，还要知道哪些口被
