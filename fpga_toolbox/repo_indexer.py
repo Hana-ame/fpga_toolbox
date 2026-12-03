@@ -288,7 +288,35 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
         # （owner 就是用「_module_body 非空」判定的），但仍保留回退以免空串
         # 让实例化成静默丢失。
         body = _module_body(m.name, sources[fp]) or sources[fp]
-        insts = _find_instantiations(body, known, m.name)
+        # **CST 结果是权威的，必须优先于启发式**。
+        #
+        # 启发式（`_find_instantiations`）在 `ifdef 上是瞎的：它把**所有分支**
+        # 里出现的模块名都算成例化。实测一个 `ifdef USE_FAST_PATH 的设计：
+        #   inc/mode.svh 里 `define USE_FAST_PATH
+        #   top 里 ifdef 分支例化 fast_unit，else 分支例化 slow_unit
+        # 启发式给出 ['fast_unit', 'slow_unit'] —— 而真实设计**只**例化
+        # fast_unit。后果是依赖闭包把 slow_unit 也拖进来：多编译一个无关文件
+        # 还是轻的；若两个分支的模块名在仓库里指向不同实现，闭包会包含**错**
+        # 的那份，或因为 else 分支引用了已被删除的模块而报假 W102。
+        #
+        # 旧实现只在 `cst_targets is None` 时才用 CST（即仅用它找未知模块），
+        # 有 CST 时仍把启发式结果原样写进 instantiated_modules —— 等于白白
+        # 丢掉了 slang 已经算出的正确结论。
+        #
+        # 新口径：
+        #   * CST 可用 -> 直接采用（顺序保留 CST 顺序），只保留仓库内已知的
+        #     名字（未知的进 unresolved_instantiations，两条线不重复）；
+        #   * CST 不可用（无 slang / 解析失败）-> 退回启发式，行为不变。
+        if cst_targets is not None:
+            # `instantiated_modules` 的**契约**是"仓库内已知的例化目标"
+            # （既有测试 test_regression.py::test_unknown_instantiations_reported
+            # 明确断言 `== ["leaf"]`，未知的 vendor_ip 只出现在
+            # unresolved_instantiations）。所以这里必须过滤掉未知名字，
+            # 不能把 CST 的完整列表直接塞进来。
+            insts = [t for t in dict.fromkeys(cst_targets)
+                     if t in known and t not in iface_defined]
+        else:
+            insts = _find_instantiations(body, known, m.name)
         unknown: List[str] = []
         if cst_targets is not None:
             unknown = [
@@ -381,6 +409,15 @@ def tool_index_repo(project_root: str) -> Dict[str, Any]:
         for mod, children in sorted(unresolved.items())
         for child in children
     ]
+    # 一次索引结束就清掉 slang AST 缓存：批量解析期间命中缓存是收益来源，
+    # 跨工具调用复用没有收益且会持有陈旧树（同一进程里文件可能已被改写，
+    # 典型场景是 CI 里连续跑多个用例）。
+    try:
+        from .core.slang_backend import clear_slang_ast_cache as _clear_ast
+        _clear_ast()
+    except Exception:            # noqa: BLE001 - 清缓存失败不该影响索引结果
+        pass
+
     return ok_result("index_repo", {
         "project_root": str(root.resolve()),
         "total_rtl_files": len(rtl_files),

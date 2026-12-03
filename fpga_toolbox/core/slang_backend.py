@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .lexer import SVModuleAST, SVPortAST, eval_int_expr
 
@@ -22,6 +22,12 @@ from .lexer import SVModuleAST, SVPortAST, eval_int_expr
 # 同一批上级目录；实测这部分占 index_repo 总耗时的 30%。glob 是只读且幂等的，
 # 在单次工具调用内缓存安全。
 _GLOB_CACHE: Dict[Tuple[str, str], Tuple[float, List[Path]]] = {}
+
+# 目录条目数缓存：绝对路径 -> (目录 mtime_ns, 条目数)。
+# 见 `_cached_glob` 里的说明：每次 glob 都重扫目录会让大工程索引退化到
+# O(调用次数 × 目录大小)，221 个文件实测 8.6s。按目录 + mtime 绑定缓存后
+# 同一目录只扫一次。
+_ENTRY_COUNT_CACHE: Dict[str, Tuple[int, int]] = {}
 
 
 def _cached_glob(d: Path, pattern: str) -> List[Path]:
@@ -41,10 +47,29 @@ def _cached_glob(d: Path, pattern: str) -> List[Path]:
         # 文件后 mtime 可能不变），会导致缓存命中旧列表、slang 上下文漏掉新
         # package —— 这是真实的静默漏文件，不只是测试不稳定。
         # 加上「目录条目数」作为第二判据：目录里新增/删除文件必然改变它。
-        try:
-            _entries = len(list(d.iterdir()))
-        except OSError:
-            _entries = -1
+        #
+        # **但条目数不能每次都重扫目录**。旧实现每次调用都
+        # `len(list(d.iterdir()))`：221 个文件的项目里 `_cached_glob` 被调
+        # 2652 次，累计 130 万次 iterdir -> index_repo 慢到 8.6s（profile
+        # 实测），而其中绝大部分调用是**同一个目录**的重复扫描。
+        #
+        # 正确做法：按**目录**缓存条目数，并绑定到该目录的 mtime ——
+        # mtime 变了一定重扫；mtime 没变则复用上次数出来的条目数。这样：
+        #   * 目录新增文件（mtime 变）-> 重扫，正确性不变；
+        #   * Windows 上 mtime 不变但文件变了（罕见）-> 条目数也不会变，
+        #     本来就不是这条判据能覆盖的场景（那是 glob 结果陈旧，由
+        #     mtime 判据负责）；
+        #   * 同一目录的 N 次查询只扫 1 次 -> 性能从 O(N*entries) 降到
+        #     O(entries + N)。
+        _ecache = _ENTRY_COUNT_CACHE.get(str(d))
+        if _ecache is not None and _ecache[0] == st.st_mtime_ns:
+            _entries = _ecache[1]
+        else:
+            try:
+                _entries = len(list(d.iterdir()))
+            except OSError:
+                _entries = -1
+            _ENTRY_COUNT_CACHE[str(d)] = (st.st_mtime_ns, _entries)
         stamp = (st.st_mtime_ns, _entries)
     except OSError:
         return sorted(d.glob(pattern))
@@ -54,6 +79,24 @@ def _cached_glob(d: Path, pattern: str) -> List[Path]:
     files = sorted(d.glob(pattern))
     _GLOB_CACHE[key] = (stamp, files)
     return files
+
+
+#: 子目录列表缓存：绝对路径 -> 该目录下的子目录（排序后）。
+#: 见 `_find_slang_context` 里的说明：`index_repo` 对每个文件都会走一遍祖先
+#: 目录的 sibling 扫描，不缓存就是重复列目录。与 `_ENTRY_COUNT_CACHE` 同理，
+#: 随 `clear_slang_ast_cache()` 一起清空。
+_SUBDIRS_CACHE: Dict[str, List[Path]] = {}
+
+
+def _subdirs_cached(d: Path) -> List[Path]:
+    """列出目录的直接子目录（排序后），进程内缓存。"""
+    key = str(d)
+    hit = _SUBDIRS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    subs = sorted(c for c in d.iterdir() if c.is_dir())
+    _SUBDIRS_CACHE[key] = subs
+    return subs
 
 
 def _find_slang_context(
@@ -108,6 +151,53 @@ def _find_slang_context(
         # 只向上走两层，避免在大仓库里扫描过多目录拖慢 slang
         if len(seen_dirs) >= 3:
             break
+
+    # ---- `inc/` 这类**兄弟** include 目录（真实工程的致命盲区）----
+    # 上面的循环只沿"目标文件所在目录 → 逐级父目录"走，而真实工程的布局是
+    #
+    #     proj/
+    #       rtl/top.sv        <- 目标文件
+    #       inc/mode.svh      <- 兄弟目录！不在上面那条路径上
+    #
+    # 于是 `include "mode.svh"` 找不到，`ifdef 分支走错 —— 而 slang 在
+    # 出错时**仍会输出 AST**，所以不报错、只是解析了**另一份设计**。
+    # 实测：`ifdef USE_FAST_PATH 在 inc/mode.svh 里被定义，
+    #   inc_dirs = [rtl/, proj/, /]        -> CST 给出 slow_unit（错）
+    #   加上 -I proj/inc                   -> CST 给出 fast_unit（对）
+    # 这种"静默解析错分支"比编译失败危险得多：例化关系、端口列表全错，
+    # 而所有中间步骤都报成功。
+    #
+    # 做法：对上面走过的每个目录，再看它的**子目录**里是否有 header /
+    # package 定义，有就加成 include 目录。用目录条目缓存，避免大工程里
+    # 每个文件都重扫一遍。
+    _seen_inc = set(inc_dirs)
+    for d in list(seen_dirs):
+        # **必须按目录缓存子目录列表**。`index_repo` 对每个文件都调本函数，
+        # 而 `seen_dirs` 里是所有祖先目录 —— 不缓存就是 O(文件数 × 祖先目录数
+        # × 子目录数) 次 iterdir。实测 examples/（87 模块）加这一步从 22.1s
+        # 涨到 28.7s，其中 6.5s 纯属重复列目录。
+        try:
+            _subs = _subdirs_cached(d)
+        except OSError:
+            continue
+        for sub in _subs:
+            _sn = sub.name.lower()
+            # 只认语义明确的 include 目录名，不盲目把每个子目录都加成 -I：
+            # 上百个无关目录会让 slang 的 header 解析变慢，且可能引入
+            # 同名 header 的**错误优先**（-I 顺序决定胜负）。
+            if _sn not in ("inc", "include", "includes", "hdr", "headers",
+                           "defs", "def", "common", "shared", "pkg", "packages"):
+                continue
+            _sd = str(sub)
+            if _sd in _seen_inc:
+                continue
+            _seen_inc.add(_sd)
+            inc_dirs.append(_sd)
+            # 这些目录里的 package / interface 定义也要作为同批文件
+            for pat in ("*_pkg.sv", "*_if.sv"):
+                for pf in _cached_glob(sub, pat):
+                    if pf != rtl_abs and str(pf) not in extra_files:
+                        extra_files.append(str(pf))
     # 调用方显式指定的同批编译文件（staged_rtl_files）优先级最高：
     # 上面的自动收集只认 `*_pkg.sv` / `*_if.sv` 两种命名，命名不规范的
     # package/interface 定义文件（如 `types.sv`）只能靠调用方显式传入。
@@ -165,8 +255,52 @@ def _requires_tool(*tools: str):
     return lambda fn: setattr(fn, _REQUIRES_TOOL_ATTR, tuple(tools)) or fn
 
 
+#: 进程内 slang AST 缓存：key -> (tree, diags)。
+#:
+#: **为什么必须缓存**：`index_repo` 对同一个文件会解析**两次** ——
+#: 一次 `parse_sv_file()`（拿模块/端口），一次 `slang_instantiation_targets()`
+#: （拿例化关系）。两者各自启动 slang 子进程。实测 221 个文件的中型工程：
+#:   parse_sv_file              -> 2.2s
+#:   slang_instantiation_targets -> 4.2s
+#: 合计 6.4s，其中**至少一半是同一个文件的重复解析**。大工程（上千文件）
+#: 下这是索引不可用的主因。
+#:
+#: key 必须包含**解析上下文**（extra_files/inc_dirs/defines）：同一个文件在
+#: 不同宏下解析出的是不同设计（`ifdef 改变端口列表），复用错的树会给出
+#: 错误结论。上下文用元组拼进去，缺失时退化为不缓存而不是错缓存。
+_SLANG_AST_CACHE: Dict[Tuple[str, Tuple[str, ...], Tuple[str, ...],
+                            Tuple[str, ...]], Tuple[Optional[Any], List[str]]] = {}
+
+#: 进程内 CST 例化目标缓存：绝对路径 -> 结果（None 表示"无法判断"，要缓存
+#: 但**与 [] 严格区分** —— [] 是"确实没有例化"）。
+#:
+#: `slang_instantiation_targets` 走的是 `--cst-json` 这条**独立于**
+#: `_run_slang`（`--ast-json`）的路径，所以 `_SLANG_AST_CACHE` 覆盖不到它。
+#: 而 `index_repo` 对同一文件同时需要 AST（模块/端口）和 CST（例化），
+#: 不缓存就是两倍子进程。实测 221 文件工程里这条占 4.2s。
+_SLANG_CST_CACHE: Dict[str, Optional[List[str]]] = {}
+
+#: 目录级学习：这些目录下 "只编译单文件" 的首次 attempt 已被证明会失败，
+#: 后续同目录文件直接从"带依赖文件"的 attempt 开始，省掉一次必然失败的
+#: 子进程。见 `slang_instantiation_targets` 里的说明。
+_CREATE_ATTEMPT1_SKIP_DIRS: Set[str] = set()
+
+
+def clear_slang_ast_cache() -> None:
+    """清空 AST 缓存。
+
+    调用时机：一次工具调用结束时（`index_repo` / `extract_interfaces` 等），
+    避免跨调用持有陈旧树（同一进程里文件可能已被改写）。批量解析期间命中
+    缓存才是目的，跨调用复用没有收益且带来陈旧风险。
+    """
+    _SLANG_AST_CACHE.clear()
+    _SLANG_CST_CACHE.clear()
+    _CREATE_ATTEMPT1_SKIP_DIRS.clear()
+    _SUBDIRS_CACHE.clear()
+
+
 @_requires_tool("slang")
-def _run_slang(
+def _run_slang_raw(
     slang_bin: str,
     rtl_path: Path,
     extra_files: List[str],
@@ -261,7 +395,46 @@ def _run_slang(
     return None, diags
 
 
-@_requires_tool("slang")
+def _run_slang(
+    slang_bin: str,
+    rtl_path: Path,
+    extra_files: List[str],
+    inc_dirs: List[str],
+    defines: Optional[List[str]] = None,
+) -> Tuple[Optional[Any], List[str]]:
+    """`_run_slang_raw` 的进程内缓存包装。见 `_SLANG_AST_CACHE` 的说明。
+
+    对外仍是 `_run_slang` 这个名字（既有测试断言它显式设置 subprocess
+    编码）。缓存只是加在前面，`_run_slang_raw` 仍是真正跑子进程的那层。
+    """
+    try:
+        key = (
+            str(Path(rtl_path).resolve()),
+            tuple(str(x) for x in (extra_files or [])),
+            tuple(str(x) for x in (inc_dirs or [])),
+            tuple(str(x) for x in (defines or [])),
+        )
+    except Exception:            # noqa: BLE001 - 键构造失败就不缓存，别阻断解析
+        return _run_slang_raw(slang_bin, rtl_path, extra_files, inc_dirs, defines)
+    hit = _SLANG_AST_CACHE.get(key)
+    if hit is not None:
+        # 返回**副本**：调用方可能就地改 diags（历史上有 `diags.extend`），
+        # 直接返回缓存里的 list 会污染后续调用。
+        return hit[0], list(hit[1])
+    tree, diags = _run_slang_raw(
+        slang_bin, rtl_path, extra_files, inc_dirs, defines)
+    _SLANG_AST_CACHE[key] = (tree, list(diags or []))
+    return tree, diags
+
+
+# **这里不该加 `@_requires_tool("slang")`**（由
+# scripts/check_requires_tool.py + test_eda_tools 的双重门禁检出）：
+# 加缓存后本函数体内不再**直接**碰 slang 二进制路径判断 —— 真正决定
+# "有没有 slang"的是 `_run_slang_raw` 里的 `shutil.which`，真正跑子进程的
+# 也是它。给本函数加标记会让它在 zero-EDA 节点被移出 Layer 4 覆盖率分母，
+# 而它内部有大量**纯逻辑**（AST 节点遍历、端口位宽换算、unpacked 维度截断）
+# 完全不需要 slang 就能测 —— 那正是本仓库历史上因标记滥用丢失覆盖的地方。
+# 标记的正确归属是 `_run_slang_raw`（它确实 subprocess.run 并 which）。
 def _parse_with_slang(
     rtl_path: Path,
     slang_bin: str,
@@ -275,7 +448,8 @@ def _parse_with_slang(
     """
     extra_files, inc_dirs, defines = _find_slang_context(
         rtl_path, staged_rtl_files, project_ctx)
-    tree, diags = _run_slang(slang_bin, rtl_path, extra_files, inc_dirs, defines)
+    tree, diags = _run_slang(
+        slang_bin, rtl_path, extra_files, inc_dirs, defines)
     if tree is None:
         return None, diags or ["slang produced no usable AST JSON"]
 
@@ -409,14 +583,40 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
     slang_bin = shutil.which("slang")
     if not slang_bin:
         return None
+    # 进程内缓存：同一文件在一次工具调用里只解析一次。
+    # 注意 None 也要缓存（"无法判断"是稳定结论），但不能和 [] 混。
+    try:
+        _ckey = str(rtl_path.resolve())
+    except OSError:
+        _ckey = ""
+    if _ckey and _ckey in _SLANG_CST_CACHE:
+        _cached = _SLANG_CST_CACHE[_ckey]
+        return list(_cached) if _cached is not None else None
     extra_files, inc_dirs, _defines = _find_slang_context(rtl_path)
     inc_args = [arg for d in inc_dirs for arg in ("-I", d)]
     timescale_args = ["--timescale", "1ns/1ps"]
     rtl_abs = str(rtl_path.resolve())
-    attempts = [
-        [slang_bin, "--cst-json", "-", *inc_args, *timescale_args, rtl_abs],
-        [slang_bin, "--cst-json", "-", *inc_args, *timescale_args, *extra_files, rtl_abs],
-    ]
+    # **attempt 1 在很多项目里是必然失败的一次子进程**：只把目标文件喂给
+    # slang，而它 `import xxx_pkg::*` 时必然报 unknown package。真实项目里
+    # 每个文件都这样重试一次，成本直接翻倍（实测 221 文件工程：442 次 CST
+    # 子进程 = 221×2）。
+    #
+    # 但不能无条件跳过 attempt 1：确实有无依赖的文件，那时 attempt 1 更快更准
+    # （不会被同目录**无关**的 package 干扰）。所以用**目录级学习**：某个目录
+    # 下第一次 attempt 1 失败过，就记住该目录，后续同目录文件直接从 attempt 2
+    # 开始。学习是进程内的，与 CST 缓存同生命周期清空。
+    _dirkey = ""
+    try:
+        _dirkey = str(rtl_path.resolve().parent)
+    except OSError:
+        _dirkey = ""
+    _attempts: List[List[str]] = []
+    if not (_dirkey and _dirkey in _CREATE_ATTEMPT1_SKIP_DIRS):
+        _attempts.append([slang_bin, "--cst-json", "-", *inc_args,
+                          *timescale_args, rtl_abs])
+    _attempts.append([slang_bin, "--cst-json", "-", *inc_args,
+                      *timescale_args, *extra_files, rtl_abs])
+    attempts = _attempts
     for cmd in attempts:
         try:
             proc = subprocess.run(
@@ -428,6 +628,10 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
         raw = proc.stdout or ""
         start = raw.find("{")
         if start < 0:
+            # 没有 JSON = 这次 attempt 失败。若是 attempt 1（单文件），把目录
+            # 记进学习集：同目录后续文件直接走带依赖的 attempt，省一次子进程。
+            if _dirkey and len(cmd) == len(_attempts[0]) and cmd == _attempts[0]:
+                _CREATE_ATTEMPT1_SKIP_DIRS.add(_dirkey)
             continue
         try:
             # `--cst-json -` 在 JSON 之后还会追加解释器汇总文本，整段
@@ -451,6 +655,8 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
                     _walk(v)
 
     _walk(tree)
+    if _ckey:
+        _SLANG_CST_CACHE[_ckey] = list(targets) if targets is not None else None
     return targets
 
 

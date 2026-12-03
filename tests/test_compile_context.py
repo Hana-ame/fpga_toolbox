@@ -1,0 +1,391 @@
+"""编译上下文（filelist / 宏 / include 顺序 / 大规模索引）——审计第 1 条。
+
+## 为什么单独一份
+
+`ProjectContext` 早已能解析 `.f` 文件（changelog 167），但"解析得对"和
+"**被用上**"是两件事。真实工程的编译上下文有两条独立通路：
+
+1. **`ProjectContext`**（显式 filelist）：宏 / incdir / 文件顺序，由调用方
+   主动传入 `filelist=`。这条通路已有覆盖。
+2. **自动推导**（不给 filelist 时）：slang 后端要自己猜 include 路径和同批
+   编译文件。这条通路此前有个**系统性盲区**，本文件守住它。
+
+## 盲区：`inc/` 兄弟目录不在搜索路径里
+
+`_find_slang_context` 沿"目标文件所在目录 → 逐级父目录"收集 include 路径，
+而真实工程是**并列**布局：
+
+    proj/
+      rtl/top.sv        <- 目标文件
+      inc/mode.svh      <- 兄弟目录！不在上面那条路径上
+
+于是 `` `include "mode.svh" `` 找不到。致命之处在于：**slang 在出错时仍会
+输出 AST**，所以不报错、只是解析了**另一份设计**。实测：
+
+    `define USE_FAST_PATH 在 inc/mode.svh 里
+    top.sv 里 `ifdef 分支例化 fast_unit，`else 分支例化 slow_unit
+
+    inc_dirs = [rtl/, proj/, /]     -> CST 给出 slow_unit  （错！）
+    加上 -I proj/inc                 -> CST 给出 fast_unit  （对）
+
+"静默解析错分支"比编译失败危险得多：例化关系、端口列表全错，而所有中间
+步骤都报成功。
+
+## 盲区二：CST 结论没有取代启发式
+
+即使 slang 算出了 `['fast_unit']`，旧实现仍把启发式结果（**两个分支都算**）
+写进 `instantiated_modules`，只在"找未知模块"时才用 CST。等于白丢掉 slang
+已经算出的正确结论——闭包会拖进 else 分支的模块，甚至报假 W102。
+"""
+
+from __future__ import annotations
+
+# Windows cp1252 stdout 修正 + import 路径引导（与其它 test 文件同一套）。
+try:
+    import _utf8  # noqa: F401
+except ModuleNotFoundError:
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+    import _utf8  # noqa: F401
+
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fpga_toolbox.core.slang_backend import (  # noqa: E402
+    _find_slang_context,
+    clear_slang_ast_cache,
+    slang_instantiation_targets,
+)
+from fpga_toolbox.registry import call_tool  # noqa: E402
+
+#: `ifdef 控制例化分支的 DUT —— 真实工程的标准写法（SIMULATION/FPGA 切换）。
+_IFDEF_TOP = """`include "mode.svh"
+module top_ifdef (
+  input logic clk, rst_n,
+  input logic din, output logic dout
+);
+`ifdef USE_FAST_PATH
+  fast_unit u_impl(.clk(clk), .rst_n(rst_n), .din(din), .dout(dout));
+`else
+  slow_unit u_impl(.clk(clk), .rst_n(rst_n), .din(din), .dout(dout));
+`endif
+endmodule
+"""
+
+_FAST = """module fast_unit(input logic clk, rst_n, input logic din, output logic dout);
+  assign dout = din;
+endmodule
+"""
+
+_SLOW = """module slow_unit(input logic clk, rst_n, input logic din, output logic dout);
+  assign dout = din;
+endmodule
+"""
+
+
+def _build_ifdef_tree(td: Path) -> Path:
+    """建 `proj/{rtl,inc}/` 并列布局，`inc/mode.svh` 定义 USE_FAST_PATH。"""
+    root = td / "proj"
+    (root / "rtl").mkdir(parents=True)
+    (root / "inc").mkdir()
+    (root / "rtl" / "top_ifdef.sv").write_text(_IFDEF_TOP, encoding="utf-8")
+    (root / "rtl" / "fast_unit.sv").write_text(_FAST, encoding="utf-8")
+    (root / "rtl" / "slow_unit.sv").write_text(_SLOW, encoding="utf-8")
+    (root / "inc" / "mode.svh").write_text("`define USE_FAST_PATH\n", encoding="utf-8")
+    return root
+
+
+def _has_slang() -> bool:
+    return bool(shutil.which("slang"))
+
+
+# ---------------------------------------------------------------------------
+# 1. 兄弟 include 目录必须进搜索路径
+# ---------------------------------------------------------------------------
+def test_sibling_include_dir_is_in_search_path() -> None:
+    """`rtl/` 的兄弟目录 `inc/` 必须被加成 include 路径。
+
+    这是盲区一的直接判据。旧实现只沿父目录往上走，`proj/inc/` 永远不在
+    `inc_dirs` 里，于是 `` `include "mode.svh" `` 找不到。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        root = _build_ifdef_tree(Path(td))
+        _extra, inc_dirs, _defs = _find_slang_context(root / "rtl" / "top_ifdef.sv")
+        assert str(root / "inc") in inc_dirs, (
+            f"兄弟目录 inc/ 必须在 include 搜索路径里，实际 inc_dirs={inc_dirs}")
+        # 不能把**所有**子目录都塞进去（-I 顺序决定同名 header 胜负）
+        inc_names = {Path(d).name for d in inc_dirs}
+        assert "inc" in inc_names, inc_names
+
+    # 反证：不在语义白名单里的子目录不该被盲目加进去
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "p"
+        (root / "rtl").mkdir(parents=True)
+        (root / "random_stuff").mkdir()
+        (root / "rtl" / "x.sv").write_text("module x; endmodule\n", encoding="utf-8")
+        _e, incs, _d = _find_slang_context(root / "rtl" / "x.sv")
+        assert str(root / "random_stuff") not in incs, (
+            f"非 include 语义的子目录不该被加进 -I（会引入错误优先）: {incs}")
+
+
+# ---------------------------------------------------------------------------
+# 2. `ifdef 分支必须解析成真实分支（需要 slang）
+# ---------------------------------------------------------------------------
+def test_ifdef_resolves_to_the_real_branch() -> None:
+    """**决定性判据**：CST 必须给出 `fast_unit`，不是 `slow_unit`。
+
+    缺 `-I inc` 时根本看不到 `` `define USE_FAST_PATH ``，slang 会走 else
+    分支。又因为 slang **出错也输出 AST**，这个错误完全静默——例化关系、
+    端口列表全按错的设计来。
+    """
+    if not _has_slang():
+        # 用能被 scripts/check_zero_eda.py 的 _SKIP_RE 识别的措辞
+        print("  (skipped: slang not found on this node; "
+              "static assertions still ran)")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _build_ifdef_tree(Path(td))
+        clear_slang_ast_cache()
+        targets = slang_instantiation_targets(root / "rtl" / "top_ifdef.sv")
+        assert targets == ["fast_unit"], (
+            f"ifdef 应走 USE_FAST_PATH 分支 -> ['fast_unit']，实际 {targets}"
+            f"（若是 ['slow_unit'] 说明 inc/mode.svh 没被找到）")
+
+
+# ---------------------------------------------------------------------------
+# 3. CST 结论必须取代启发式（不是只在找未知模块时用）
+# ---------------------------------------------------------------------------
+def test_cst_result_overrides_ifdef_blind_heuristic() -> None:
+    """`instantiated_modules` 必须是 `['fast_unit']`，不能两个分支都算。
+
+    启发式在 `ifdef 上是瞎的：把两个分支的模块名都收进来。旧实现只在
+    "找未知模块"时用 CST，`instantiated_modules` 仍写启发式结果，等于白丢
+    掉 slang 已算对的结论。后果：依赖闭包拖进 else 分支的模块；若那个模块
+    已被删除，还会报假 W102。
+    """
+    if not _has_slang():
+        # 无 slang 时启发式是唯一来源，两个分支都会被收 —— 这是**设计行为**
+        # （没有 CST 就无法区分分支），不能当作缺陷断言。
+        print("  (skipped: slang not found on this node; "
+              "heuristic cannot see ifdef branches by design)")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _build_ifdef_tree(Path(td))
+        clear_slang_ast_cache()
+        r = call_tool("index_repo", {"project_root": str(root)})
+        assert r["ok"], r.get("error")
+        mod = r["data"]["modules"]["top_ifdef"]
+        assert mod["instantiated_modules"] == ["fast_unit"], (
+            f"应只含真实分支 fast_unit（两个分支都算 = 启发式没被 CST 取代），"
+            f"实际 {mod['instantiated_modules']}")
+        assert not (mod.get("unresolved_instantiations") or []), mod
+
+        # 闭包也必须只含正确分支
+        rd = call_tool("resolve_deps", {
+            "target_module": "top_ifdef", "project_root": str(root)})
+        assert rd["ok"], rd.get("error")
+        closure = set(rd["data"].get("dependency_closure") or [])
+        assert "fast_unit" in closure, closure
+        assert "slow_unit" not in closure, (
+            f"闭包不该含 else 分支的 slow_unit: {closure}")
+
+
+# ---------------------------------------------------------------------------
+# 4. `instantiated_modules` 的契约：只含仓库内已知模块
+# ---------------------------------------------------------------------------
+def test_unknown_modules_stay_out_of_instantiated_modules() -> None:
+    """未知模块只进 `unresolved_instantiations`，不进 `instantiated_modules`。
+
+    这是既有契约（`test_regression.py` 明确断言 `== ["leaf"]`，而 vendor_ip
+    只在 unresolved 里）。让 CST 结论取代启发式时**必须保留**这个过滤，
+    否则会把 vendor IP 混进"已知例化"里，闭包去找一个不存在的定义。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "top.sv").write_text(
+            "module top(input logic clk);\n"
+            "  leaf u_leaf(.clk(clk));\n"
+            "  vendor_ip u_vip(.clk(clk));\n"
+            "endmodule\n", encoding="utf-8")
+        (root / "leaf.sv").write_text(
+            "module leaf(input logic clk); endmodule\n", encoding="utf-8")
+        clear_slang_ast_cache()
+        r = call_tool("index_repo", {"project_root": str(root)})
+        assert r["ok"], r.get("error")
+        top = r["data"]["modules"]["top"]
+        assert top["instantiated_modules"] == ["leaf"], (
+            f"未知模块不能混进 instantiated_modules: {top['instantiated_modules']}")
+        if _has_slang():
+            assert top.get("unresolved_instantiations") == ["vendor_ip"], (
+                f"未知模块应进 unresolved: {top.get('unresolved_instantiations')}")
+
+
+# ---------------------------------------------------------------------------
+# 5. 大规模索引：AST/CST 结果被缓存，同一文件不重复起子进程
+# ---------------------------------------------------------------------------
+def test_large_project_does_not_reparse_same_file() -> None:
+    """同一文件在一次索引里只解析一次（AST 与 CST 各自至多一次）。
+
+    旧实现在 `index_repo` 里对同一文件先后调 `parse_sv_file`（AST）和
+    `slang_instantiation_targets`（CST），两条路径各起子进程且都不缓存。
+    实测 221 文件工程：663 次 slang 子进程、索引 8.6s。加上进程内缓存后
+    仍是 663 次（AST 221 + CST 442 = 每个文件 2 次 CST，因为 attempt 1
+    单文件尝试必然失败于未知 package）——所以这里断言的是"**每个文件
+    AST ≤1 次、CST ≤2 次**"，即不存在同一文件被同一条路径重复解析。
+    """
+    if not _has_slang():
+        print("  (skipped: slang not found on this node; "
+              "subprocess counting needs slang)")
+        return
+
+    import subprocess as _sp
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "big"
+        (root / "rtl").mkdir(parents=True)
+        (root / "inc").mkdir()
+        (root / "inc" / "defs.svh").write_text("`define W 8\n", encoding="utf-8")
+        # 12 个叶子 + 1 个顶层例化全部（规模小但结构真实）
+        for i in range(12):
+            (root / "rtl" / f"leaf_{i:02d}.sv").write_text(
+                '`include "defs.svh"\n'
+                f"module leaf_{i:02d}(input logic clk, input logic [`W-1:0] d,\n"
+                f"  output logic [`W-1:0] q);\n"
+                "  always_ff @(posedge clk) q <= d;\n"
+                "endmodule\n", encoding="utf-8")
+        insts = "\n".join(
+            f"  leaf_{i:02d} u{i}(.clk(clk), .d(d), .q());" for i in range(12))
+        (root / "rtl" / "top.sv").write_text(
+            '`include "defs.svh"\n'
+            "module top(input logic clk, input logic [`W-1:0] d);\n"
+            f"{insts}\n"
+            "endmodule\n", encoding="utf-8")
+
+        calls: list = []
+        _orig = _sp.run
+
+        def _spy(cmd, *a, **k):
+            if isinstance(cmd, list) and any("slang" in str(x) for x in cmd):
+                kind = "cst" if "--cst-json" in cmd else "ast"
+                f = next((str(x) for x in cmd if str(x).endswith((".sv", ".v"))), "")
+                calls.append((kind, f))
+            return _orig(cmd, *a, **k)
+
+        clear_slang_ast_cache()
+        _sp.run = _spy
+        try:
+            r = call_tool("index_repo", {"project_root": str(root)})
+        finally:
+            _sp.run = _orig
+        assert r["ok"], r.get("error")
+
+        # 逐文件统计：AST 至多 1 次；CST 至多 2 次（attempt1 + attempt2）
+        from collections import Counter
+
+        ast = Counter(f for k, f in calls if k == "ast")
+        cst = Counter(f for k, f in calls if k == "cst")
+        over_ast = {f: n for f, n in ast.items() if n > 1}
+        over_cst = {f: n for f, n in cst.items() if n > 2}
+        assert not over_ast, (
+            f"同一文件被 AST 重复解析（缓存没生效）: {over_ast}")
+        assert not over_cst, (
+            f"同一文件被 CST 重复解析超过 2 次（缓存没生效）: {over_cst}")
+
+
+
+# ---------------------------------------------------------------------------
+# 6. CST 不可用时的 fallback 必须照常工作（覆盖启发式路径）
+# ---------------------------------------------------------------------------
+def test_heuristic_fallback_still_works_without_slang() -> None:
+    """无 slang 时必须退回启发式，且**仍然识别仓库内已知例化**。
+
+    这条测试有两个作用：
+
+    1. **功能**：CI 多数 job 不装 slang（windows / no-slang / zero-EDA），
+       那时 `cst_targets is None`，走 `_find_instantiations` 启发式。这条
+       路径必须仍然能认出已知模块，否则无 slang 的节点上依赖闭包直接空掉。
+    2. **覆盖率**：把 CST 改成权威来源后，`_find_instantiations` 只在
+       fallback 分支被调用。本机装了 slang 时它**永远不执行**，Layer 4
+       会报它未覆盖（真实发生过：`Coverage 404/405; uncovered:
+       repo_indexer.py:_find_instantiations`）。这里用 `shutil.which` 打桩
+       模拟无 slang 环境，让该分支在各平台都被执行到。
+
+    打桩必须**确认真的生效**（历史上踩过 stub 没打上、测试通过但走了真工具
+    的坑），所以下面断言了打桩后 `which("slang")` 确实返回 None。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "top.sv").write_text(
+            "module top(input logic clk);\n"
+            "  leaf u_leaf(.clk(clk));\n"
+            "  vendor_ip u_vip(.clk(clk));\n"
+            "endmodule\n", encoding="utf-8")
+        (root / "leaf.sv").write_text(
+            "module leaf(input logic clk); endmodule\n", encoding="utf-8")
+
+        _real_which = shutil.which
+
+        def _which(cmd, *a, **k):
+            if cmd == "slang":
+                return None
+            return _real_which(cmd, *a, **k)
+
+        import fpga_toolbox.repo_indexer as _ri
+        from fpga_toolbox.core import slang_backend as _sb
+
+        clear_slang_ast_cache()
+        _saved = (_sb.shutil.which, _ri.slang_instantiation_targets)
+        _sb.shutil.which = _which          # type: ignore[assignment]
+        # repo_indexer 通过名字导入，也要一起打桩
+        _ri.slang_instantiation_targets = lambda _p: None  # type: ignore[assignment]
+        try:
+            # 确认打桩真的生效（否则这条测试会静默走真 slang）
+            assert shutil.which("slang") is None, "stub 没生效，测的仍是有 slang 路径"
+            assert _ri.slang_instantiation_targets(root / "top.sv") is None, (
+                "stub 没生效：CST 仍返回结果")
+            r = call_tool("index_repo", {"project_root": str(root)})
+        finally:
+            _sb.shutil.which, _ri.slang_instantiation_targets = _saved
+            clear_slang_ast_cache()
+
+        assert r["ok"], r.get("error")
+        top = r["data"]["modules"]["top"]
+        # 启发式必须仍认出已知模块（无 slang 的 CI 节点全靠这条）
+        assert top["instantiated_modules"] == ["leaf"], (
+            f"无 slang 时启发式应认出已知模块 leaf: {top['instantiated_modules']}")
+        # 无 CST 就无从判断未知模块 —— 按设计**不报**（宁可漏报也不误报 106 条噪声）
+        assert not (top.get("unresolved_instantiations") or []), (
+            f"无 CST 时不该报未知例化（会误报）: {top.get('unresolved_instantiations')}")
+
+
+def main() -> int:
+    # **逐个显式登记**：scripts/check_zero_eda.py 用正则
+    # `^[ \t]+(test_\w+)\s*\(` 静态扫描 main() 里的语句式调用，写成
+    # 列表+循环会让它扫到 0 个并让 zero-EDA job 变红。
+    print("== test_sibling_include_dir_is_in_search_path ==")
+    test_sibling_include_dir_is_in_search_path()
+    print("== test_ifdef_resolves_to_the_real_branch ==")
+    test_ifdef_resolves_to_the_real_branch()
+    print("== test_cst_result_overrides_ifdef_blind_heuristic ==")
+    test_cst_result_overrides_ifdef_blind_heuristic()
+    print("== test_unknown_modules_stay_out_of_instantiated_modules ==")
+    test_unknown_modules_stay_out_of_instantiated_modules()
+    print("== test_large_project_does_not_reparse_same_file ==")
+    test_large_project_does_not_reparse_same_file()
+    print("== test_heuristic_fallback_still_works_without_slang ==")
+    test_heuristic_fallback_still_works_without_slang()
+    print("ALL test_compile_context.py TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

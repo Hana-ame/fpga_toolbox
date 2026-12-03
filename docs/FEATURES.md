@@ -169,6 +169,26 @@ python3 -m fpga_toolbox resolve_deps --target-module axi_apb_bridge --project-ro
 Verilator 默认 warning-as-error 直接失败），但仍保留在 `all_files` 里供沙箱
 复制。`index_repo` 的 `included_files` 字段列出这些文件。
 
+**编译上下文自动推导（不给 filelist 时）**：slang 后端要自己推导 include
+路径与同批编译文件。这一步有两个真实盲区，都已修复：
+
+- **兄弟 `inc/` 目录**：推导原本只沿「目标文件目录 → 逐级父目录」走，而真实
+  工程是 `proj/{rtl,inc}/` **并列**布局，`inc/` 不在那条路径上。于是
+  `` `include "mode.svh" `` 找不到 —— 而 **slang 出错时仍输出 AST**，所以
+  不报错、只是解析了**另一份设计**（实测 `` `ifdef USE_FAST_PATH `` 的设计被
+  解析成 `else` 分支的模块）。现在会把语义明确的子目录（`inc`/`include`/
+  `hdr`/`defs`/`pkg` 等）加成 `-I`；**不盲目把所有子目录都加**，因为 `-I`
+  顺序决定同名 header 的胜负。
+- **CST 结论优先于启发式**：`instantiated_modules` 曾写启发式结果，而启发式
+  对 `` `ifdef `` 是瞎的（把所有分支的模块名都收进来）。现在 slang CST 可用
+  时直接采用其结论（只保留仓库内已知名字，未知的仍走
+  `unresolved_instantiations`）；CST 不可用才退回启发式。这能让依赖闭包
+  只包含真实分支的模块。
+
+大规模索引侧：AST 与 CST 结果按「文件 + 解析上下文」做进程内缓存
+（同一文件在不同宏下是不同设计，所以上下文必须进 key），目录条目数也按
+mtime 缓存，避免同一个目录被反复重扫。缓存随一次工具调用结束清空。
+
 **工程根自动探测**：调用方通常只给一个 `rtl_file`。真实工程的目录布局是
 `proj/{rtl,inc,pkg}/` 并列，把 DUT 的 `parent`（`rtl/`）当工程根会让索引
 看不到兄弟目录 `inc/`，于是头文件全报 `W101 not found`、
