@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **175** · [真实工程目录布局下的依赖闭包（审计第 2 条）](changelog/175-real-project-layout-closure.md)
 - **174** · [VHDL entity 支持（审计第 3 条：厂商原语 / 加密 IP / VHDL 无法打桩）](changelog/174-vhdl-entity-support.md)
 - **173** · [多时钟域 DUT 的真实 TB 生成（不再拒绝、不再 tie-off）](changelog/173-multi-clock-domain-testbench.md)
 - **172** · [切面录制回放（Trace Replay）](changelog/172-cuttrace-record-replay.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **166** · [模拟器日志变体矩阵：10 个日志的失败被静默丢弃](changelog/166-sim-log-variant-matrix.md)
 - **165** · [约束文件变体矩阵：一个漏报 + 一个误报](changelog/165-constraint-variant-matrix.md)
 - **164** · [RTL 变体库固化 + Yosys 错误消息可操作化](changelog/164-rtl-variant-library-and-actionable-errors.md)
-- **163** · [用 20 个 Verilog 变体探测：CDC 两个静默漏检](changelog/163-verilog-variants-cdc-blindspots.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

@@ -169,6 +169,22 @@ python3 -m fpga_toolbox resolve_deps --target-module axi_apb_bridge --project-ro
 Verilator 默认 warning-as-error 直接失败），但仍保留在 `all_files` 里供沙箱
 复制。`index_repo` 的 `included_files` 字段列出这些文件。
 
+**工程根自动探测**：调用方通常只给一个 `rtl_file`。真实工程的目录布局是
+`proj/{rtl,inc,pkg}/` 并列，把 DUT 的 `parent`（`rtl/`）当工程根会让索引
+看不到兄弟目录 `inc/`，于是头文件全报 `W101 not found`、
+`closure_is_complete` 误报 `False`。`emit_testbench` 会从 RTL 文件逐级向上
+找工程标志（`.git`、`rtl/`+`inc/` 并存、`*.f`/`*.qsf`/`*.xpr`、`Makefile`、
+`CMakeLists.txt`），取最近的标志目录；找不到才回退 RTL 的 `parent`。
+向上探测有 6 级上限——爬到文件系统根会让索引去扫整个磁盘，且混入无关目录
+的同名模块。
+
+**include 搜索路径会进编译脚本**：闭包里挑出 header 文件（`.vh`/`.svh`），
+取它们所在目录加成 `+incdir+`（iverilog 侧转成 `-I`），并把 header 从编译
+文件列表剔除。理由：DUT 里写的是 `` `include "defs.svh" ``（裸 basename，
+真实标准写法），没有搜索路径会报 `Include file defs.svh not found`；而
+header 又不能当编译单元传（`.svh` 里没有 module，iverilog 报
+`No top level modules`）。
+
 **VHDL 文件进闭包**：闭包内某个 Verilog 模块例化了定义在 `.vhd` 里的
 entity 时，那个 `.vhd` 会出现在 `rtl_files` 与 `all_files` 里。只在"闭包
 内确实例化了该 entity"时才加——不能把仓库里所有 VHDL 都塞进去，大工程里

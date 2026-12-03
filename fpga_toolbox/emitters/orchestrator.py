@@ -49,6 +49,66 @@ from .uart import _emit_uart_tb
 from .wishbone import _emit_wishbone_tb
 
 
+def _guess_project_root(rtl_path: Path) -> Path:
+    """从某个 RTL 文件反推**工程根**，而不是直接用它所在目录。
+
+    真实工程的目录布局几乎总是"源码分门别类放"，而不是所有文件同目录：
+
+        proj/                  <- 真正的 project_root
+          rtl/apb_wrap.sv      <- 用户传进来的 rtl_file
+          inc/defs.svh
+          pkg/cfg_pkg.sv
+
+    把 `rtl/apb_wrap.sv` 的 parent（`rtl/`）当 project_root，索引就看不到
+    `inc/` 和 `pkg/`：头文件全报 `W101 not found`，`closure_is_complete`
+    变 False（**误报**），生成的脚本也拿不到 `+incdir+`。实测同一仓库，
+    project_root 给 `proj/` 是 `complete=True`，给 `rtl/` 就 `False`。
+
+    探测策略（保守，按证据强度递减）：
+      1. 从 rtl 文件所在目录**逐级向上**找包含已知工程标志的目录：
+         `.git` / `rtl` 与 `inc` 并存 / `*.f` filelist / `Makefile` /
+         `*.qsf` / `*.xpr` / `CMakeLists.txt`；
+      2. 找到一个就停（**最近的**那个，避免一路爬到 `/`）；
+      3. 什么都没找到就用 `rtl_path.parent`（与旧行为一致，不会更糟）。
+
+    为什么不能简单"爬到最顶"：用户可能把 DUT 放在一个深层子目录里，而
+    上层有好几级无关目录。取最近的标志目录是更可靠的判断。
+    """
+    start = rtl_path.parent.resolve()
+    markers = (".git", "Makefile", "makefile", "CMakeLists.txt")
+
+    def _has_marker(d: Path) -> bool:
+        for _m in markers:
+            if (d / _m).exists():
+                return True
+        # rtl/ 与 inc/（或 include/）并存 = 典型工程根
+        _subs = {c.name.lower() for c in d.iterdir() if c.is_dir()} \
+            if d.is_dir() else set()
+        if any(k in _subs for k in ("rtl", "src", "hdl")) and \
+                any(k in _subs for k in ("inc", "include")):
+            return True
+        # Vivado/Quartus 工程文件、filelist
+        try:
+            for _c in d.iterdir():
+                _sfx = _c.suffix.lower()
+                if _sfx in (".f", ".qsf", ".xpr", ".gise", ".tcl") or \
+                        _c.name.lower().endswith((".qpf", ".qsf", ".xpr")):
+                    return True
+        except OSError:
+            return False
+        return False
+
+    d = start
+    # 最多向上 6 级：足够覆盖 `proj/rtl/sub/dut/`，又不会爬到文件系统根
+    for _ in range(6):
+        if _has_marker(d):
+            return d
+        if d.parent == d:
+            break
+        d = d.parent
+    return start
+
+
 def _clock_half_period_ns(port_name: str) -> float:
     """给多时钟域的**附加**时钟挑一个半周期（ns），让各域频率不同。
 
@@ -696,9 +756,23 @@ def emit_protocol_testbench(
     if include_deps:
         try:
             from ..registry import call_tool as _ct
+            # **project_root 不能想当然地取 `rp.parent`**。真实工程几乎都是
+            # `rtl/` + `inc/` + `pkg/` 并列的布局：
+            #
+            #     proj/
+            #       rtl/apb_wrap.sv      <- DUT
+            #       inc/defs.svh         <- 被 `include
+            #       pkg/cfg_pkg.sv
+            #
+            # DUT 在 `rtl/` 下，而头文件在兄弟目录 `inc/`。把 project_root
+            # 定成 `rtl/`，索引就看不到 `inc/` -> 头文件全部 W101 not found
+            # -> `closure_is_complete=False`（**误报**），生成脚本也缺
+            # `+incdir+`。实测：同一个仓库，project_root 给 proj/ 是
+            # complete=True，给 rtl/ 就变 False 且 all_files 只剩 3 个 .sv。
+            _proj_root = _guess_project_root(rp)
             _dm = _ct("resolve_deps", {
                 "target_module": mod_name,
-                "project_root": str(rp.parent),
+                "project_root": str(_proj_root),
             })
             if _dm.get("ok"):
                 _dd = _dm.get("data") or {}
@@ -708,7 +782,13 @@ def emit_protocol_testbench(
                 # `out_dir/` 下，project_root 通常是它的父目录，于是
                 # `apb_sub.sv` 找不到（`%Error: Cannot find file`）。
                 # 实测：不加绝对化时脚本里出现裸 `apb_sub.sv`。
-                _proot = Path(_dd.get("project_root") or rp.parent)
+                # **project_root 必须与上面传给 resolve_deps 的保持一致**，
+                # 否则相对路径会被拼错。实测踩过：传 project_root=proj/ 得到
+                # 相对路径 `rtl/apb_wrap.sv`，若这里仍用 `rp.parent`（=rtl/）
+                # 去拼，会得到 `proj/rtl/rtl/apb_wrap.sv` —— 三重路径，
+                # 编译报 Cannot find file。必须以 resolve_deps 回显的
+                # project_root 为准（它是相对路径的基准）。
+                _proot = Path(_dd.get("project_root") or _proj_root)
                 for _f in (_dd.get("all_files") or []):
                     _fp = Path(_f)
                     _extra_files.append(str(_fp if _fp.is_absolute()
@@ -726,6 +806,27 @@ def emit_protocol_testbench(
     _seen_f: set = set()
     _extra_files = [f for f in _extra_files
                     if f and f != _self and not (f in _seen_f or _seen_f.add(f))]
+
+    # ---- include 目录（`+incdir+` / `-I`）----
+    # **头文件不能当编译单元传**（`.svh` 里没有 module，iverilog 会说
+    # "No top level modules"），必须通过 include 搜索路径找。真实工程把
+    # 头文件放在 `inc/` 或 `include/` 子目录，而 DUT 里写的是 `` `include
+    # "defs.svh" ``（裸 basename），**编译期找不到** —— 实测：
+    #   /proj/rtl/leaf_mem.sv:2: Include file defs.svh not found
+    # 所以要把这些头文件所在目录加成搜索路径，并从编译文件列表里剔掉
+    # （否则 iverilog 把它们当源码处理）。
+    _inc_dirs: List[str] = []
+    _hdrs_as_files = [f for f in _extra_files
+                      if Path(f).suffix.lower() in (".vh", ".svh", ".h", ".svh")]
+    for _h in _hdrs_as_files:
+        _d = str(Path(_h).parent)
+        if _d not in _inc_dirs:
+            _inc_dirs.append(_d)
+    if _hdrs_as_files:
+        _extra_files = [f for f in _extra_files if f not in _hdrs_as_files]
+    # 调用方显式给的 +incdir+ 也要保留（filelist 里的 -I 已进 _compile_args）
+    if _inc_dirs:
+        _compile_args = list(_compile_args) + [f"+incdir+{d}" for d in _inc_dirs]
 
     # ---- 混合语言：Verilator 不支持 VHDL（真实硬约束）----
     # 依赖闭包里出现 `.vhd` 就说明 DUT 例化了 VHDL 实体（厂商 IP 常见）。
