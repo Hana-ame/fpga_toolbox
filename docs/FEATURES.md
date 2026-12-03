@@ -1,6 +1,6 @@
 # fpga_toolbox 功能手册
 
-面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。29 个原子工具，统一信封、
+面向 AI Agent 与人类工程师的 FPGA/ASIC 验证工具箱。30 个原子工具，统一信封、
 统一错误码、可直接从 MCP / CLI / Python 三处调用。
 
 ---
@@ -35,7 +35,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
-                    │  29 个原子工具（纯函数）      │
+                    │  30 个原子工具（纯函数）      │
                     └──────────────┬──────────────┘
                                    ▼
                     ┌─────────────────────────────┐
@@ -45,7 +45,7 @@ FPGA 验证里最常见的失败不是"断言失败"，而是**看起来通过�
                     └─────────────────────────────┘
 ```
 
-**统一信封**意味着调用方只需写一次错误处理，29 个工具全部适用：
+**统一信封**意味着调用方只需写一次错误处理，30 个工具全部适用：
 
 ```python
 r = call_tool("index_repo", {"project_root": "."})
@@ -724,6 +724,7 @@ python3 -m fpga_toolbox audit_harness
 | `E093` | `detect_cdc`：**多 bit 总线被逐 bit 并行同步**。同一源向量的多个 bit 各自由独立触发器同步到目标域 —— 结构上与安全的两级同步器**完全一样**（`synchronized=True`、`unsynchronized_count=0`，故 `E092` 不会报），但语义不安全：各位在同一目标沿由各自触发器采样，源向量在传输中变化时接收端可能锁到**从未存在过**的中间值（典型：二进制计数器回绕）。静态判定依据是 RTLIL 里的 `WIDTH`/位选：向量整体同步为 `WIDTH N` + `D <向量名>`，逐 bit 同步为多个 `WIDTH 1` + `D <向量名> [i]`。修法：握手 / 异步 FIFO / 格雷码 |
 | `E094` | `detect_cdc`：**异步复位跨时钟域**（复位由另一时钟域的寄存器驱动，却直接作用于本域触发器的 `ARST`/`RST`/`SET` 端）。D 通路可能完全正常，故 `E092`/`E093` 都看不见它。复位撤销相对目标时钟异步 -> 触发器可能在不同拍退出复位并进入亚稳态。修法：在目标域加两级复位同步器 |
 | `W116` | `detect_cdc`：异步复位未经本域同步（多为**直接来自输入端口**的电源/按键复位）。这是标准 `async assert / sync deassert` 写法本身正常，但若该端口实际由**另一时钟域**驱动，撤销就是异步的，必须先同步 |
+| `W117` | `trace_replay`：方向/信号匹配有歧义 —— 同一端口名在捕获范围内匹配到多个层次信号（取了最短路径），或没有匹配到任何 **INPUT** 信号（激励为空，输出单独无法重现场景）。需显式传 `inputs`/`outputs` 或收窄 `scope` |
 | `W118` | `resolve_deps`：`` `include `` 的 header **同名歧义**（如 `ip_a/defs.svh` 与 `ip_b/defs.svh` 同时存在）。闭包无法裁决该带哪一份，**猜一个会让宏值不同**（编译能过但设计行为变了），比缺失更危险。此时 `closure_is_complete=false`，需在 `` `include `` 写完整相对路径或修正 `-I` 顺序 |
 | `E095` | 波形格式无法处理：输入是二进制格式（FST/LXT2/WLF）且**找不到** `fst2vcd` 转换器，或转换器执行失败。设 `FPGA_TOOLBOX_FST2VCD=/path/to/fst2vcd` 可启用透明转换；FST 是 Verilator `--trace-fst` 的推荐格式 |
 | `E082` | `aggregate_seed_medians`：`runs` 为空列表。对 0 个 run 求种子中位数不构成结论，返回 ok=False（避免把「没有运行数据」当成「聚合成功」） |
@@ -860,7 +861,7 @@ Claude Desktop / Cursor 的 `mcpServers` 配置：
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 版本协商：`2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`，未知版本回落最新 |
-| `tools/list` / `tools/call` | 29 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
+| `tools/list` / `tools/call` | 30 个工具；响应同时含 `content[0].text` 与 **`structuredContent`** |
 | `resources/list` / `resources/read` | 只读上下文：诊断码速查表、11 类协议规范、工具清单 |
 | `prompts/list` / `prompts/get` | `rtl-to-mutation-audit` / `debug-failing-simulation` / `analyze-eda-campaign` |
 

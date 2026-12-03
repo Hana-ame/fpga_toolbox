@@ -1,6 +1,6 @@
 # `fpga_toolbox` 完整使用说明书、设计原理与实战示例
 
-> 版本：`v0.19.0`（29 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
+> 版本：`v0.19.0`（30 个注册原子工具 · 12 类总线协议 · 100% 函数测试覆盖率 · Verilator 5.054 + slang 12.2 + cocotb 2.1.0 + Synopsys VCS/DC/PT 自动化）
 
 ---
 
@@ -56,7 +56,7 @@ python3 -m fpga_toolbox serve-mcp
 ### MCP 服务入口（`serve-mcp`）
 
 `serve-mcp` 在 **stdio** 上提供 MCP（Model Context Protocol，JSON-RPC 2.0）
-服务，让 Agent 客户端直接调用这 29 个原子工具。**零外部依赖** —— 只用标准库，
+服务，让 Agent 客户端直接调用这 30 个原子工具。**零外部依赖** —— 只用标准库，
 不需要安装 `mcp` 包，与「仅 PyYAML」的部署口径一致。
 
 Claude Desktop 配置示例（`claude_desktop_config.json`）：
@@ -92,7 +92,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 
 ---
 
-## 3. 29 个注册原子工具使用说明
+## 3. 30 个注册原子工具使用说明
 
 支持三种调用方式：
 - **统一 CLI**：`python3 -m fpga_toolbox <tool_name> --param value`（object/array 参数支持 `@file.json` 或行内 JSON）
@@ -130,6 +130,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 | 27 | `lint_constraints` | `--constraint-path [--rtl-file] [--strict]` | XDC/SDC 时序约束**防静默通过** lint：`create_clock` 指向拼错的端口（`E100`）、`-period` 缺失/非正（`E101`）、引用从未创建的时钟（`E102`）、重复 `create_clock`（`E103`）、`create_generated_clock` 缺 `-source`（`E104`）、`all_clocks` 全放过false path（`W111`）、RTL 时钟端口未被任何约束覆盖（`W114`）。Vivado/DC 对这些只报 warning 并照常出「干净」时序报告，本工具在综合前拦下 |
 | 28 | `parse_quartus_qor` | `[--fit-summary-text\|--fit-summary-path] [--timing-text\|--timing-path] [--min-fmax-mhz] [--require-timing-clean]` | 解析 Intel Quartus Fitter Summary 为 ALM/寄存器/RAM/DSP 资源与 Fmax 门禁。**关键失败面**：Quartus fit 失败时照样写出字段齐全的 summary，故显式查 `Error (N)`/`Fitter failed`（`E106`），且 `require_timing_clean` 下「找不到 Timing requirements met」即判失败。`--min-fmax-mhz` 是 **MHz**（与 Vivado 侧的 GHz 刻意不同名） |
 | 29 | `parse_openlane_qor` | `[--metrics-text\|--metrics-path] [--min-wns-ns] [--require-drc-clean] [--require-timing-clean]` | 解析 OpenLane/OpenROAD `metrics.json` 或 `summary.rpt` 为流片门禁（die/core 面积、利用率、功耗、setup/hold WNS/TNS、DRC、LVS、flow errors）。**关键失败面**：OpenLane 流程失败时也写出完整 metrics，故以 `flow_errors`/`lvs_errors`（`E107`）、`drc_violations`（`E108`）、负 WNS（`E061`）判定，**缺失 DRC 证据不算通过** |
+| 30 | `trace_replay` | `--waveform-path [--scope] [--rtl-file] [--module-name] [--inputs] [--outputs] [--clock] [--out-trace] [--out-driver] [--tb-module] [--clk-port] [--max-time]` | 切面录制回放：从 VCD 按实例路径截取子模块边界信号，导出事务级 trace JSON（`ftb.trace.v1`，每次 posedge 的采样值）+ 生成可编译的 SV 回放驱动。段级回归/变异测试可直接复用全系统仿真的激励，无需重写。方向来源：显式 `inputs`/`outputs` 或 `rtl_file` 端口表；**两者都缺时拒绝而非猜测**（猜错会把激励注入 DUT 输出造成多驱动冲突）。时钟由驱动自行产生，从激励里剔除并在 `clock_signals` 单独报告 |
 
 ---
 

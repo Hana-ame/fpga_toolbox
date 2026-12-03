@@ -209,6 +209,10 @@ jobs:
       - name: SV interface and struct member expansion
         run: python tests/test_sv_iface_expand.py
 
+      # 切面录制回放（分段测试夹具的最后一环）
+      - name: Cut-point trace capture and replay
+        run: python tests/test_trace_replay.py
+
       # 夹具必须被 git 跟踪：本地读磁盘、CI 读 git 跟踪文件，两者不一致会
       # 本地全绿 / CI 全红（changelog/166 真实事故：15 个 .log 夹具被
       # .gitignore 的 `*.log` 整体忽略，一个都没提交）。
@@ -309,6 +313,7 @@ jobs:
           python tests/test_project_context.py
           python tests/test_vendor_stub.py
           python tests/test_sv_iface_expand.py
+          python tests/test_trace_replay.py
           python scripts/check_fixtures_tracked.py
 
       # 零 EDA 下 Layer 3 应自动降级为 compileall，Layer 4 应把「必须 fork

@@ -33,6 +33,7 @@ from .sim_runner import tool_run_sim
 from .suggest_mutations import tool_suggest_mutations
 from .tb_emitter import tool_emit_testbench, tool_validate_contract
 from .tb_linter import tool_lint_tb
+from .trace_replay import tool_trace_replay
 from .visual_renderer import tool_render_visual_report
 from .waveform_diag import tool_diagnose_waveform
 
@@ -436,6 +437,29 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "waveform_path": {"type": "string", "description": "Path to the VCD waveform file."},
                 "signals": {"type": "array", "items": {"type": "string"}, "description": "Optional signal names to focus on (all signals still participate in X detection)."},
                 "max_time": {"type": "integer", "description": "Optional analysis window end in VCD time units (limits how much of a large waveform is scanned)."},
+            },
+            "required": ["waveform_path"],
+            "additionalProperties": False
+            },
+    },
+    "trace_replay": {
+        "fn": tool_trace_replay,
+        "description": "Capture a module-boundary slice from a VCD waveform and export a replayable stimulus trace (.json) plus a generated SV replay driver, so a segment can be re-tested in isolation without rewriting stimulus. Directions come from explicit inputs/outputs or from the RTL port list; if neither is available the tool refuses rather than guessing (driving a DUT output would cause a multiple-driver conflict).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "waveform_path": {"type": "string", "description": "Path to the source VCD (or .vcd.gz) waveform."},
+                "scope": {"type": "string", "description": "Instance-path prefix to capture, e.g. 'tb.u_dut'. Empty captures every signal."},
+                "rtl_file": {"type": "string", "description": "RTL file of the captured module; used to infer port directions when inputs/outputs are not given."},
+                "module_name": {"type": "string", "description": "Module name inside rtl_file to read directions from (default: first module)."},
+                "inputs": {"type": "array", "items": {"type": "string"}, "description": "Explicit input signal names (basename or full name). Overrides RTL inference."},
+                "outputs": {"type": "array", "items": {"type": "string"}, "description": "Explicit output signal names. Overrides RTL inference."},
+                "clock": {"type": "string", "description": "Clock signal name used to derive posedge times (default: busiest 1-bit signal)."},
+                "out_trace": {"type": "string", "description": "Write the captured trace JSON here (schema ftb.trace.v1)."},
+                "out_driver": {"type": "string", "description": "Write a generated SV replay driver here."},
+                "tb_module": {"type": "string", "description": "Module name for the generated replay testbench."},
+                "clk_port": {"type": "string", "description": "Clock port name on the DUT (default: derived from `clock`)."},
+                "max_time": {"type": "integer", "description": "Stop capturing after this VCD time (limits memory on large waveforms)."},
             },
             "required": ["waveform_path"],
             "additionalProperties": False

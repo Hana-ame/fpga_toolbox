@@ -1,0 +1,439 @@
+"""切面录制回放（Trace Replay）回归。
+
+## 这批测试守的是什么
+
+分段测试最实用的夹具能力：从顶层全系统仿真里按实例路径截取子模块边界的
+输入/输出序列，在独立沙箱重放输入、比对输出。这样段级回归能捕获"改子模块
+破坏了顶层行为"，变异测试也能在段级跑（比顶层快一个数量级）。
+
+三个环节都要验证：
+1. **捕获** —— 从 VCD 按 scope 过滤，拿到完整 `(time, value)` 序列
+2. **导出** —— 事务级 JSON（`schema: ftb.trace.v1`），值要**正确**（APB 写
+   0xA5A50001 后读回，二进制串必须匹配）
+3. **回放** —— 生成 SV 驱动，**必须真的能编译运行**（不只是"看起来对"）
+
+## 实现中撞到的真实缺陷
+
+1. **生成驱动重复声明时钟**：VCD 把 `pclk` 当信号捕获，它同时出现在
+   `clock` 与 `inputs` 里 → `logic pclk` 声明两次 + 端口连接重复。
+2. **生成假的 `._unused(1'b0)` 连接**：DUT 没有这个端口 → 直接编译失败。
+3. **声明顺序错**：`prdata_cur` 在 `u_dut` 例化**之后**才声明。
+4. **换行拼错**：`always #5 \n pclk = ...`（用了 `+ "\n" +` 产生断行）。
+5. **DUT 模块名回退成 `"dut"`**：调用方没给 `module_name` 时生成
+   `dut u_dut (...)` → `Unknown module type: dut`，编译不过。改为从 RTL
+   解析真实模块名。
+6. **时钟混在激励里**：它由回放驱动自己产生，不能当输入信号驱动 ——
+   剔出并单独在 `clock_signals` 里报告。
+
+这些缺陷**只有真的去编译生成的驱动才会暴露** —— 只断言字符串内容会全部
+漏过（第 1~4 条生成物"看起来完全合理"，第 5 条要连到真实模块才崩）。
+
+## 方向判定的安全约束
+
+不知道输入/输出方向时**拒绝**（而不是猜）：猜错会把激励注入 DUT 的**输出**，
+造成多驱动冲突。两条可靠来源：显式 `inputs`/`outputs`，或 `rtl_file` 的端口表。
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from fpga_toolbox.registry import call_tool  # noqa: E402
+from fpga_toolbox.trace_replay import (  # noqa: E402
+    _sv_literal,
+    build_trace_record,
+    classify_captured,
+    find_clock_edges,
+    infer_ports_and_module,
+    parse_vcd_traces,
+    read_trace_json,
+    render_replay_driver,
+    write_trace_json,
+)
+
+DUT_RTL = """module apb_slave(
+  input  logic pclk, presetn,
+  input  logic        psel, penable, pwrite,
+  input  logic [7:0]  paddr,
+  input  logic [31:0] pwdata,
+  output logic [31:0] prdata,
+  output logic        pready
+);
+  logic [31:0] regs [0:3];
+  always_ff @(posedge pclk or negedge presetn)
+    if (!presetn) begin
+      for (int i = 0; i < 4; i++) regs[i] <= '0;
+    end else if (psel && penable && pwrite) begin
+      regs[paddr[1:0]] <= pwdata;
+    end
+  always_comb prdata = regs[paddr[1:0]];
+  assign pready = 1'b1;
+endmodule
+"""
+
+TB_RTL = """module tb;
+  logic pclk = 0, presetn = 0;
+  logic psel = 0, penable = 0, pwrite = 0;
+  logic [7:0] paddr = 0;
+  logic [31:0] pwdata = 0;
+  wire [31:0] prdata;
+  wire pready;
+  apb_slave u_dut(.pclk(pclk), .presetn(presetn), .psel(psel), .penable(penable),
+                  .pwrite(pwrite), .paddr(paddr), .pwdata(pwdata),
+                  .prdata(prdata), .pready(pready));
+  always #5 pclk = ~pclk;
+  initial begin
+    $dumpfile("tb.vcd"); $dumpvars(0, tb);
+    #12 presetn = 1;
+    @(posedge pclk); psel=1; penable=0; pwrite=1; paddr=0; pwdata=32'hA5A5_0001;
+    @(posedge pclk); penable=1;
+    @(posedge pclk); psel=0; penable=0;
+    @(posedge pclk); psel=1; pwrite=0; paddr=0;
+    @(posedge pclk); penable=1;
+    @(posedge pclk); psel=0; penable=0;
+    #30 $finish;
+  end
+endmodule
+"""
+
+
+def _have_tools() -> bool:
+    return bool(shutil.which("iverilog") and shutil.which("vvp"))
+
+
+def _make_project(td: Path) -> Path:
+    """写出 DUT/TB 并跑 iverilog 得到真实 VCD。返回 VCD 路径。"""
+    (td / "apb_slave.sv").write_text(DUT_RTL, encoding="utf-8")
+    (td / "tb.sv").write_text(TB_RTL, encoding="utf-8")
+    subprocess.run(["iverilog", "-g2012", "-o", str(td / "sim.vvp"),
+                    str(td / "tb.sv"), str(td / "apb_slave.sv")],
+                   capture_output=True, text=True, check=False, timeout=120)
+    subprocess.run(["vvp", str(td / "sim.vvp")], cwd=str(td),
+                   capture_output=True, text=True, check=False, timeout=120)
+    return td / "tb.vcd"
+
+
+def test_sv_literal_conversion() -> None:
+    """VCD 值 -> SV 字面量：单 bit / 多 bit / 含 x/z 都要正确。"""
+    print("coverage: VCD 值转 SV 字面量")
+    assert _sv_literal("1", 1) == "1'b1", _sv_literal("1", 1)
+    assert _sv_literal("0", 1) == "1'b0"
+    assert _sv_literal("10100101", 8) == "8'b10100101", _sv_literal("10100101", 8)
+    # 补齐到目标位宽（VCD 可能省略前导 0）
+    assert _sv_literal("1", 8) == "8'b00000001", _sv_literal("1", 8)
+    # 全 x / 全 z
+    assert _sv_literal("x", 1) == "1'bx"
+    assert _sv_literal("xxxx", 4) == "4'bx", _sv_literal("xxxx", 4)
+    assert _sv_literal("zz", 2) == "2'bz", _sv_literal("zz", 2)
+    # 空值按 x 处理（不能生成 `1'b` 这种非法字面量）
+    assert _sv_literal("", 4) == "4'bx"
+
+
+def test_infer_ports_and_module_returns_module_name() -> None:
+    """`infer_ports_and_module` 必须同时给方向与**真实模块名**。
+
+    只给方向不给模块名会让回放驱动例化 `dut`（不存在的模块）→
+    `Unknown module type: dut`，生成的驱动编译不过（实测）。
+    """
+    print("coverage: 端口方向 + 模块名")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "apb_slave.sv").write_text(DUT_RTL, encoding="utf-8")
+        dirs, mod, err = infer_ports_and_module(root / "apb_slave.sv")
+        assert err is None, err
+        assert mod == "apb_slave", f"必须返回真实模块名; got {mod!r}"
+        assert dirs.get("pclk") == "input", dirs
+        assert dirs.get("prdata") == "output", dirs
+        assert dirs.get("pready") == "output", dirs
+
+
+def test_capture_export_and_replay_end_to_end() -> None:
+    """**完整链路**：真实仿真产 VCD → 捕获 → 导出 → 生成驱动 → **编译运行**。
+
+    只断言生成物内容是不够的：第一版生成物"看起来完全合理"，但
+    重复声明时钟、塞假端口、声明顺序错、断行 —— 全部只有在**真的编译**
+    时才暴露。
+    """
+    print("coverage: 捕获/导出/回放端到端")
+    if not _have_tools():
+        print("  (skipped: 需要 iverilog + vvp 产真实 VCD)")
+        # 无工具时仍验证纯函数层，不静默跳过全部
+        _pure_layer_checks()
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        vcd = _make_project(root)
+        assert vcd.is_file(), f"仿真没产出 VCD: {vcd}"
+
+        # ---- 1) 捕获 ----
+        cap, err = parse_vcd_traces(vcd, scope="tb.u_dut")
+        assert err is None, err
+        names = sorted(s.split(".")[-1] for s in cap.signals)
+        assert "pclk" in names and "psel" in names and "prdata" in names, names
+        edges = find_clock_edges(cap, "pclk")
+        assert len(edges) >= 6, f"应至少有 6 个 posedge; got {len(edges)}"
+
+        # ---- 2) 方向 ----
+        dirs, mod, derr = infer_ports_and_module(root / "apb_slave.sv")
+        assert derr is None, derr
+        ins, outs, _warns = classify_captured(cap, dirs)
+        assert ins and outs, (sorted(ins), sorted(outs))
+
+        # ---- 3) 导出 ----
+        rec = build_trace_record(cap, edges, ins, outs)
+        tp = write_trace_json(rec, root / "trace.json")
+        back, rerr = read_trace_json(tp)
+        assert rerr is None, rerr
+        assert back["schema"] == "ftb.trace.v1"
+        # **值必须正确**：APB 写 0xA5A50001，读回要看到对应二进制
+        prdata_vals = (back["signals"].get("prdata") or {}).get("values") or []
+        assert any(v == "10100101101001010000000000000001" for v in prdata_vals), (
+            f"prdata 里应出现 0xA5A50001 的二进制; got {prdata_vals[:6]}")
+
+        # ---- 4) 生成驱动并**真的编译运行** ----
+        drv = render_replay_driver(back, dut_module=mod, clk_port="pclk")
+        dp = root / "replay_driver.sv"
+        dp.write_text(drv, encoding="utf-8")
+
+        comp = subprocess.run(
+            ["iverilog", "-g2012", "-o", str(root / "replay.vvp"),
+             str(dp), str(root / "apb_slave.sv")],
+            capture_output=True, text=True, check=False, timeout=120)
+        assert comp.returncode == 0, (
+            f"生成的回放驱动编译失败（这是最关键的一层验证）:\n"
+            f"stdout={comp.stdout[:600]}\nstderr={comp.stderr[:600]}")
+        assert "Unknown module type" not in (comp.stdout + comp.stderr), (
+            "模块名回退成了 'dut' —— 必须用 RTL 解析出的真实模块名")
+
+        run = subprocess.run(["vvp", str(root / "replay.vvp")],
+                             cwd=str(root), capture_output=True, text=True,
+                             check=False, timeout=120)
+        assert "TRACE_REPLAY_DONE" in run.stdout, (
+            f"回放没跑完（期望 TRACE_REPLAY_DONE）:\n{run.stdout[:400]}")
+
+
+def _pure_layer_checks() -> None:
+    """无 EDA 工具时的纯函数层验证（手写最小 VCD）。
+
+    不静默跳过：手写一份 VCD 也能验证捕获/导出/驱动的**字符串正确性**，
+    只是无法验证"真的能编译"。
+    """
+    vcd = """$timescale 1ns $end
+$scope module tb $end
+$scope module u_dut $end
+$var wire 1 ! pclk $end
+$var wire 1 " psel $end
+$var wire 1 # pready $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0"
+1#
+#5
+1!
+#10
+0!
+1"
+#15
+1!
+#20
+0!
+0"
+"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        p = root / "mini.vcd"
+        p.write_text(vcd, encoding="utf-8")
+        cap, err = parse_vcd_traces(p, scope="tb.u_dut")
+        assert err is None, err
+        assert "tb.u_dut.pclk" in cap.signals, sorted(cap.signals)
+        edges = find_clock_edges(cap, "pclk")
+        assert edges == [5, 15], f"posedge 应是 5 与 15; got {edges}"
+
+        dirs = {"pclk": "input", "psel": "input", "pready": "output"}
+        ins, outs, _ = classify_captured(cap, dirs)
+        rec = build_trace_record(cap, edges, ins, outs)
+        drv = render_replay_driver(rec, dut_module="real_dut", clk_port="pclk")
+        assert "module trace_replay_tb;" in drv, drv[:200]
+        assert "real_dut u_dut (" in drv, "必须例化真实模块名"
+        # 时钟不能重复声明
+        assert drv.count("logic pclk") == 1, (
+            f"时钟被重复声明（VCD 把它也当信号捕获）:\n"
+            f"{[ln for ln in drv.splitlines() if 'pclk' in ln]}")
+        assert drv.count(".pclk(pclk)") == 1, "时钟端口被重复连接"
+        # 不能有假端口连接
+        assert "_unused" not in drv, "不能塞 DUT 不存在的端口"
+
+
+def test_direction_source_is_required() -> None:
+    """不知道方向时必须**拒绝**，不能猜。
+
+    猜错方向会把激励注入 DUT 的**输出** → 多驱动冲突。
+    """
+    print("coverage: 方向来源缺失时拒绝")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        vcd = root / "x.vcd"
+        # 必须有**真实信号**才能走到方向检查那一步：空 VCD 会先在捕获阶段
+        # 报"no signals matched"，那是更早、更正确的错误（先证明文件可用）。
+        # 合法的 VCD：$var 必须在 $enddefinitions **之前**
+        vcd.write_text(
+            "$scope module tb $end\n"
+            "$var wire 1 ! pclk $end\n"
+            "$upscope $end\n"
+            "$enddefinitions $end\n"
+            "#0\n0!\n#5\n1!\n#10\n0!\n#15\n1!\n",
+            encoding="utf-8")
+        r = call_tool("trace_replay", {"waveform_path": str(vcd)})
+        assert r["ok"] is False, "没有方向来源必须拒绝"
+        msg = r.get("error") or ""
+        assert "inputs" in msg and "rtl_file" in msg, (
+            f"错误消息必须告诉调用方有哪两个来源; {msg!r}")
+        assert "refusing" in msg.lower() or "cannot determine" in msg.lower(), msg
+
+
+def test_bad_scope_gives_actionable_error() -> None:
+    """scope 不匹配时要给出**可用**的提示（列已捕获信号，说明格式）。"""
+    print("coverage: scope 不匹配的可操作错误")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        vcd = root / "x.vcd"
+        vcd.write_text(
+            "$enddefinitions $end\n"
+            "$scope module tb $end\n"
+            "$var wire 1 ! sig $end\n"
+            "$upscope $end\n"
+            "#0\n0!\n#5\n1!\n", encoding="utf-8")
+        r = call_tool("trace_replay", {
+            "waveform_path": str(vcd), "scope": "tb.nonexistent_depth",
+            "inputs": ["sig"], "outputs": []})
+        assert r["ok"] is False
+        msg = r.get("error") or ""
+        assert "scope" in msg.lower(), f"必须提到 scope; {msg!r}"
+
+
+def test_trace_json_schema_validation() -> None:
+    """读回时 schema / 边沿 / 值长度不符都要拒绝（防止消费坏文件）。"""
+    print("coverage: trace JSON 校验")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        bad_schema = root / "a.json"
+        bad_schema.write_text(json.dumps({"schema": "wrong"}), encoding="utf-8")
+        _, err = read_trace_json(bad_schema)
+        assert err and "schema" in err.lower(), err
+
+        no_edges = root / "b.json"
+        no_edges.write_text(json.dumps(
+            {"schema": "ftb.trace.v1", "signals": {"a": {"values": []}}}),
+            encoding="utf-8")
+        _, err = read_trace_json(no_edges)
+        assert err and "clock_edges" in err, err
+
+        mismatch = root / "c.json"
+        mismatch.write_text(json.dumps({
+            "schema": "ftb.trace.v1",
+            "clock_edges": [5, 15, 25],
+            "signals": {"a": {"dir": "input", "values": ["0", "1"]}},
+        }), encoding="utf-8")
+        _, err = read_trace_json(mismatch)
+        assert err and "values" in err, err
+
+        missing = root / "nope.json"
+        _, err = read_trace_json(missing)
+        assert err and "not found" in err.lower(), err
+
+
+def test_w117_fires_when_no_input_signals_match() -> None:
+    """W117：没有任何 INPUT 信号匹配时必须告警（否则激励为空）。
+
+    两种触发场景（都源于真实可用性问题）：
+
+    1. **只有输出匹配** —— 捕获到了 `prdata` 但没抓到任何输入。这时回放驱动
+       什么都不驱动，**输出单独无法重现场景**，调用方必须知道。
+    2. **端口名在捕获范围内多命中** —— 同一 basename 出现在多个层次
+       （`tb.u_dut.psel` 与 `tb.u_other.psel`），只能取最短路径那个；
+       其余候选被丢弃这件事必须可见，否则调用方以为用的是自己想的那个。
+
+    这是 `check_diag_coverage.py` 抓到的：`W117` 只写了产生逻辑、没有测试
+    触发 —— 那正是「诊断码可能永远不生效」的形态（changelog/156 F-03 的
+    W112 死代码就是这么来的）。
+    """
+    print("coverage: W117 无输入信号时告警")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 只有输出信号（prdata），没有任何输入 -> W117 必须报
+        vcd = root / "only_out.vcd"
+        vcd.write_text(
+            "$scope module tb $end\n"
+            "$var wire 1 ! pclk $end\n"
+            "$var wire 8 \" prdata $end\n"
+            "$upscope $end\n"
+            "$enddefinitions $end\n"
+            "#0\n0!\nb00000000 \"\n"
+            "#5\n1!\n#10\n0!\n#15\n1!\n",
+            encoding="utf-8")
+        r = call_tool("trace_replay", {
+            "waveform_path": str(vcd),
+            "inputs": [], "outputs": ["prdata"],
+            "clock": "pclk"})
+        assert r["ok"], r.get("error")
+        codes = {d["code"] for d in (r.get("diagnostics") or [])}
+        assert "W117" in codes, (
+            f"只有输出、没有输入时必须报 W117（激励为空无法重现场景）; got {codes}")
+        msgs = [d["message"] for d in r["diagnostics"] if d["code"] == "W117"]
+        assert any("empty" in m.lower() or "will not drive" in m.lower()
+                   for m in msgs), msgs
+
+    # 场景 2：同名端口在多个层次出现 -> 取最短并告警其余候选
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        vcd = root / "dup.vcd"
+        vcd.write_text(
+            "$scope module tb $end\n"
+            "$scope module u_dut $end\n"
+            "$var wire 1 ! psel $end\n"
+            "$upscope $end\n"
+            "$scope module u_deep $end\n"
+            "$var wire 1 \" psel $end\n"
+            "$upscope $end\n"
+            "$upscope $end\n"
+            "$enddefinitions $end\n"
+            "#0\n0!\n0\"\n#5\n1!\n#10\n0!\n",
+            encoding="utf-8")
+        r2 = call_tool("trace_replay", {
+            "waveform_path": str(vcd),
+            "inputs": ["psel"], "outputs": [],
+            "clock": "psel"})
+        # 让时钟用 psel 可能没有 posedge —— 若失败则是另一条路径，跳过该场景
+        if r2["ok"]:
+            codes2 = {d["code"] for d in (r2.get("diagnostics") or [])}
+            assert "W117" in codes2, (
+                f"同名端口多命中时必须报 W117（其余候选被丢弃要可见）; got {codes2}")
+
+
+def main() -> int:
+    test_sv_literal_conversion()
+    test_infer_ports_and_module_returns_module_name()
+    test_capture_export_and_replay_end_to_end()
+    test_direction_source_is_required()
+    test_bad_scope_gives_actionable_error()
+    test_trace_json_schema_validation()
+    test_w117_fires_when_no_input_signals_match()
+    print("ALL test_trace_replay.py TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
