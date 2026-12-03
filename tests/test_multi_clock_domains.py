@@ -303,7 +303,14 @@ def test_multi_clock_tb_runs_and_all_domains_toggle() -> None:
         d = r["data"]
 
         if not _has_sim():
-            print("  (skip: 本节点无 iverilog/vvp，仅做静态断言)")
+            # 用 `(skipped: ... not found ...)` 这种**能被
+            # scripts/check_zero_eda.py 的 _SKIP_RE 识别**的措辞。写成
+            # `(skip: 无 iverilog)` 匹配不上（正则要求 `skipped` 或
+            # `not installed/not found/missing`），zero-EDA 预检会把本文件
+            # 记为 "0 skip line"，统计失真；万一将来测试名命中纯解析提示词
+            # （_PURE_TEST_HINT_RE），还会被误判成"纯解析测试却没跑"。
+            print("  (skipped: iverilog/vvp not found on this node; "
+                  "static assertions still ran)")
             return
 
         import subprocess
@@ -345,19 +352,26 @@ def test_multi_clock_tb_runs_and_all_domains_toggle() -> None:
 
 
 def main() -> int:
-    tests = [
-        test_multi_clock_dut_emits_instead_of_refusing,
-        test_extra_clocks_get_independent_periods,
-        test_mixed_polarity_resets_released_individually,
-        test_primary_reset_not_released_twice,
-        test_clock_declarations_precede_toggles,
-        test_multi_clock_notes_are_reported,
-        test_multi_clock_tb_runs_and_all_domains_toggle,
-    ]
-    for fn in tests:
-        print(f"== {fn.__name__} ==")
-        fn()
-        print("   OK")
+    # **逐个显式登记**，不要写成 `for fn in [test_a, test_b]: fn()` 的循环。
+    # `scripts/check_zero_eda.py` 用正则 `^[ \t]+(test_\w+)\s*\(` 静态扫描
+    # main() 里的"语句式调用"来判断有没有登记；列表 + 循环会让它扫到 0 个，
+    # 直接报 "7 test(s) defined but 0 registered in main()" 并让 zero-EDA
+    # job 变红（真实 CI 抓到）。这个检查存在的理由很硬：本仓库历史上真出现过
+    # "定义了但没登记"的测试 —— 它既不在 CI 里跑，也不计入 Layer 4 覆盖。
+    print("== test_multi_clock_dut_emits_instead_of_refusing ==")
+    test_multi_clock_dut_emits_instead_of_refusing()
+    print("== test_extra_clocks_get_independent_periods ==")
+    test_extra_clocks_get_independent_periods()
+    print("== test_mixed_polarity_resets_released_individually ==")
+    test_mixed_polarity_resets_released_individually()
+    print("== test_primary_reset_not_released_twice ==")
+    test_primary_reset_not_released_twice()
+    print("== test_clock_declarations_precede_toggles ==")
+    test_clock_declarations_precede_toggles()
+    print("== test_multi_clock_notes_are_reported ==")
+    test_multi_clock_notes_are_reported()
+    print("== test_multi_clock_tb_runs_and_all_domains_toggle ==")
+    test_multi_clock_tb_runs_and_all_domains_toggle()
     print("ALL test_multi_clock_domains.py TESTS PASSED")
     return 0
 

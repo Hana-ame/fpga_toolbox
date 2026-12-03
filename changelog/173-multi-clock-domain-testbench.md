@@ -100,3 +100,51 @@ VCD 里数三个时钟的上升沿（**决定性证据**，证明真的在翻转
 
 设计上「宁可显式失败」的原则保留：模板形态一旦变化使接线无法完成，
 整体回退为 `err_result` 并说明原因，而不是落盘一份半接线的 TB。
+
+## CI 问题留档：zero-EDA 预检红 —— 测试登记被静态扫描漏掉
+
+推 `e816514` 后 CI 结果 **7/8 绿**（lint / ubuntu 3.10·3.11·3.13 /
+ubuntu-24.04 3.10 / no-slang / windows 3.13 / build 全绿），
+`test (ubuntu-latest, py3.11, zero EDA tools)` 红：
+
+```
+PROBLEMS (1):
+  - test_multi_clock_domains.py: 7 test(s) defined but 0 registered in main()
+    -- CI runs `python test_multi_clock_domains.py`, so unregistered tests
+    never execute (and never contribute to Layer 4 coverage)
+```
+
+**根因**：`scripts/check_zero_eda.py::_count_registered_tests` 用正则
+`^[ \t]+(test_\w+)\s*\(` **静态扫描** `main()` 里的"语句式调用"。我写成了
+
+```python
+tests = [test_a, test_b, ...]
+for fn in tests:
+    fn()
+```
+
+—— 列表元素不是调用语句，正则扫到 0 个。**这不是误报**：这个检查存在的
+理由很硬，本仓库历史上真出现过"定义了但没登记"的测试，它既不在 CI 里跑，
+也不计入 Layer 4 覆盖（等于死测试）。
+
+**修法**：按仓库既有规范逐个显式调用，并在 `main()` 里留注释说明为什么
+不能写成循环（否则下一个人会重犯）。
+
+**第二个问题（自查发现）**：我的跳过标记写成 `(skip: 本节点无 iverilog/vvp...)`，
+匹配不上 `_SKIP_RE`（要求 `skipped` 或 `not installed/not found/missing`）。
+当前不会触发判据 B（该判据只对名字命中 `_PURE_TEST_HINT_RE` 的测试生效），
+但会让 zero-EDA 预检把本文件记为 "0 skip line"、统计失真；且一旦将来测试
+改名命中纯解析提示词，就会被误判成"纯解析测试却没跑"。改成
+`(skipped: iverilog/vvp not found on this node; static assertions still ran)`。
+
+修后 `python3 scripts/check_zero_eda.py`：`test_multi_clock_domains.py 7/7 1 1 0`
++ `OK: no suspicious whole-file skip, and every def test_* is registered`。
+
+## 同批次自查的三项盲区门禁
+
+| 门禁 | 结果 |
+|---|---|
+| `check_zero_eda.py` | OK（7/7 登记，1 skip 行正确归因） |
+| `check_requires_tool.py` | OK（5 marker，0 个缺少外部工具调用证据） |
+| `check_fixtures_tracked.py` | OK（69 个 fixture 全被 git 跟踪） |
+| `check_diag_coverage.py --strict` | OK（每个诊断码都有测试提及） |
