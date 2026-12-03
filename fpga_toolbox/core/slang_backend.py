@@ -395,6 +395,18 @@ def _run_slang_raw(
     return None, diags
 
 
+# 标记（`@_requires_tool`）必须加在**每一层会因缺工具而不可用**的函数上：
+#   * `_run_slang_raw` —— 真正 `subprocess.run` + `shutil.which` 的那层；
+#   * `_run_slang`     —— 缓存包装层。它不直接跑子进程，但**调用**了
+#     `_run_slang_raw`，`scripts/check_requires_tool.py` 按"传递依赖"认定
+#     justified；
+#   * `_parse_with_slang` —— 整条 slang 后端入口。
+#
+# 三层都要标，是因为 Layer 4 的覆盖率分母按**标记**排除函数：无 slang 的
+# CI job 里这三层根本不会执行，不标就会被算成"未覆盖"（实测 no-slang job
+# 报 394/397）。曾经只标 `_run_slang_raw` 而误删了 `_parse_with_slang` 的
+# 标记 —— 那不是"标记滥用"，是漏标。
+@_requires_tool("slang")
 def _run_slang(
     slang_bin: str,
     rtl_path: Path,
@@ -427,14 +439,7 @@ def _run_slang(
     return tree, diags
 
 
-# **这里不该加 `@_requires_tool("slang")`**（由
-# scripts/check_requires_tool.py + test_eda_tools 的双重门禁检出）：
-# 加缓存后本函数体内不再**直接**碰 slang 二进制路径判断 —— 真正决定
-# "有没有 slang"的是 `_run_slang_raw` 里的 `shutil.which`，真正跑子进程的
-# 也是它。给本函数加标记会让它在 zero-EDA 节点被移出 Layer 4 覆盖率分母，
-# 而它内部有大量**纯逻辑**（AST 节点遍历、端口位宽换算、unpacked 维度截断）
-# 完全不需要 slang 就能测 —— 那正是本仓库历史上因标记滥用丢失覆盖的地方。
-# 标记的正确归属是 `_run_slang_raw`（它确实 subprocess.run 并 which）。
+@_requires_tool("slang")
 def _parse_with_slang(
     rtl_path: Path,
     slang_bin: str,
