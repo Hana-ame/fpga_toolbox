@@ -386,6 +386,20 @@ def test_builtin_backend_honours_ifdef_defines() -> None:
     # undef 之后分支要翻回去
     und = "`undef A\n`ifdef A\nlogic ab;\n`else\nlogic a;\n`endif\n"
     assert "logic a;" in preprocess(und, ["A"])
+    # **宏值里含反斜杠**：`re.sub` 的替换串会把 `\\` 当转义解释，于是真实
+    # 代码（Ibex 的 `define IS_ANY_ITYPE(x) ((x) == (`IS_ITYPE_0) | ...)）
+    # 让 re.sub 抛 "bad escape (end of pattern)"，而该异常发生在
+    # parse_sv_file 内部、被 index_repo 的逐文件异常处理吞掉 —— 表现为
+    # "整仓索引 0 个模块"，症状与根因隔了四层。用函数形式替换串即可。
+    # 触发条件是**值以反斜杠结尾**（`re.sub` 报 "bad escape (end of pattern)"，
+    # position = len-2）。Ibex 的 `IS_ANY_ITYPE 值形如 "(( \\" 正是如此。
+    # 值中间的反斜杠不会抛（`a\\b` 被解释成退格符，静默错误但不崩），所以
+    # 夹具必须构造"结尾反斜杠 + 宏真的被使用"两条同时成立。
+    _bs = chr(92)     # 一个反斜杠，避开本层源码的多重转义
+    bs = ("`define PREFIX (( " + _bs + "\n"
+          "assign y = `PREFIX 1);\n")
+    out_bs = preprocess(bs)          # 字符串替换串会在这里抛 bad escape
+    assert "assign y" in out_bs
     print("coverage: 内置解析器支持 ifdef/ifndef/elsif/undef 与宏替换")
     return True
 

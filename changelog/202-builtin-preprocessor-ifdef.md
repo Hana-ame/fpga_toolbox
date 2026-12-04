@@ -88,6 +88,63 @@ token 流里同时出现两份声明 —— 比"宏没生效"更难察觉。
 `extract_interfaces` 早已把 `project_ctx` 传给 `parse_sv_file`，所以
 filelist → 宏 → AST 这条链在改动后自动打通，无需调用方改代码。
 
+## CI 第二轮：`re.sub` 替换串把反斜杠当转义，整仓索引归零
+
+补完预处理器后 push，CI 结果 7/8 —— `test-no-eda` 仍红，但**换了一个错**：
+
+```
+FAIL index_ok: bad escape (end of pattern) at position 2
+FAIL index_finds_modules: 0 module(s), expected >= 10
+FAIL index_finds_target: top module 'ibex_core' MISSING in index
+... 共 9 项连带失败
+```
+
+根因：宏**值**里的反斜杠。`re.sub(pattern, replacement, text)` 会把
+`replacement` 里的 `\` 当转义序列解释，而 Ibex 有：
+
+```verilog
+`define IS_ANY_ITYPE(x) ((x) == (`IS_ITYPE_0) | (`IS_ITYPE_1))
+```
+
+值里含反斜杠，于是 `re.sub` 抛 `bad escape (end of pattern)`。这个异常发生在
+`parse_sv_file` 内部，**被 `index_repo` 的逐文件 try 吞掉**，表现为"扫了但
+0 个模块"—— 症状（索引为空）与根因（一个宏的值里有反斜杠）之间隔了四层。
+
+修法：替换串改用函数形式 `lambda _m, _v=value: _v`，函数返回值不做任何转义
+解释。这是 `re.sub` 的标准用法，但只有真的遇到含反斜杠的替换串才会暴露。
+
+修后 ibex 从 `5/13` 回到 `14/14`（342 个模块）。
+
+## CI 第二轮的连带发现：picorv32 的阈值是按 bug 校准的
+
+修完 backslash 后 `stress_real_ip` 报：
+
+```
+FAIL extract_ports: 27 port(s) on picorv32, expected >= 50
+```
+
+查证：picorv32 的模块头里只有 **26 条端口声明**（逗号分组展开后 27 个端口），
+多出来的 100+ 个 `rvfi_*` 端口**全部在 `` `ifdef RISCV_FORMAL `` 里**，默认
+配置下不存在。
+
+也就是说 `expected_min_ports: 50` 是**按旧 bug 校准的** —— 旧实现不处理条件
+编译，把所有分支的端口都收进来，于是"端口越多越对"。补了预处理器后端口数
+回落到真实默认配置，旧阈值反而变红。
+
+决定性证据（同一条命令，只改宏）：
+
+| 宏 | picorv32 端口数 |
+|---|---|
+| 无 | **27** |
+| `-DRISCV_FORMAL` | **56** |
+
+所以阈值改为 27，并在 spec 里写清"多出来的端口需要 `-DRISCV_FORMAL`"。修后
+`stress_real_ip` 31/31 全绿（ibex 14/14、picorv32 17/17）。
+
+**这条值得单独记**：一个测试阈值可以在缺陷存在时长期为绿，并在缺陷修好后
+变红。阈值不是"标准答案"，它是"当时观测到的值" —— 修 bug 时必须回头检查
+那些"一直在绿"的断言是否只是在描述 bug。
+
 ## 验证
 
 | 场景 | 修前 | 修后 |
@@ -108,8 +165,17 @@ filelist → 宏 → AST 这条链在改动后自动打通，无需调用方改�
 * **每个条件只能有一个分支存活**（`count("logic") == 1`）—— 这条专门守
   第一版"两个分支都保留"的 bug。
 
-反假通过：把 `sv_tokenize` 里的预处理注掉（还原原始行为），该测试立刻
-变红，报的正是 CI 那句 `width stayed 16-bit`；复原后变绿。
+反假通过（三次注入，每次都确认变红后复原变绿）：
+
+1. 注掉 `sv_tokenize` 里的预处理 → 报的正是 CI 那句 `width stayed 16-bit`；
+2. 把替换串改回字符串形式 → 报的正是 CI 那句 `bad escape (end of pattern)`；
+3. 删除 `strip_comments` 前的无条件预处理（还原 `if defines:`）→ 无宏场景的
+   16 位断言变红。
+
+第 2 条的夹具试了三版才做对：值**中间**的反斜杠不会抛（`a\b` 被静默解释成
+退格符），只有**结尾**反斜杠才抛 `bad escape (end of pattern)`，且宏必须
+真的被使用（否则压根不调 `re.sub`）。第一版夹具三条都不满足，注入 bug 后
+测试仍然绿 —— 假夹具比没有夹具更危险。
 
 ## 顺带
 

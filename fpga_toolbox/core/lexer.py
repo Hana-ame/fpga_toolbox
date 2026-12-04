@@ -291,10 +291,22 @@ def preprocess(src: str, defines: Optional[List[str]] = None) -> str:
     #   1) 先替换 `` `NAME `` 形式（标准用法）；
     #   2) 再替换裸 `NAME` 形式（`` `define 后直接当宏用是非法写法，但真实
     #      工程里偶见 `define 出来的常量被裸用，宽松处理不会误伤标识符）。
+    # **替换串必须用函数形式**（`lambda m: value`），不能直接传字符串。
+    # `re.sub` 会把替换串里的反斜杠当转义：真实 RTL 里 `define 的值完全可能
+    # 含反斜杠（Ibex 的 `define IS_ANY_ITYPE(x) ((x) == ((\`IS_ITYPE_0) |
+    # (\`IS_ITYPE_1)))` 就是），于是 re.sub 抛
+    #
+    #     bad escape (end of pattern) at position 2
+    #
+    # 而这个异常发生在 **parse_sv_file 内部**，直接把整仓索引打成 0 个模块
+    # （实测：CI 的 stress_real_ip 报 "0 module(s), expected >= 10"，
+    # 全部 26 项检查里有 9 项连带失败）。函数形式的替换串不做任何转义解释。
     for name in sorted((n for n in defined if defined[n]), key=len, reverse=True):
         value = defined[name]
-        text = re.sub(rf"`{re.escape(name)}(?![\w$])", value, text)
-        text = re.sub(rf"(?<![\w$.`]){re.escape(name)}(?![\w$])", value, text)
+        text = re.sub(rf"`{re.escape(name)}(?![\w$])",
+                      lambda _m, _v=value: _v, text)
+        text = re.sub(rf"(?<![\w$.`]){re.escape(name)}(?![\w$])",
+                      lambda _m, _v=value: _v, text)
     return text
 
 

@@ -57,7 +57,13 @@ IPS: Dict[str, Dict[str, Any]] = {
         "url": "https://github.com/YosysHQ/picorv32.git",
         "top_file": "picorv32.v",
         "top_module": "picorv32",
-        "expected_min_ports": 50,
+        # **26 条声明 / 32 个端口**（逗号分组展开后）是默认配置的正确值：
+        # 多出来的 100+ 个 rvfi_* 端口全部在 `` `ifdef RISCV_FORMAL `` 里，
+        # 默认不定义它们。这条阈值原本写 50，是**按旧 bug 校准的** ——
+        # 旧实现不处理条件编译，把所有分支的端口都收进来，于是"端口越多越
+        # 对"。补了预处理器之后端口数回落到真实默认配置，旧阈值反而变红。
+        # 用 `--define RISCV_FORMAL` 才能拿到 50+ 个（工具支持传宏）。
+        "expected_min_ports": 27,
         "expected_single_clock": True,
         "expected_min_modules": 10,
         # PCPI 单元是可配置的、不在仓库里；缺它们是正确结果
