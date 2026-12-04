@@ -1044,6 +1044,123 @@ endmodule
 # ---------------------------------------------------------------------------
 # 7f. cfg 端口表 HTML：让"有哪些配置口、各多宽、这次取了什么值"可核对
 # ---------------------------------------------------------------------------
+def test_cfg_seq_drives_configuration_sequence() -> None:
+    """`cfg_seq` 让配置口在运行中途被**改写**，跑完多个模式。
+
+    ## 为什么需要独立的 cfg_seq
+
+    `cfg_values` 是**静态单值**：每个 cfg 口只被赋值一次并保持到底。
+    而真实分段测试常需要"先配 A 生效、再改写 B"—— 多模式设计要**依次
+    跑完所有分支**。实测确认 `phases` 不能承载它：
+
+      * `phases` 按**接口粒度**编排（每个接口一个 drive_* task）；
+      * 且**拒绝同一接口出现两次**（第二次会覆盖第一次的寄存器）。
+
+    而同一个 cfg 口需要被写多次才能切换模式。所以配置时序必须是一个
+    独立机制。
+
+    fixture 四种模式给不同数据，`cfg_seq` 依次配 0/1/2：
+
+        case (cfg_mode) 2'd0: AA; 2'd1: BB; default: CC;
+    """
+    rtl = """module seq_dut (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic [1:0] cfg_mode,
+  output logic [7:0] out_data
+);
+  always_comb begin
+    case (cfg_mode)
+      2'd0: out_data = 8'hAA;
+      2'd1: out_data = 8'hBB;
+      default: out_data = 8'hCC;
+    endcase
+  end
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "seq_dut.sv"
+        f.write_text(rtl)
+
+        # 1. 有 cfg_seq：生成物里有逐步赋值
+        r = call_tool("emit_harness",
+                      {"rtl_file": str(f), "out_dir": str(tdp / "seq"),
+                       "include_deps": False,
+                       "cfg_seq": [
+                           {"name": "mode0", "set": {"cfg_mode": 0},
+                            "hold_cycles": 4},
+                           {"name": "mode1", "set": {"cfg_mode": 1},
+                            "hold_cycles": 4},
+                           {"name": "mode2", "set": {"cfg_mode": 2},
+                            "hold_cycles": 4}]})
+        assert r["ok"], r.get("error")
+        sv = Path(r["data"]["artifacts"]["sv_harness"]).read_text(
+            encoding="utf-8")
+        vals = re.findall(r"h_cfg_mode <= (\d+);", sv)
+        assert vals == ["0", "1", "2"], (
+            f"cfg_seq 的三步没有按序展开: {vals}")
+        # 每步之间必须有 hold_cycles
+        assert sv.count("repeat (4) @(posedge") >= 3, (
+            "步骤之间没有 hold_cycles:\n"
+            + "\n".join(ln for ln in sv.splitlines() if "repeat" in ln))
+
+        # 2. 静态 cfg_values：只有一个值（反向断言，防两机制互相覆盖）
+        r2 = call_tool("emit_harness",
+                       {"rtl_file": str(f), "out_dir": str(tdp / "static"),
+                        "include_deps": False,
+                        "cfg_values": {"cfg_mode": 1}})
+        assert r2["ok"], r2.get("error")
+        sv2 = Path(r2["data"]["artifacts"]["sv_harness"]).read_text(
+            encoding="utf-8")
+        vals2 = re.findall(r"h_cfg_mode <= (\d+);", sv2)
+        assert vals2 == ["1"], f"静态 cfg_values 应只赋值一次: {vals2}"
+
+        # 3. 真跑一遍 cfg_seq 版本
+        if _has_sim():
+            sim = subprocess.run(
+                ["bash", str(r["data"]["artifacts"]["sim_script"])],
+                capture_output=True, text=True, timeout=600)
+            assert sim.returncode == 0, sim.stdout + sim.stderr
+
+
+def test_cfg_seq_rejects_bad_steps() -> None:
+    """`cfg_seq` 的非法步骤必须整体失败，不能静默跳过。
+
+    那一步等于没配 -> harness 照常 `errs=0`，而调用方以为该模式被测过
+    （假通过）。
+    """
+    rtl = """module seq_dut (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic [1:0] cfg_mode,
+  output logic [7:0] out_data
+);
+  assign out_data = 8'h00;
+endmodule
+"""
+    bad = [
+        ("unknown port", [{"set": {"cfg_nosuch": 1}}], "does not exist"),
+        ("empty set", [{"set": {}}], "empty"),
+        ("set not object", [{"set": "cfg_mode"}], "must be an object"),
+        ("negative", [{"set": {"cfg_mode": -1}}], "negative"),
+        ("overflow", [{"set": {"cfg_mode": 9}}], "does not fit"),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "seq_dut.sv"
+        f.write_text(rtl)
+        for name, seq, needle in bad:
+            r = call_tool("emit_harness",
+                          {"rtl_file": str(f), "out_dir": str(tdp / name),
+                           "include_deps": False, "cfg_seq": seq})
+            assert r["ok"] is False, (
+                f"非法 cfg_seq 步骤 {name} 被接受了: {r.get('data')}")
+            err = str(r.get("error") or "")
+            assert needle in err, (
+                f"{name}: 错误信息应含 {needle!r}，实际 {err}")
+
+
 def test_cfg_table_html_lists_ports_widths_and_values() -> None:
     """必须产出一张可读的 cfg 端口表，且内容与 `cfg_values` 一致。
 
@@ -1539,6 +1656,8 @@ def main() -> int:
     test_action_counter_is_separate_from_verified_counter()
     test_cfg_values_drive_real_configuration()
     test_cfg_values_rejects_values_that_would_silently_mislead()
+    test_cfg_seq_drives_configuration_sequence()
+    test_cfg_seq_rejects_bad_steps()
     test_cfg_table_html_lists_ports_widths_and_values()
     print("== test_w120_fires_for_unmodeled_ports ==")
     test_w120_fires_for_unmodeled_ports()

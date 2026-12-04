@@ -148,6 +148,18 @@ class HarnessPlan:
     #: 「先配寄存器 → 再灌数据流 → 再读状态」，配置值必须是**业务值**。
     #: 没有这个入参时，`cfg_mode=1` 这类设计永远只能跑到一种模式。
     cfg_values: Dict[str, Any] = field(default_factory=dict)
+    #: **有序配置步骤**（配置时序）：
+    #: ``[{"name": "init", "set": {"cfg_mode": 0}}, {"name": "run", "set": {"cfg_mode": 3}, "hold_cycles": 4}]``
+    #:
+    #: 为什么需要：`cfg_values` 是**静态单值**，一个口只被赋值一次并保持到
+    #: 结束。真实分段测试常需要"先配 A 生效、再改写 B"——多模式设计要**依次
+    #: 跑完所有分支**，而不是只测一个。实测确认 `phases` 不能承载它：
+    #: `phases` 按**接口粒度**编排且拒绝同一接口出现两次，而同一个 cfg 口
+    #: 需要被写多次才能切换模式。
+    #:
+    #: 有 `cfg_seq` 时生成物按顺序执行每一步（每步 `hold_cycles` 个时钟），
+    #: 最后一步的值**保持到底**（与 `cfg_values` 的语义一致）。
+    cfg_seq: List[Dict[str, Any]] = field(default_factory=list)
     #: `cfg_values` 的校验错误（端口不存在 / 非 input / 位宽溢出 / 非法值）。
     #: 非空时 `emit_harness` 必须返回失败，而不是生成一个"配错了值但照常
     #: 跑完 errs=0"的 harness。
@@ -161,6 +173,7 @@ def plan_harness(
     param_overrides: Optional[Dict[str, Any]] = None,
     phases: Optional[List[Dict[str, Any]]] = None,
     cfg_values: Optional[Dict[str, Any]] = None,
+    cfg_seq: Optional[List[Dict[str, Any]]] = None,
 ) -> HarnessPlan:
     """根据 `extract_interfaces` 的模块数据规划多端口 harness。
 
@@ -174,6 +187,7 @@ def plan_harness(
     # 配置值先原样收下，位宽/合法性校验在 `_validate_cfg_values` 里做
     # （需要 bindings 的 width 信息，而 bindings 在下面才建好）。
     plan.cfg_values = dict(cfg_values or {})
+    plan.cfg_seq = [dict(x) for x in (cfg_seq or [])]
 
     clocks = [dict(c) for c in (module.get("clocks") or []) if c.get("port")]
     resets = [dict(r) for r in (module.get("resets") or []) if r.get("port")]
@@ -545,6 +559,69 @@ def plan_harness(
                 f"(width {_b.width} bit, max {(_b.width and (1 << _b.width) - 1)}). "
                 f"SystemVerilog would SILENTLY TRUNCATE the assignment, so the "
                 f"register would hold {_iv % (1 << _b.width)}.")
+    # ---- `cfg_seq` 校验 ----
+    # 每步的 `set` 键同样必须是「存在且 input」的端口，且值合法。
+    # 否则静默跳过 -> 那一步等于没配 -> harness 照常 errs=0，
+    # 而调用方以为该模式被测过（假通过）。
+    for _si, _st in enumerate(plan.cfg_seq or []):
+        _sname = str(_st.get("name") or f"step_{_si}")
+        _st_set = _st.get("set")
+        if not isinstance(_st_set, dict):
+            _cfg_errs.append(
+                f"cfg_seq[{_si}] ('{_sname}'): 'set' must be an object of "
+                f"{{port: value}} (or field path like 'cfg.mode').")
+            continue
+        if not _st_set:
+            _cfg_errs.append(
+                f"cfg_seq[{_si}] ('{_sname}'): 'set' is empty - the step would "
+                f"do nothing but still consume hold_cycles.")
+        for _cp, _cv in _st_set.items():
+            _cp = str(_cp)
+            _b = _bind_by_port.get(_cp)
+            _fld = None
+            if _b is None:
+                _dot = _cp.find(".")
+                if _dot > 0:
+                    _b = _bind_by_port.get(_cp[:_dot])
+                    _fld = _cp[_dot + 1:]
+            if _b is None:
+                _cfg_errs.append(
+                    f"cfg_seq[{_si}] ('{_sname}'): port '{_cp}' does not exist "
+                    f"on module '{plan.module_name}'.")
+                continue
+            if _b.direction != "input":
+                _cfg_errs.append(
+                    f"cfg_seq[{_si}] ('{_sname}'): port '{_cp}' is a DUT "
+                    f"{_b.direction}, not an input.")
+                continue
+            try:
+                _iv = int(str(_cv), 0) if not isinstance(_cv, int) else int(_cv)
+            except (TypeError, ValueError):
+                _cfg_errs.append(
+                    f"cfg_seq[{_si}] ('{_sname}'): value {_cv!r} for "
+                    f"'{_cp}' is not an integer.")
+                continue
+            _w = _b.width
+            if _fld is not None:
+                _fmeta = next((f for f in (_b.struct_fields or [])
+                               if f.get("name") == _fld), None)
+                if _fmeta is None:
+                    _cfg_errs.append(
+                        f"cfg_seq[{_si}] ('{_sname}'): field '{_fld}' does not "
+                        f"exist in struct port '{_cp[:_cp.find('.')]}'.")
+                    continue
+                _w = int(_fmeta.get("width") or 1)
+            if _iv < 0:
+                _cfg_errs.append(
+                    f"cfg_seq[{_si}] ('{_sname}'): value {_iv} for "
+                    f"'{_cp}' is negative.")
+                continue
+            if _w > 1 and _iv >= (1 << _w):
+                _cfg_errs.append(
+                    f"cfg_seq[{_si}] ('{_sname}'): value {_iv} does not fit "
+                    f"'{_cp}' (width {_w} bit, max {(1 << _w) - 1}); "
+                    f"SystemVerilog would silently truncate it.")
+
     if _cfg_errs:
         plan.cfg_value_errors = list(_cfg_errs)
         plan.warnings.extend(_cfg_errs)
@@ -1793,20 +1870,53 @@ def _generic_drive_block(kind: str, group: str, safe: str,
             # 配置模式"。真实分段测试的主线是「先配寄存器 → 再灌数据流 →
             # 再读状态」，配置值必须是业务值；否则 `cfg_mode` 只有一种取值，
             # 多模式设计的其它分支永远测不到。
-            _user_cfg = {k: v for k, v in (plan.cfg_values or {}).items()
-                         if k in _cfg_ports}
-            _defaulted = [p for p in _cfg_ports if p not in _user_cfg]
-            if _user_cfg:
-                lines.append("    // configuration from caller (cfg_values): "
-                             "business values, maintained for the whole run.")
-                for _cp, _cv in _user_cfg.items():
-                    lines.append(f"    h_{_cp} <= {_cv};")
-            if _defaulted:
-                lines.append("    // configuration: unspecified cfg inputs are kept")
-                lines.append("    // active (1) so they never read as `x` and poison")
-                lines.append("    // outputs on OTHER interfaces.")
-                for _cp in _defaulted:
-                    lines.append(f"    h_{_cp} <= 1'b1;")
+            # ---- 有序配置步骤（`cfg_seq`）优先 ----
+            #
+            # 一个 cfg 口要在**运行中途被改写**时，`cfg_values`（静态单值）
+            # 表达不了 —— 它只能赋一次并保持到底。`cfg_seq` 让调用方声明
+            # 多步：每步 `set` 若干值、`hold_cycles` 个时钟，多模式设计因此
+            # 能**依次跑完所有分支**（而不是只测一个）。
+            _seq = [x for x in (plan.cfg_seq or []) if x.get("set")]
+            if _seq:
+                lines.append("    // configuration sequence from caller (cfg_seq):")
+                lines.append("    // each step writes its values, holds for")
+                lines.append("    // hold_cycles clocks, then moves to the next.")
+                _seq_ports: set = set()
+                _seq_any_hold = False
+                for _si, _st in enumerate(_seq):
+                    _sname = str(_st.get("name") or f"step_{_si}")
+                    _hc = int(_st.get("hold_cycles") or 2)
+                    _seq_any_hold = _seq_any_hold or (_hc > 0)
+                    lines.append(f"    // step {_si}: {_sname}")
+                    for _cp, _cv in (_st.get("set") or {}).items():
+                        if _cp not in _cfg_ports:
+                            continue
+                        _seq_ports.add(_cp)
+                        lines.append(f"    h_{_cp} <= {_cv};")
+                    if clk and _hc > 0:
+                        lines.append(f"    repeat ({_hc}) @(posedge {clk});")
+                # 序列里没碰到的口仍要保活（否则悬空成 x 污染下游）
+                _seq_defaulted = [p for p in _cfg_ports if p not in _seq_ports]
+                for _cp in _seq_defaulted:
+                    lines.append(f"    h_{_cp} <= 1'b1;   // not in cfg_seq: keep-alive")
+                if _seq_defaulted:
+                    if clk:
+                        lines.append(f"    repeat (2) @(posedge {clk});")
+            else:
+                _user_cfg = {k: v for k, v in (plan.cfg_values or {}).items()
+                             if k in _cfg_ports}
+                _defaulted = [p for p in _cfg_ports if p not in _user_cfg]
+                if _user_cfg:
+                    lines.append("    // configuration from caller (cfg_values): "
+                                 "business values, maintained for the whole run.")
+                    for _cp, _cv in _user_cfg.items():
+                        lines.append(f"    h_{_cp} <= {_cv};")
+                if _defaulted:
+                    lines.append("    // configuration: unspecified cfg inputs are kept")
+                    lines.append("    // active (1) so they never read as `x` and poison")
+                    lines.append("    // outputs on OTHER interfaces.")
+                    for _cp in _defaulted:
+                        lines.append(f"    h_{_cp} <= 1'b1;")
             if clk:
                 lines.append(f"    repeat (2) @(posedge {clk});")
             # **配置驱动是"动作"，不是"核对"** —— 不能计入 `checks`。
@@ -2097,6 +2207,7 @@ def tool_emit_harness(
     phases: Optional[List[Dict[str, Any]]] = None,
     cocotb: bool = False,
     cfg_values: Optional[Dict[str, Any]] = None,
+    cfg_seq: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """生成多端口可组合 harness（审计第三部分第一条，P0）。
 
@@ -2158,7 +2269,7 @@ def tool_emit_harness(
     else:
         _effective_overrides = param_overrides
     plan = plan_harness(mod, param_overrides=_effective_overrides, phases=phases,
-                        cfg_values=cfg_values)
+                        cfg_values=cfg_values, cfg_seq=cfg_seq)
     if plan.cfg_value_errors:
         # **配置值有错必须整体失败**，不能"警告 + 照常生成"。生成物会拿
         # 保活常量（1'b1）继续跑，`errs=0` 看起来全绿，而寄存器里是你没
