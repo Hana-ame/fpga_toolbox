@@ -880,6 +880,97 @@ def _harness_signal(plan: HarnessPlan, port_name: Optional[str]) -> Optional[str
     return f"h_{pn}"
 
 
+def _emit_cfg_seq_driver(plan: HarnessPlan, L: List[str], clk0: Optional[str]) -> None:
+    """把 `cfg_seq` 生成成 `harness_run()` 里的**顶层顺序驱动 + 每步观测**。
+
+    ## 为什么要提到顶层（而不是写在某个接口的 drive_* task 里）
+
+    232 的回退根因：cfg_seq 原先写在 cfg 类接口的 drive task 里，而
+    `ctrl_status` 这类接口的 sink（观测 out_data）在 `fork` 里**并发**采样、
+    只采一次 —— cfg 驱动与 sink 互不感知，导致第二步之后的数据从未被观测。
+
+    提到顶层后，时序变成：
+
+        for each step:
+            写配置口
+            hold_cycles 个时钟          # 让 DUT 的组合逻辑收敛
+            跑一轮观测任务（每个可观测输出各采一次）
+
+    配置与观测在**同一个任务、同一个顺序流**里，天然对齐 —— 不再需要跨任务
+    同步（232 尝试的 int 计数器方案卡在这里）。
+
+    最后一步的值**保持到底**（与 `cfg_values` 语义一致）；fork 里的其它接口
+    驱动照旧并发跑 —— 只有 cfg 口被 cfg_seq 接管。
+    """
+    steps = [x for x in (plan.cfg_seq or []) if x.get("set")]
+    if not steps:
+        return
+
+    # 收集**可观测输出**。来源有两类：
+    #   1. observe binding 里的输出（struct 端口按字段，普通输出按端口）
+    #   2. **接口里的输出**（`how == "iface"`）—— 实测 `out_data`/`out_valid`
+    #      属于 handshake 接口，不在 observe binding 里。旧实现只看 1，
+    #      结果 `_obs` 为空、一个观测都不打印。
+    _obs: List[Tuple[str, str, int]] = []      # (harness 信号, 字段名或 "", 宽)
+    for b in plan.bindings:
+        if b.direction != "output":
+            continue
+        if b.how == "observe":
+            for _f in (b.struct_fields or []):
+                _obs.append((b.port, str(_f.get("name")), int(_f.get("width") or 1)))
+            if not (b.struct_fields or []):
+                _obs.append((b.port, "", int(b.width or 1)))
+    for i in plan.interfaces:
+        rm = i.get("role_map") or {}
+        for _role, _pn in rm.items():
+            if _dir_of(plan, _pn) != "output":
+                continue
+            if _role in ("valid", "ready", "done", "busy"):
+                # valid/ready/done 是握手信号，不是数据；单独看它们没意义
+                continue
+            _w = next((b.width for b in plan.bindings if b.port == _pn), 8)
+            _obs.append((str(_pn), "", _w))
+
+    _known_inputs = {b.port for b in plan.bindings
+                     if b.direction == "input"}
+    L.append("    // ---- cfg_seq: ordered configuration steps ----")
+    L.append("    // Each step writes its values, lets the DUT settle for")
+    L.append("    // hold_cycles clocks, then observes every output. This is")
+    L.append("    // how a multi-mode design gets ALL its branches exercised")
+    L.append("    // (cfg_values alone can only run one mode).")
+    for _si, _st in enumerate(steps):
+        _sname = str(_st.get("name") or f"step_{_si}")
+        _hc = int(_st.get("hold_cycles") or 2)
+        L.append(f"    // cfg_seq step {_si}: {_sname}")
+        _wrote = False
+        for _cp, _cv in (_st.get("set") or {}).items():
+            _cp = str(_cp)
+            # 键可以是端口名（`cfg_mode`）或点号路径（`cfg.en`）。
+            # 点号路径落到**宿主端口**的整个打包向量：`cfg.en` -> `h_cfg`。
+            # 位级精度由 struct 声明与字段切片覆盖（见 unmodeled 展开处）。
+            _host = _cp.split(".")[0]
+            if _host not in _known_inputs:
+                continue
+            L.append(f"    h_{_host} <= {str(_cv)};")
+            _wrote = True
+        if not _wrote:
+            continue
+        if clk0 and _hc > 0:
+            L.append(f"    repeat ({_hc}) @(posedge {clk0});")
+        # **每步观测**：跑一轮观测任务
+        for _sig, _fld, _w in _obs:
+            if _fld:
+                L.append(
+                    f'    $display("HARNESS_CFG_OBS step={_si} name={_sname} '
+                    f'{_sig}.{_fld}=%0h", h_{_sig}[{_w - 1}:0]);')
+            else:
+                L.append(
+                    f'    $display("HARNESS_CFG_OBS step={_si} name={_sname} '
+                    f'{_sig}=%0h", h_{_sig});')
+    L.append("    // ---- end cfg_seq ----")
+
+
+
 def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     """把计划渲染成 SystemVerilog harness。
 
@@ -1201,8 +1292,18 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
         else:
             for c in _calls:
                 L.append(f"    {c}")
+    # **`cfg_seq` 提升到 harness_run 顶层**（fork 之前顺序执行）。
+    # 232 的回退根因：cfg_seq 原先写在 cfg 类接口的 drive task 里，而
+    # ctrl_status 这类接口的 sink 在 fork 里并发采样、只采一次 —— 两者互不
+    # 感知，第二步之后的数据从未被观测。提到顶层后配置与观测在同一个顺序
+    # 流里，天然对齐。驱动赋值必须在 task **内**（`<=` 是过程赋值）。
+    _emit_cfg_seq_driver(plan, L, clk0)
     L.append("  endtask")
-
+    # **`cfg_seq` 提升到 harness_run 顶层**：上轮把 cfg_seq 写在某个接口的
+    # drive_* task 里，而那个接口（ctrl_status）的 sink 在 fork 里并发采样、
+    # 只采一次 —— 两者互不感知，导致第二步之后的数据从未被观测（changelog
+    # 232 回退的根因）。提到顶层后：cfg_seq 顺序改配置，fork 在**每次改写
+    # 之后**再跑一轮 sink 采样，配置与观测就对齐了。
     # 时钟超时保护：任何"等 done"都必须有上限，否则接口未响应时仿真挂死。
     L.append("")
     L.append("  // Global watchdog: a mis-modeled interface must not hang the run.")
@@ -1793,9 +1894,22 @@ def _generic_drive_block(kind: str, group: str, safe: str,
         #
         # 一般原则（与 cocotb 层同一句）：**被建模接口的每一个 DUT input 都
         # 必须被驱动**。协议角色表只决定"按哪种节拍驱动"，不决定"要不要驱动"。
+        # **有 cfg_seq 时，cfg 口改由 harness_run 顶层的 cfg_seq 驱动**，
+        # 这里不要再用保活常量覆盖它（否则 cfg_seq 的每一步都会被
+        # `h_<port> <= 1'b1;` 顶掉 —— 实测 cfg_seq 因此完全失效，cfg_mode
+        # 恒为 1）。
+        _has_seq = bool(plan.cfg_seq or [])
+        # 这条接口携带的全部 cfg 口（`cfg_ports` 由 227 加入，含 role_map
+        # 装不下的额外 cfg 口）。
+        # `cfg_mode` 这类"非动作 cfg 口"：它们既不是 st/done/busy，也一定是
+        # input。有 cfg_seq 时把它们从 held 里排除，交由顶层 cfg_seq 驱动。
+        # 判据用 `_is_cfg_port`（与 generic_iface 的命名前缀规则同源：
+        # cfg_/conf_/config_/reg_），不依赖某个局部变量。
+        from ..generic_iface import _is_cfg_port as _is_cfg_p
         _held = [str(pn) for pn in rm.values()
                  if pn and pn not in (st, done, busy)
-                 and _dir_of(plan, str(pn)) == "input"]
+                 and _dir_of(plan, str(pn)) == "input"
+                 and not (_has_seq and _is_cfg_p(pn))]
         if _held:
             lines.append("    // non-action DUT inputs carried by this interface")
             lines.append("    // (configuration/sideband): drive and HOLD - leaving")

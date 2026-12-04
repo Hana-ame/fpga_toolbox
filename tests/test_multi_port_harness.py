@@ -1097,7 +1097,13 @@ endmodule
         assert r["ok"], r.get("error")
         sv = Path(r["data"]["artifacts"]["sv_harness"]).read_text(
             encoding="utf-8")
-        vals = re.findall(r"h_cfg_mode <= (\d+);", sv)
+        # **只在 harness_run task 里找**：fork 里各 drive_* task 内也有一处
+        # 同名赋值（那是每个 task 自己的初始化），用 task 边界限定才能
+        # 精确断言 cfg_seq 的逐步驱动。
+        m = re.search(r"task automatic harness_run\(\);(.*?)\n  endtask",
+                      sv, re.S)
+        assert m, "harness_run task 未找到"
+        vals = re.findall(r"h_cfg_mode <= (\d+);", m.group(1))
         assert vals == ["0", "1", "2"], (
             f"cfg_seq 的三步没有按序展开: {vals}")
         # 每步之间必须有 hold_cycles
