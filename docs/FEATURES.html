@@ -132,6 +132,7 @@ blockquote ul { margin:8px 0; }
     <a class="lv4" href="#emit_harness---cocotb-python-协同激励层">emit_harness --cocotb — Python 协同激励层</a>
     <a class="lv4" href="#extract_interfaces-多协议接口识别">extract_interfaces — 多协议接口识别</a>
     <a class="lv4" href="#extract_interfaces-多协议接口识别续">extract_interfaces — 多协议接口识别（续）</a>
+    <a class="lv5" href="#interface_state区分没有接口与接口已就绪">interface_state：区分&quot;没有接口&quot;与&quot;接口已就绪&quot;</a>
     <a class="lv5" href="#标准接口-绑定层canonical_iface">标准接口 + 绑定层（canonical_iface）</a>
     <a class="lv5" href="#扩展新协议">扩展新协议</a>
     <a class="lv4" href="#validate_contract-契约校验">validate_contract — 契约校验</a>
@@ -412,6 +413,15 @@ python3 /tmp/h/run_combo_top_cocotb.py     # 需要 cocotb 本体
 }</code></pre></div>
 <p>支持的协议：<code>axi4_lite</code> · <code>axi4</code>（Full）· <code>axi4_stream</code> · <code>apb</code> · <code>ahb_lite</code> · <code>ddr3</code> · <code>ddr4</code> · <code>ddr5</code> · <code>hbm</code> · <code>pcie</code> · <code>spi</code> · <code>ethernet</code>，外加 SV <code>interface</code>/<code>modport</code>。</p>
 <p>时钟/复位识别支持常见命名：<code>clk</code>/<code>aclk</code>/<code>pclk</code>/<code>hclk</code>（含 <code>clk_extra</code>/<code>clk2</code>/ <code>clk_i</code> 等第二时钟）、<code>rst_n</code>/<code>aresetn</code>/<code>hresetn</code>/<code>presetn</code>（含 <code>rst_extra</code>/ <code>rst_async</code> 等第二复位）。</p>
+<h5 id="interface_state区分没有接口与接口已就绪"><code>interface_state</code>：区分"没有接口"与"接口已就绪"</h5>
+<p>返回值里有两个与 SV <code>interface</code> 展开相关的字段：</p>
+<div class="table-wrap"><table><thead><tr><th>字段</th><th>值</th><th>含义</th></tr></thead><tbody><tr><td><code>interfaces_expandable</code></td><td><code>bool</code></td><td>已识别接口的成员<strong>是否展开了</strong>（无接口时也给 <code>True</code>）</td></tr><tr><td><code>interface_state</code></td><td><code>none</code> / <code>unexpanded</code> / <code>expanded</code></td><td>三态，可区分上面那个 <code>True</code> 的两种来源</td></tr></tbody></table></div>
+<p><code>interfaces_expandable</code> 单独看是<strong>一词两义</strong>的：</p>
+<div class="code-block"><div class="code-lang">text</div><pre><code>a.sv  无接口                  -&gt; interfaces_expandable = True
+b.sv  有 apb_if 但定义在别处  -&gt; interfaces_expandable = False
+c.sv  有 apb_if 且已展开      -&gt; interfaces_expandable = True   ← 与 a 同值</code></pre></div>
+<p><code>a</code> 与 <code>c</code> 同值，调用方据此判断"接口能不能用"会把<strong>完全没有接口</strong>与<strong>接口已 就绪</strong>混为一谈。所以另加 <code>interface_state</code> 三态：<code>none</code>（没有接口，谈不上 展开）/ <code>unexpanded</code>（有 interface 端口但成员没展开，通常是接口定义文件没随 <code>staged_rtl_files</code>/filelist 一起给）/ <code>expanded</code>（成员已就绪，可直接生成驱动）。</p>
+<p>旧字段保留不动（既有消费者依赖它的值）。</p>
 <h5 id="标准接口-绑定层canonical_iface">标准接口 + 绑定层（<code>canonical_iface</code>）</h5>
 <p>识别<strong>不再靠逐信号正则</strong>。命名风格是开放集合（<code>psel</code> / <code>p_sel</code> / <code>psel_i</code> / <code>s0_psel</code> / <code>s_apb_psel</code> / <code>PSel</code> …），为每种风格维护一条正则必然会漏（历史上 三种不同缺陷都源于此）。现在的两层结构：</p>
 <ol><li><strong>标准接口</strong>（<code>fpga_toolbox/canonical_iface.py</code>）：<div class="code-block"><div class="code-lang">python</div><pre><code>CanonSignal(name="pwdata", direction="in", width_role="data", required=True)

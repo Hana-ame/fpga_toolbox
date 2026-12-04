@@ -209,6 +209,60 @@ def test_struct_packed_fields_are_expanded() -> None:
         assert info["total_width"] == 41, info
 
 
+def test_interface_state_distinguishes_none_from_expanded() -> None:
+    """`interfaces_expandable` 一词两义，必须有能区分的三态字段。
+
+    ## 实测的两义
+
+    该字段的语义是"已识别接口的成员是否展开出来了"，但 `ifaces` 为空时返回
+    True（没有接口 => 谈不上"没展开"）。于是：
+
+        a.sv  无接口                     -> interfaces_expandable = True
+        b.sv  有 apb_if 但定义在别处     -> interfaces_expandable = False
+        c.sv  有 apb_if 且已展开         -> interfaces_expandable = True
+
+    **a 与 c 同值**，调用方据此判断"接口能不能用"就会把"完全没有接口"与
+    "接口已就绪"混为一谈。
+
+    修法：保留旧字段（既有消费者依赖它的值），新增 `interface_state`
+    三态：`none` / `unexpanded` / `expanded`。
+    """
+    _iface = (
+        "interface apb_if(input logic pclk);\n"
+        "  logic psel, penable, pwrite, pready, pslverr;\n"
+        "  logic [7:0] paddr; logic [31:0] pwdata, prdata;\n"
+        "  modport slave(input psel,penable,pwrite,paddr,pwdata,\n"
+        "                output pready,prdata,pslverr);\n"
+        "endinterface\n")
+
+    def _state(src: str, name: str):
+        """每个用例独立目录：同目录的 sibling interface 会被自动发现。"""
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / f"{name}.sv"
+            f.write_text(src, encoding="utf-8")
+            r = call_tool("extract_interfaces", {"rtl_file": str(f)})
+            assert r["ok"], r.get("error")
+            return r["data"]["modules"][0]
+
+    a = _state("module a(input logic clk); endmodule\n", "a")
+    assert a["interface_state"] == "none", a.get("interface_state")
+    assert not a["interfaces"], a["interfaces"]
+
+    b = _state("module b(input logic clk, apb_if.slave apb); endmodule\n", "b")
+    assert b["interface_state"] == "unexpanded", b.get("interface_state")
+    assert b["interfaces_expandable"] is False, b["interfaces_expandable"]
+
+    c = _state(_iface + "module c(input logic pclk, apb_if.slave apb); endmodule\n", "c")
+    assert c["interface_state"] == "expanded", c.get("interface_state")
+    assert c["interfaces_expandable"] is True, c["interfaces_expandable"]
+
+    # 核心断言：a 与 c 的旧字段同值，但新字段必须区分得开
+    assert a["interfaces_expandable"] is c["interfaces_expandable"] is True
+    assert a["interface_state"] != c["interface_state"], (
+        "none 与 expanded 必须是不同的状态，否则调用方无法区分"
+        "'没有接口' 与 '接口已就绪'")
+
+
 def test_expansion_does_not_break_interface_port_diagnosis() -> None:
     """展开后 `emit_testbench` 仍必须把成因说成「SV interface 端口」。
 
@@ -315,6 +369,7 @@ def main() -> int:
     test_parse_interface_members_and_modport_directions()
     test_interface_members_expand_into_port_map()
     test_struct_packed_fields_are_expanded()
+    test_interface_state_distinguishes_none_from_expanded()
     test_expansion_does_not_break_interface_port_diagnosis()
     print("== test_interface_rejection_points_at_the_working_alternative ==")
     test_interface_rejection_points_at_the_working_alternative()

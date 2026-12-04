@@ -649,6 +649,30 @@ python3 -m fpga_toolbox extract_interfaces --rtl-file examples/multi_bus_ref/pci
 `clk_i` 等第二时钟）、`rst_n`/`aresetn`/`hresetn`/`presetn`（含 `rst_extra`/
 `rst_async` 等第二复位）。
 
+##### `interface_state`：区分"没有接口"与"接口已就绪"
+
+返回值里有两个与 SV `interface` 展开相关的字段：
+
+| 字段 | 值 | 含义 |
+|---|---|---|
+| `interfaces_expandable` | `bool` | 已识别接口的成员**是否展开了**（无接口时也给 `True`） |
+| `interface_state` | `none` / `unexpanded` / `expanded` | 三态，可区分上面那个 `True` 的两种来源 |
+
+`interfaces_expandable` 单独看是**一词两义**的：
+
+```
+a.sv  无接口                  -> interfaces_expandable = True
+b.sv  有 apb_if 但定义在别处  -> interfaces_expandable = False
+c.sv  有 apb_if 且已展开      -> interfaces_expandable = True   ← 与 a 同值
+```
+
+`a` 与 `c` 同值，调用方据此判断"接口能不能用"会把**完全没有接口**与**接口已
+就绪**混为一谈。所以另加 `interface_state` 三态：`none`（没有接口，谈不上
+展开）/ `unexpanded`（有 interface 端口但成员没展开，通常是接口定义文件没随
+`staged_rtl_files`/filelist 一起给）/ `expanded`（成员已就绪，可直接生成驱动）。
+
+旧字段保留不动（既有消费者依赖它的值）。
+
 ##### 标准接口 + 绑定层（`canonical_iface`）
 
 识别**不再靠逐信号正则**。命名风格是开放集合（`psel` / `p_sel` / `psel_i` /

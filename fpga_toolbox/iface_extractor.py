@@ -673,8 +673,25 @@ def classify_module(mod: SVModuleAST,
         # 下游 emit_testbench 则报「DUT 缺少 psel->psel, ...」——把「端口是
         # interface 类型」误述成「DUT 漏了端口」，排查方向完全错。
         # 这里如实标记展开状态，并给出可定位的诊断。
+        # **`interfaces_expandable` 一词两义，必须配一个能区分的字段**。
+        #
+        # 它的语义是"已识别接口的成员是否被展开出来了"。但 `ifaces` 为空时
+        # 返回 True（没有接口 => 谈不上"没展开"，不算问题）。于是一个**根本
+        # 没有接口**的模块与一个**接口已完整展开**的模块，都返回 True：
+        #
+        #     a.sv  无接口                     -> expandable=True
+        #     b.sv  有 apb_if 但定义在别处     -> expandable=False
+        #     c.sv  有 apb_if 且已展开         -> expandable=True   ← 与 a 同值
+        #
+        # 调用方据此判断"接口能不能用"就会把 a 与 c 混为一谈（实测确认）。
+        # 保留旧字段不动（既有消费者/测试依赖它的值），另加 `interface_state`
+        # 给出**三态**，让"没有接口"与"已展开"可以区分。
         "interfaces_expandable": any(bool(i.get("port_map")) for i in ifaces)
                                  if ifaces else True,
+        "interface_state": (
+            "none" if not ifaces
+            else ("expanded" if any(bool(i.get("port_map")) for i in ifaces)
+                  else "unexpanded")),
         "unexpanded_sv_interfaces": [
             {"port": i["sv_interface"]["port"],
              "interface_type": i["sv_interface"]["interface_type"],
