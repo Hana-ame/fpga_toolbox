@@ -401,6 +401,51 @@ result = compare_transactions(txns, expected)      # 顺序敏感、逐条比对
 > 模型会产生两种坏结果：猜错 → 大量假失败让工具不可用；猜对 → 假通过，比
 > 没有更危险。所以 harness **记录**事务，比对交给你（或 LLM 从规格推导）。
 
+#### `emit_harness --cocotb` — Python 协同激励层
+
+纯 SV harness 解决了"零悬空"和"结构激励"，但它的激励**写死在 SV 里** ——
+要加一个功能检查就得改生成的 SV 源码。协同激励、随机约束、golden model 比对
+全都更适合 Python。`--cocotb` 就是在同一个计划上**再加一层**：
+
+```bash
+python3 -m fpga_toolbox emit_harness --rtl-file combo_top.sv \
+    --out-dir /tmp/h --cocotb
+python3 /tmp/h/run_combo_top_cocotb.py     # 需要 cocotb 本体
+# cocotb.combo  interface apb:default: 4 transfer(s)
+# cocotb.combo  interface axi4_stream:s: 4 transfer(s)
+```
+
+产出三件套：
+
+| 文件 | 职责 | 依赖 |
+|---|---|---|
+| `harness_txn.py` | 事务日志（`record`/`transactions`/`summary`） | **无** |
+| `test_<mod>_cocotb.py` | 时钟/复位/每接口 driver + 录制 + `# TODO(golden)` | `cocotb` |
+| `run_<mod>_cocotb.py` | 启动脚本（`cocotb_tools.runner`，1.x/2.x 兼容） | `cocotb` |
+
+关键设计取舍（每条都对应一个实测踩到的坑）：
+
+* **生成零依赖**。生成器只写文本，不 import cocotb。CI 里没有 cocotb，若
+  生成物必须在装了 cocotb 的机器上才验证，"产物可用"就永远不是事实。现在
+  零 EDA 的 CI 也能生成并静态校验全部产物（连 `ast.parse` 都跑）。
+* **不依赖 `cocotbext-axi`**。driver 全是手写引脚操作（valid/ready 逐拍
+  握手），只用 cocotb 本体 —— 否则"生成物是否可用"在 CI 里无法验证。
+* **方向是唯一权威**。协议角色表里的"请求侧"**故意包含** `tready`/`pready`
+  这类回给 DUT 的信号（SV harness 两侧都动）；Python 层只驱 DUT 的
+  `input`。不按方向过滤会去写 DUT 输出（多驱动冲突，表现为"驱动不生效"）。
+  DUT 是 Master 时（请求侧全是 DUT 输出）生成 `respond_*` 而非 `drive_*`。
+* **停滞必须 FAIL**。第一版在 `ready` 恒为 0 的 DUT 上记录了 4 条 transfer
+  并 PASS —— 因为它记录的是"我驱动了什么"，不是"什么完成了"。现在握手
+  超时会登记到 `STALLED` 并 assert，驱动立即停止且不记录该拍。
+* **runner 自己定退出码**。`cocotb_tools.runner.Runner.test()` **只在
+  pytest 下**才把失败测试变成非零退出码；直接 `python run_...py` 时测试
+  失败进程照样 exit 0（实测：打印 `TESTS=1 PASS=0 FAIL=1` 而退出码 0）。
+  CI 只看退出码，这就是完美假通过。生成的 runner 解析 JUnit XML 自己判，
+  空报告/文件缺失也算失败（"无法确认通过"不等于"通过"）。
+* **事务格式与 Scoreboard 原生兼容**。`record()` 产出的 dict 与
+  `HARNESS_TXN` 同形，直接 `compare_transactions()`，无需转换层。这条在
+  零 EDA 的 CI 里被**真的执行**（import 生成物 → record → 比对），不是注释承诺。
+
 返回体显式区分 `verifies` 与 `does_not_verify`：本工具保证连通性、liveness
 与事务可观测性，**不**验证数据变换正确性（需要上层 golden model）。这一节
 必须看，否则 `errs=0` 会被误读成功能正确。`does_not_verify` 里也写明了

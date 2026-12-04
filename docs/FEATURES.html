@@ -129,6 +129,7 @@ blockquote ul { margin:8px 0; }
     <a class="lv4" href="#diagnose_waveform-波形诊断">diagnose_waveform — 波形诊断</a>
     <a class="lv4" href="#generate_remote_run_script-远程运行脚本生成">generate_remote_run_script — 远程运行脚本生成</a>
     <a class="lv4" href="#emit_harness-可组合多端口-harness">emit_harness — 可组合多端口 harness</a>
+    <a class="lv4" href="#emit_harness---cocotb-python-协同激励层">emit_harness --cocotb — Python 协同激励层</a>
     <a class="lv4" href="#extract_interfaces-多协议接口识别">extract_interfaces — 多协议接口识别</a>
     <a class="lv4" href="#extract_interfaces-多协议接口识别续">extract_interfaces — 多协议接口识别（续）</a>
     <a class="lv5" href="#标准接口-绑定层canonical_iface">标准接口 + 绑定层（canonical_iface）</a>
@@ -329,6 +330,17 @@ result = compare_transactions(txns, expected)      # 顺序敏感、逐条比对
 # result["ok"] / result["matched"] / result["first_mismatch"]</code></pre></div>
 <p>比对区分两种失败（含义完全不同，不能混谈）：<strong>载荷不符</strong> = 数据变换错了 （DUT 逻辑 bug）；<strong>数量不符</strong> = 丢传输/多传输（握手 bug）。且都给出首个不 匹配的位置与原因，而不是一句 <code>mismatch</code>。</p>
 <blockquote><p><strong>工具不提供参考模型</strong>，这是刻意的。参考模型只能来自<strong>设计意图</strong> —— 工具不知道 <code>out_data</code> 该是 <code>s0_data + s1_data</code> 还是 CRC。硬编码一个猜测的 模型会产生两种坏结果：猜错 → 大量假失败让工具不可用；猜对 → 假通过，比 没有更危险。所以 harness <strong>记录</strong>事务，比对交给你（或 LLM 从规格推导）。</p></blockquote>
+<h4 id="emit_harness---cocotb-python-协同激励层"><code>emit_harness --cocotb</code> — Python 协同激励层</h4>
+<p>纯 SV harness 解决了"零悬空"和"结构激励"，但它的激励<strong>写死在 SV 里</strong> —— 要加一个功能检查就得改生成的 SV 源码。协同激励、随机约束、golden model 比对 全都更适合 Python。<code>--cocotb</code> 就是在同一个计划上<strong>再加一层</strong>：</p>
+<div class="code-block"><div class="code-lang">shell</div><pre><code>python3 -m fpga_toolbox emit_harness --rtl-file combo_top.sv \
+    --out-dir /tmp/h --cocotb
+python3 /tmp/h/run_combo_top_cocotb.py     # 需要 cocotb 本体
+# cocotb.combo  interface apb:default: 4 transfer(s)
+# cocotb.combo  interface axi4_stream:s: 4 transfer(s)</code></pre></div>
+<p>产出三件套：</p>
+<div class="table-wrap"><table><thead><tr><th>文件</th><th>职责</th><th>依赖</th></tr></thead><tbody><tr><td><code>harness_txn.py</code></td><td>事务日志（<code>record</code>/<code>transactions</code>/<code>summary</code>）</td><td><strong>无</strong></td></tr><tr><td><code>test_&lt;mod&gt;_cocotb.py</code></td><td>时钟/复位/每接口 driver + 录制 + <code># TODO(golden)</code></td><td><code>cocotb</code></td></tr><tr><td><code>run_&lt;mod&gt;_cocotb.py</code></td><td>启动脚本（<code>cocotb_tools.runner</code>，1.x/2.x 兼容）</td><td><code>cocotb</code></td></tr></tbody></table></div>
+<p>关键设计取舍（每条都对应一个实测踩到的坑）：</p>
+<ul><li><strong>生成零依赖</strong>。生成器只写文本，不 import cocotb。CI 里没有 cocotb，若<p>生成物必须在装了 cocotb 的机器上才验证，"产物可用"就永远不是事实。现在 零 EDA 的 CI 也能生成并静态校验全部产物（连 <code>ast.parse</code> 都跑）。</p></li><li><strong>不依赖 <code>cocotbext-axi</code></strong>。driver 全是手写引脚操作（valid/ready 逐拍<p>握手），只用 cocotb 本体 —— 否则"生成物是否可用"在 CI 里无法验证。</p></li><li><strong>方向是唯一权威</strong>。协议角色表里的"请求侧"<strong>故意包含</strong> <code>tready</code>/<code>pready</code><p>这类回给 DUT 的信号（SV harness 两侧都动）；Python 层只驱 DUT 的 <code>input</code>。不按方向过滤会去写 DUT 输出（多驱动冲突，表现为"驱动不生效"）。 DUT 是 Master 时（请求侧全是 DUT 输出）生成 <code>respond_*</code> 而非 <code>drive_*</code>。</p></li><li><strong>停滞必须 FAIL</strong>。第一版在 <code>ready</code> 恒为 0 的 DUT 上记录了 4 条 transfer<p>并 PASS —— 因为它记录的是"我驱动了什么"，不是"什么完成了"。现在握手 超时会登记到 <code>STALLED</code> 并 assert，驱动立即停止且不记录该拍。</p></li><li><strong>runner 自己定退出码</strong>。<code>cocotb_tools.runner.Runner.test()</code> **只在<p>pytest 下**才把失败测试变成非零退出码；直接 <code>python run_...py</code> 时测试 失败进程照样 exit 0（实测：打印 <code>TESTS=1 PASS=0 FAIL=1</code> 而退出码 0）。 CI 只看退出码，这就是完美假通过。生成的 runner 解析 JUnit XML 自己判， 空报告/文件缺失也算失败（"无法确认通过"不等于"通过"）。</p></li><li><strong>事务格式与 Scoreboard 原生兼容</strong>。<code>record()</code> 产出的 dict 与<p><code>HARNESS_TXN</code> 同形，直接 <code>compare_transactions()</code>，无需转换层。这条在 零 EDA 的 CI 里被<strong>真的执行</strong>（import 生成物 → record → 比对），不是注释承诺。</p></li></ul>
 <p>返回体显式区分 <code>verifies</code> 与 <code>does_not_verify</code>：本工具保证连通性、liveness 与事务可观测性，<strong>不</strong>验证数据变换正确性（需要上层 golden model）。这一节 必须看，否则 <code>errs=0</code> 会被误读成功能正确。<code>does_not_verify</code> 里也写明了 「harness RECORDS transactions but has no reference model」，并附 <code>scoreboard_hint</code> 给出调用示例。</p>
 <p><strong>声明式多阶段编排（<code>phases</code>）带语义校验</strong>。真实分段模块普遍需要分阶段 协同（先写配置并使能 → 再并发灌流并响应 DUT 的读请求 → 最后读状态）， <code>phases</code> 让调用方用声明描述它：</p>
 <div class="code-block"><div class="code-lang">json</div><pre><code>"phases": [

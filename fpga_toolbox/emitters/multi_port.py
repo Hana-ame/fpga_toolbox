@@ -1408,6 +1408,7 @@ def tool_emit_harness(
     project_root: Optional[str] = None,
     param_overrides: Optional[Dict[str, Any]] = None,
     phases: Optional[List[Dict[str, Any]]] = None,
+    cocotb: bool = False,
 ) -> Dict[str, Any]:
     """生成多端口可组合 harness（审计第三部分第一条，P0）。
 
@@ -1420,6 +1421,11 @@ def tool_emit_harness(
     产出：
       * `<out_dir>/tb_<mod>_harness.sv` —— 零悬空的顶层 harness
       * `<out_dir>/run_<mod>_harness.sh` —— 可直接执行的仿真脚本
+      * `cocotb=True` 时**额外**产出 cocotb Python 层（三件套：测试、
+        启动脚本、事务日志模块），见 `emitters/cocotb_harness.py`。
+        纯 SV harness 的激励写死在 SV 里，要加功能检查就得改 SV；cocotb 层
+        让 LLM 只写高层 Python 激励与 golden model 比对。**生成零依赖**：
+        没装 cocotb 也能生成并静态校验产物，只有真正运行才需要。
 
     报告里明确写清"验证了什么/没验证什么"——本工具做的是让 DUT 动起来的
     夹具骨架，数据变换正确性需要上层 golden model。
@@ -1620,6 +1626,34 @@ def tool_emit_harness(
     _os.chmod(script, _os.stat(script).st_mode
               | _stat.S_IXUSR | _stat.S_IXGRP | _stat.S_IXOTH)
 
+    # ---- cocotb Python 层（可选）----
+    # 只在需要时才写：默认产出保持"纯 SV、零 Python 依赖"，因为多数调用方
+    # 只想拿到一个能跑的 harness。要往上补高层协同激励/golden model 时才
+    # 打开 —— 那时 SV 降级为纯容器，行为全在 Python。
+    _cocotb_arts: Dict[str, Any] = {}
+    if cocotb:
+        from .cocotb_harness import emit_cocotb_artifacts
+        try:
+            _cocotb_arts = emit_cocotb_artifacts(
+                plan, od,
+                sources=_ordered_deps,
+                includes=inc_dirs,
+                defines=[d.lstrip("-D") for d in defines_flags],
+                # 含 SV interface 端口时必须 verilator（同 SV harness 的硬约束）
+                simulator="verilator" if _has_svif else "icarus",
+                sv_harness=str(tb_path),
+            )
+        except OSError as exc:      # 磁盘/权限问题不该吞掉已生成的 SV harness
+            notes.append(
+                f"cocotb layer requested but could not be written ({exc}). "
+                f"The SV harness above is complete and runnable.")
+        else:
+            notes.append(
+                "cocotb layer emitted: drive the DUT from Python "
+                f"(cd {od} && python {_P(_cocotb_arts['cocotb_runner']).name}). "
+                "Requires the `cocotb` package at RUN time only - generation "
+                "itself has no cocotb dependency.")
+
     diags = []
     for w in notes:
         diags.append({"severity": "WARNING", "code": "W120", "path": mname,
@@ -1631,7 +1665,8 @@ def tool_emit_harness(
             "module_name": mname,
             "top_name": top,
             "artifacts": {"sv_harness": str(tb_path),
-                          "sim_script": str(script)},
+                          "sim_script": str(script),
+                          **({"cocotb": _cocotb_arts} if _cocotb_arts else {})},
             "interfaces": plan.interfaces,
             "unmodeled_ports": plan.unmodeled,
             "bindings": [b.as_dict() for b in plan.bindings],

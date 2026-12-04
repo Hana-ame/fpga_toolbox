@@ -213,6 +213,14 @@ jobs:
       - name: Cut-point trace capture and replay
         run: python tests/test_trace_replay.py
 
+      # cocotb Python 层（审计四.P0）：生成器零 cocotb 依赖，产物是纯文本。
+      # 该套件在**没有 cocotb 的机器**上同样有效 —— 它屏蔽 cocotb 后跑生成、
+      # 对三份产物做 ast.parse、把 harness_txn 当纯 Python 模块加载并与
+      # compare_transactions 双向比对。"有 cocotb 才跑 core 断言"的分支会自动
+      # 跳过（本仓库 CI 不装 cocotb，这是刻意保持的零依赖口径）。
+      - name: cocotb Python harness layer (codegen without cocotb)
+        run: python tests/test_cocotb_harness.py
+
       # 夹具必须被 git 跟踪：本地读磁盘、CI 读 git 跟踪文件，两者不一致会
       # 本地全绿 / CI 全红（changelog/166 真实事故：15 个 .log 夹具被
       # .gitignore 的 `*.log` 整体忽略，一个都没提交）。
@@ -314,6 +322,7 @@ jobs:
           python tests/test_vendor_stub.py
           python tests/test_sv_iface_expand.py
           python tests/test_trace_replay.py
+          python tests/test_cocotb_harness.py
           python scripts/check_fixtures_tracked.py
 
       # 零 EDA 下 Layer 3 应自动降级为 compileall，Layer 4 应把「必须 fork
