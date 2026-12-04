@@ -646,6 +646,27 @@ def render_replay_driver(
     L.append("// This driver REPLAYS captured stimulus. It contains NO reference")
     L.append("// model: compare `observed_*` against the captured output values")
     L.append("// to detect a behavioral change.")
+    # **有反压时上面的比对说明是错的，必须显式警告**。
+    #
+    # 反压会改变被压信号（通常是 valid/ready）的时序 -> DUT 内部状态机走
+    # 到与录制时不同的路径 -> **观测值不再等于录制值**（实测：`vout` 在
+    # edge 4 从 `1` 变成 `0`）。若不改这句注释，使用者会照它去逐值比对，
+    # 然后把"不一致"当成 DUT 有 bug —— 假差异。
+    #
+    # `_bp_sig` 在下面的反压块才赋值，但这里需要先知道是否有反压：用一个
+    # 局部标志，两处共用。
+    _bp_note = bool(isinstance(backpressure, dict)
+                    and backpressure.get("signal")
+                    and str(backpressure["signal"]) in ins)
+    if _bp_note:
+        L.append("//")
+        L.append(f"// *** BACKPRESSURE ACTIVE on `{backpressure['signal']}` "
+                 f"(prob={float(backpressure.get('probability', 0.3)):.2f}) ***")
+        L.append("// The injected backpressure CHANGES the timing of that")
+        L.append("// signal versus the recorded waveform, so the DUT may take a")
+        L.append("// different path. Do NOT expect `observed_*` to equal the")
+        L.append("// captured values - compare only the FINAL state / protocol")
+        L.append("// invariants, or disable backpressure for value-exact replay.")
     L.append("// ============================================================")
     L.append(f"module {tb_module};")
     L.append(f"  localparam int EDGE_COUNT = {n};")
