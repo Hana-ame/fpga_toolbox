@@ -391,6 +391,74 @@ endmodule
                 f"会让调用方白查一条不存在的 CDC 路径）: {info}")
 
 
+def test_module_qualified_param_key_from_index_repo_is_accepted() -> None:
+    """`index_repo` 的 `instantiation_params` 形式（`sub.DW=32`）必须被接受。
+
+    ## 为什么这是接线缺口（审计二.3「实例参数传播」）
+
+    `index_repo` 输出的 `instantiation_params` 键是
+    `{子模块: [{instance, params}]}`。调用方把它摊平成
+    `param_overrides={'sub.DW': 32}` 传给 `extract_interfaces` 时，
+    键带**模块名前缀**。
+
+    `_apply_param_overrides` 只认裸 `DW`（模块声明过的参数名），于是
+    `sub.DW` 被判成"未知"并剔除 —— 端口宽度**退回默认值 8**，而
+    `applied` 回执里还写着 `sub.DW=32 已生效` 又同时写着
+    `_unknown_param_overrides_=['sub.DW']`，**自相矛盾**。
+
+    实测修前：`ports=[din:8, dout:8, ch_out:2]`（默认值），
+    `applied={"sub.DW":32, "_unknown_":["sub.DW"]}` —— 两个矛盾信号并存。
+
+    判据：
+      1. 点号键生效：端口宽变成 32/32/4；
+      2. `applied` 只写 `DW`/`CH`，**不再有矛盾回执**；
+      3. 真正未知的参数（`NOSUCH`）**仍要报**（防修成"一律接受"）。
+    """
+    from fpga_toolbox.registry import call_tool
+    rtl = """module sub #(parameter DW = 8, parameter CH = 2)(
+  input  logic clk,
+  input  logic [DW-1:0] din,
+  output logic [DW-1:0] dout,
+  output logic [CH-1:0] ch_out
+);
+  assign dout = din;
+  assign ch_out = {CH{1'b1}};
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "sub.sv"
+        f.write_text(rtl)
+
+        # 1. 点号键生效
+        r = call_tool("extract_interfaces",
+                      {"rtl_file": str(f),
+                       "param_overrides": {"sub.DW": 32, "sub.CH": 4}})
+        assert r["ok"], r.get("error")
+        m = r["data"]["modules"][0]
+        widths = {p["name"]: p["width"] for p in m["ports"]}
+        assert widths["din"] == 32 and widths["dout"] == 32, (
+            f"sub.DW=32 没生效，端口宽退回默认值: {widths}")
+        assert widths["ch_out"] == 4, (
+            f"sub.CH=4 没生效: {widths}")
+        applied = m.get("applied_param_overrides") or {}
+        # 2. 回执不再自相矛盾
+        assert "_unknown_param_overrides_" not in applied, (
+            f"`sub.DW` 已生效却被同时报成未知 —— 回执自相矛盾会误导调用方"
+            f"以为参数没应用: {applied}")
+
+        # 3. 真正未知的参数仍要报（防修成"一律接受"）
+        r2 = call_tool("extract_interfaces",
+                       {"rtl_file": str(f),
+                        "param_overrides": {"NOSUCH": 9}})
+        ap2 = r2["data"]["modules"][0].get("applied_param_overrides") or {}
+        assert ap2.get("_unknown_param_overrides_") == ["NOSUCH"], (
+            f"真正的未知参数 NOSUCH 应仍被报出: {ap2}")
+        # 且不生效（端口宽保持默认）
+        w2 = {p["name"]: p["width"] for p in r2["data"]["modules"][0]["ports"]}
+        assert w2["din"] == 8, f"NOSUCH 不该影响端口宽: {w2}"
+
+
 def main() -> int:
     # **逐个显式登记**：scripts/check_zero_eda.py 用正则
     # `^[ \t]+(test_\w+)\s*\(` 静态扫描 main() 里的语句式调用，写成
@@ -409,6 +477,8 @@ def main() -> int:
     test_gated_by_exposes_control_dependency()
     print("== test_unknown_domain_is_explicit_not_guessed ==")
     test_unknown_domain_is_explicit_not_guessed()
+    print("== test_module_qualified_param_key_from_index_repo_is_accepted ==")
+    test_module_qualified_param_key_from_index_repo_is_accepted()
     print("== test_cross_block_reference_records_only_real_crossings ==")
     test_cross_block_reference_records_only_real_crossings()
     print("ALL test_param_and_domain.py TESTS PASSED")

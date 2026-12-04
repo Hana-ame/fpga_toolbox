@@ -943,28 +943,52 @@ def _apply_param_overrides(
     # 父级例化的参数名（`_apply_param_overrides` 的典型来源）误用到子模块上，
     # 那种情况正是要挡住的。
     _declared = set(merged)
+    _modname = str(getattr(mod, "name", "") or "")
     for k, v in param_overrides.items():
+        # **支持 `父模块.参数名` 形式**：`index_repo` 输出的
+        # `instantiation_params` 键是 `{子模块: [{instance, params}]}`，
+        # 调用方把它摊平成 `sub.DW=32` 传进来时，键带模块名前缀。
+        # 只认裸 `DW` 会把这种形式判成"未知"并剔除 —— 而它恰恰是
+        # `instantiation_params` 的典型用法（审计二.3）。
+        _k = str(k)
+        if _k not in _declared and "." in _k:
+            _owner, _pname = _k.split(".", 1)
+            if _owner == _modname and _pname in _declared:
+                _k = _pname
         # 未声明的参数：**在写入之前**就跳过（不进 merged、不进 applied，
         # 也就不进生成物的 #(...)）。判断必须在赋值前 —— 第一版写在赋值
         # 之后，`continue` 成了空操作，覆盖照样写进去了。
-        if str(k) not in _declared:
+        if _k not in _declared:
             continue
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             iv = int(v)
-            merged[str(k)] = iv
-            applied[str(k)] = iv
+            merged[_k] = iv
+            applied[_k] = iv
         elif isinstance(v, str):
             ev = eval_int_expr(v, merged)
             if ev is not None:
-                merged[str(k)] = ev
-                applied[str(k)] = ev
+                merged[_k] = ev
+                applied[_k] = ev
             else:
-                applied[str(k)] = v
+                applied[_k] = v
     # 把"哪些名字没被接受"随返回值送出去。用保留键而不是改函数签名：返回值
     # 已被多处调用（且是 Tuple[mod, applied] 的稳定契约），改签名会波及调用方；
     # 保留键以 `_` 开头且不会与真实参数名冲突（SV 参数名不能以数字外的下划线
     # 开头也合法，但 `_unknown_` 这种双下划线形状在真实 RTL 里不会出现）。
-    _unknown = [str(k) for k in param_overrides if str(k) not in _declared]
+    # 用**剥前缀后**的键判断"没被接受"：`sub.DW` 已映射到 `DW` 并生效，
+    # 不能再把它算成未知（否则 applied 同时写着「DW=32 已生效」和
+    # 「sub.DW 未知」，自相矛盾 —— 实测这个矛盾会误导调用方以为参数没应用）。
+    def _resolved_key(k: str) -> str:
+        if str(k) in _declared:
+            return str(k)
+        if "." in str(k):
+            _owner, _pname = str(k).split(".", 1)
+            if _owner == _modname and _pname in _declared:
+                return _pname
+        return str(k)
+
+    _unknown = [str(k) for k in param_overrides
+                if _resolved_key(str(k)) not in _declared]
     if _unknown:
         applied["_unknown_param_overrides_"] = _unknown
 
