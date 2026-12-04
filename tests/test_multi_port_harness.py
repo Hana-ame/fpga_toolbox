@@ -989,6 +989,75 @@ def test_compare_transactions_detects_payload_and_count_mismatch() -> None:
     assert r4["ok"] is True, f"只比 keys 里的字段时应当相等: {r4}"
 
 
+
+def test_unknown_payload_is_never_a_match_and_never_a_transaction() -> None:
+    """`x` 载荷既不能算"匹配"，也不能算"事务"。
+
+    ## 两个独立的假通过
+
+    1. **`x == x` 判相等。** `compare_transactions` 若只做值比较，两边都是
+       `xxxxxxxx` 时返回 `ok=True, matched=1` —— 一个什么都没核对到的比对
+       被判通过。未定义不是值，`x` 与 `x` 相等不说明任何事。
+    2. **无数据记录混进事务流。** 生成物会对**没有 data 角色**的接口也打
+       `HARNESS_TXN`（证明握手发生了），但旧 `parse_harness_transactions`
+       把它们和真数据事务一起返回。调用方拿 12 条（含 6 条无 data）去比参考
+       模型的 6 条，报"传输数量不符" —— 根因是记录集合混了两类语义。
+
+    这与 218/220 是同一族：**未定义 / 无数据 ≠ 验证通过**。
+    """
+    from fpga_toolbox.emitters.multi_port import (
+        compare_transactions,
+        parse_harness_transactions,
+    )
+
+    # 1a. 两边都是 X -> 不能判相等
+    r = compare_transactions([{"iface": "o", "data": "xxxxxxxx"}],
+                             [{"iface": "o", "data": "xxxxxxxx"}])
+    assert r["ok"] is False, (
+        f"`x` 与 `x` 被判相等 —— 未定义不是值，这是假通过: {r}")
+    assert "no defined value" in r["first_mismatch"]["reason"], r["first_mismatch"]
+
+    # 1b. X 与 0 -> 同样不能相等（这条旧实现已正确，防回退）
+    r2 = compare_transactions([{"iface": "o", "data": "xxxxxxxx"}],
+                              [{"iface": "o", "data": 0}])
+    assert r2["ok"] is False, r2
+
+    # 1c. 正常值仍然要能通过（防止修成"一律失败"）
+    r3 = compare_transactions([{"iface": "o", "data": 0}],
+                              [{"iface": "o", "data": 0}])
+    assert r3["ok"] is True, r3
+    # 1d. 两边都空仍是有效结论（空序列 == 空序列）
+    r4 = compare_transactions([], [])
+    assert r4["ok"] is True, r4
+
+    # 2. 解析层：无数据记录默认不进事务流
+    log = "\n".join([
+        'HARNESS_TXN {"iface":"a","observed":true,"data":"10","edge":1}',
+        'HARNESS_TXN {"iface":"b","observed":false,"edge":2}',
+        'HARNESS_TXN {"iface":"a","observed":true,"data":"11","edge":3}',
+        # 旧生成物没有 observed 字段：靠"有没有 data"回退推断
+        'HARNESS_TXN {"iface":"c","data":"12","edge":4}',
+        'HARNESS_TXN {"iface":"d","edge":5}',
+    ])
+    only_obs = parse_harness_transactions(log)
+    all_rec = parse_harness_transactions(log, observed_only=False)
+    assert len(only_obs) == 3, (
+        f"默认应只返回带数据的观测事务，实际 {len(only_obs)}: {only_obs}")
+    assert len(all_rec) == 5, (
+        f"`observed_only=False` 应返回全部记录，实际 {len(all_rec)}")
+    # 每条都带显式的 observed 标记，调用方不用靠字段缺失去猜
+    assert all("observed" in r for r in all_rec), all_rec
+    assert all(r["observed"] is True for r in only_obs), only_obs
+
+    # 3. 用过滤后的列表比对，数量不再被无数据记录干扰
+    expected = [{"iface": "a", "data": 16},
+                {"iface": "a", "data": 17},
+                {"iface": "c", "data": 18}]
+    r5 = compare_transactions(only_obs, expected)
+    assert r5["ok"] is True, (
+        f"过滤后的观测事务应当与参考模型对上: {r5}\n{only_obs}")
+
+
 def test_compare_transactions_refuses_degenerate_keys() -> None:
     """`keys` 退化成"什么都不比"时必须**拒绝**，不能回 ok。
 
@@ -1249,6 +1318,7 @@ def main() -> int:
     test_compare_transactions_detects_payload_and_count_mismatch()
     print("== test_compare_transactions_refuses_degenerate_keys ==")
     test_compare_transactions_refuses_degenerate_keys()
+    test_unknown_payload_is_never_a_match_and_never_a_transaction()
     print("== test_invalid_phase_plan_is_rejected ==")
     test_invalid_phase_plan_is_rejected()
     print("== test_duplicate_phase_interface_is_rejected ==")

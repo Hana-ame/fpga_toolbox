@@ -158,6 +158,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "actual_txns": {"type": "array", "items": {"type": "object"}, "description": "Pre-parsed list of actual transaction dicts (alternative to actual_log)."},
                 "expected_txns": {"type": "array", "items": {"type": "object"}, "description": "Optional list of expected golden-model transaction dicts to diff against actual transactions."},
                 "keys": {"type": "array", "items": {"type": "string"}, "description": "Optional fields to compare per transaction (default ['iface', 'data'])."},
+                "include_unobserved": {"type": "boolean", "description": "Also compare transactions recorded WITHOUT a payload (interfaces with no data role: the record only proves a handshake happened). Default false, because mixing them in makes the counts mismatch and reports a spurious 'transfer count differs'. Set true only when every handshake event matters."},
             },
             "required": [],
             "additionalProperties": False,

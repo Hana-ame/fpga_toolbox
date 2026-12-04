@@ -659,6 +659,7 @@ def main() -> int:
         test_ahb_non_idle_then_idle_not_deadlock(_tdp)
         test_ahb_real_deadlock_reports_signal_name_not_vcd_id(_tdp)
         test_stuck_signals_detects_never_toggling_signal(_tdp)
+        test_stuck_signal_frozen_at_x_is_not_called_a_constant(_tdp)
         test_scope_full_chain_not_truncated(_tdp)
     print("\nALL WAVEFORM DIAG TESTS PASSED")
     return 0
@@ -842,6 +843,54 @@ def test_stuck_signals_detects_never_toggling_signal(tmp_path):
     # the reported value must come from scan["prev_value"] (would KeyError before fix 2)
     ent = [x for x in stuck["signals"] if "never_toggles" in x["signal"]][0]
     assert ent.get("value") is not None, ent
+
+
+
+def test_stuck_signal_frozen_at_x_is_not_called_a_constant(tmp_path):
+    """冻结在 `x` 的信号不是"常量"——它没有值。
+
+    旧 `stuck_signals.interpretation` 无条件写「可能是常量、未驱动或被
+    optimize 掉了」。但一个从头到尾都是 `x` 的信号**不是常量**：读者会以为
+    DUT 把它固定住了（设计意图），实际是没驱动 —— 排查方向完全相反。
+
+    这与 218/219/220/221 同族：**未定义不是值**，在波形诊断层也要分开表述。
+
+    判据（三条互相独立）：
+      1. 恒定 X 的信号要标 `unknown=True`；
+      2. 顶层 `unknown_count` 要数出它们；
+      3. 措辞必须提到 X/Z 未驱动，**不得**只说是常量。
+    反向（防"一律说成 X"）：恒定确定值的信号不得被标 unknown。
+    """
+    from fpga_toolbox.registry import call_tool
+
+    sigs = ('$var wire 1 ! clk $end\n'
+            '$var wire 8 " frozen_x $end\n'
+            '$var wire 1 # frozen_zero $end\n')
+    # frozen_x 只在 t=0 是 x 后再无赋值（VCD 省略 = 保持），frozen_zero 恒 0
+    body = ("#0\n0!\nbxxxxxxxx \"\n0#\n"
+            "#5\n1!\n#10\n0!\n#15\n1!\n")
+    vcd = _gen_vcd(tmp_path, body, sigs)
+    d = (call_tool("diagnose_waveform",
+                   {"waveform_path": str(vcd)}).get("data") or {})
+    stuck = d.get("stuck_signals") or {}
+    by_name = {x["signal"]: x for x in stuck.get("signals", [])}
+    fx = [v for k, v in by_name.items() if "frozen_x" in k]
+    fz = [v for k, v in by_name.items() if "frozen_zero" in k]
+    assert fx, f"frozen_x 应被检出为从未翻转: {stuck}"
+    assert fz, f"frozen_zero 应被检出为从未翻转: {stuck}"
+
+    # 1. X 的那个必须带 unknown 标记
+    assert fx[0].get("unknown") is True, (
+        f"恒定为 X 的信号没有标 unknown —— 会被读成\"常量\": {fx[0]}")
+    # 2. 确定值那个**不得**被标 unknown（防"一律说成未驱动"）
+    assert not fz[0].get("unknown"), (
+        f"恒定确定值被误标成 unknown: {fz[0]}")
+    # 3. 顶层计数与措辞
+    assert stuck.get("unknown_count") == 1, (
+        f"unknown_count 应为 1，实际 {stuck.get('unknown_count')}: {stuck}")
+    interp = stuck.get("interpretation") or ""
+    assert ("X/Z" in interp) or ("未驱动" in interp), (
+        f"措辞没有区分 X/Z 未驱动与确定值常量: {interp}")
 
 
 def test_handshake_deadlock_always_ready_not_false_positive(tmp_path):

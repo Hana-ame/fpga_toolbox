@@ -1009,6 +1009,7 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
                      + ',' + _esc + 'kind' + _esc + ':' + _esc + f'{proto}' + _esc
                      + ',' + _esc + 'group' + _esc + ':' + _esc + f'{group}' + _esc
                      + ',' + _esc + 'sig' + _esc + ':' + _esc + f'{_dat}' + _esc
+                     + ',' + _esc + 'observed' + _esc + ':true'
                      + ',' + _esc + 'data' + _esc + ':' + _esc + '%0h' + _esc + ','
                      + _esc + 'edge' + _esc + ':%0d}", '
                      f'{_dat_sig}, txn_seq);')
@@ -1016,10 +1017,20 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
         else:
             L.append(f"    if ({_cond}) begin")
             L.append("      txn_seq++;")
+            # **没有 data 角色的接口也必须标记出来。**
+            #
+            # 这类记录（例如只暴露 valid/ready 的握手）证明"发生了一次
+            # 握手"，但没有携带任何可核对的数据。下游 `compare_transactions`
+            # 若把它当普通事务，数量会对不上、报"传输数量不符" —— 而根因
+            # 是调用方拿了不含数据的记录去比对（changelog 221 实测）。
+            #
+            # 显式加 `"observed": false` 而不是靠"缺少 data 字段"让调用方
+            # 自己猜：字段缺失是隐式契约，改一次生成物就可能变。
             L.append('      $display("HARNESS_TXN {'
                      + _esc + 'iface' + _esc + ':' + _esc + f'{iface_id}' + _esc
                      + ',' + _esc + 'kind' + _esc + ':' + _esc + f'{proto}' + _esc
                      + ',' + _esc + 'group' + _esc + ':' + _esc + f'{group}' + _esc
+                     + ',' + _esc + 'observed' + _esc + ':false'
                      + ',' + _esc + 'edge' + _esc + ':%0d}", txn_seq);')
             L.append("    end")
         L.append("  end")
@@ -2052,8 +2063,32 @@ def tool_emit_harness(
 # ---------------------------------------------------------------------------
 # 事务解析与跨接口 Scoreboard 比对（审计三.2：功能级验证）
 # ---------------------------------------------------------------------------
-def parse_harness_transactions(log_text: str) -> List[Dict[str, Any]]:
+def parse_harness_transactions(log_text: str, *,
+                               observed_only: bool = True) -> List[Dict[str, Any]]:
     """从 harness 的 stdout 里解析出事务记录。
+
+    ## `observed_only`：默认只返回**带数据**的观测事务
+
+    生成物会打两类 `HARNESS_TXN` 行：
+
+      * `"observed": true` + `"data": "<hex>"` —— 握手完成且读到了载荷；
+      * `"observed": false`                 —— 握手完成了，但该接口没有数据
+        角色（例如只暴露 valid/ready）。这类记录证明"发生了一次握手"，
+        **却没有携带任何可核对的值**。
+
+    旧实现把两者一起返回，调用方拿 `compare_transactions(txns, expected)`
+    时数量必然对不上（实测 12 条记录里 6 条不含 data，比对报"传输数量
+    不符" —— 根因是调用方把不含数据的记录当成了事务，而报告只字未提）。
+
+    默认只返回观测事务，与 `checks` 的口径一致（"核对到的确定值"）。
+    需要看全部握手事件时传 `observed_only=False`。
+    """
+    return _parse_txn_log(log_text, observed_only=observed_only)
+
+
+def _parse_txn_log(log_text: str, *,
+                   observed_only: bool = True) -> List[Dict[str, Any]]:
+    """`parse_harness_transactions` 的实现体（保留旧文档字符串结构）。
 
     harness 每次成功握手打一行：
         HARNESS_TXN {"iface": "axi4_stream:s0_axis", "kind": "axi4_stream",
@@ -2085,6 +2120,14 @@ def parse_harness_transactions(log_text: str) -> List[Dict[str, Any]]:
                     rec["data"] = int(_s, 16)
                 else:
                     rec["has_unknown"] = True
+            # **`observed` 显式字段优先，缺失时退回"有没有 data"的推断**
+            # （旧生成物没有这个字段，不能让它们突然全部消失）。
+            _obs = rec.get("observed")
+            if _obs is None:
+                _obs = ("data" in rec)
+            if observed_only and not _obs:
+                continue
+            rec["observed"] = bool(_obs)
             out.append(rec)
     return out
 
@@ -2180,6 +2223,34 @@ def compare_transactions(
             "keys": list(_keys),
         }
 
+    # **含 X/Z 的载荷不能参与"相等"判定**：`x` 与 `x` 相等等于
+    # "未定义 == 未定义"，一个什么都没核对到的比对会 `ok=True`
+    # （实测 changelog 221：两边都是 `xxxxxxxx` 时返回 ok=True, matched=1）。
+    #
+    # 这与 218/220 同一条原则：**未定义不是值**。整条记录里只要有一个
+    # X 载荷，就该报"实际侧无法比对"，而不是拿它去和参考模型配对。
+    _x_idx = [i for i, r in enumerate(actual)
+              if any(str((r or {}).get(k, "")).strip().lower().find("x") >= 0
+                     or str((r or {}).get(k, "")).strip().lower().find("z") >= 0
+                     for k in _keys if k == "data")]
+    if _x_idx:
+        return {
+            "ok": False,
+            "matched": 0,
+            "total_expected": len(expected),
+            "total_actual": len(actual),
+            "first_mismatch": {
+                "index": _x_idx[0],
+                "reason": ("the actual transaction carries `x`/`z` in its payload, "
+                           "so it has no defined value to compare. `x == x` is NOT "
+                           "a match - it means the DUT drove nothing readable. "
+                           "Fix the DUT/reset so the payload is defined, or "
+                           "exclude those interfaces from this comparison."),
+                "actual": dict(actual[_x_idx[0]] or {}),
+            },
+            "keys": list(_keys),
+        }
+
     def _sig(rec: Dict[str, Any]) -> Tuple[Any, ...]:
         return tuple(_norm(rec.get(k)) if k == "data" else rec.get(k) for k in _keys)
 
@@ -2233,8 +2304,15 @@ def tool_compare_harness_transactions(
     actual_txns: Optional[List[Dict[str, Any]]] = None,
     expected_txns: Optional[List[Dict[str, Any]]] = None,
     keys: Optional[List[str]] = None,
+    include_unobserved: bool = False,
 ) -> Dict[str, Any]:
-    """MCP 工具入口：解析 HARNESS_TXN 仿真日志并与 golden model 期望事务比对。"""
+    """MCP 工具入口：解析 HARNESS_TXN 仿真日志并与 golden model 期望事务比对。
+
+    `include_unobserved` 默认为 False：只比对**带数据**的观测事务。生成物对
+    没有 data 角色的接口也会打 `HARNESS_TXN`（仅证明握手发生），把它们混进
+    比对会让数量不符、报"传输数量不符"而根因是记录语义不同
+    （changelog 221）。需要看全部握手事件时置 True。
+    """
     from ..core.types import err_result, ok_result
 
     if actual_txns is None and actual_log is None:
@@ -2242,7 +2320,9 @@ def tool_compare_harness_transactions(
             "compare_harness_transactions",
             "Provide either actual_log (raw simulation stdout) or actual_txns (parsed list).",
         )
-    parsed = list(actual_txns) if actual_txns is not None else parse_harness_transactions(actual_log or "")
+    parsed = (list(actual_txns) if actual_txns is not None
+              else parse_harness_transactions(actual_log or "",
+                                              observed_only=not include_unobserved))
     if expected_txns is None:
         return ok_result(
             "compare_harness_transactions",
@@ -2250,6 +2330,7 @@ def tool_compare_harness_transactions(
                 "parsed_count": len(parsed),
                 "transactions": parsed,
                 "compared": False,
+                "include_unobserved": bool(include_unobserved),
             },
         )
     cmp_keys = tuple(keys) if keys else ("iface", "data")

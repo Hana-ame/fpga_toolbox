@@ -280,7 +280,17 @@ def diagnose_waveform(
             # stuck 依旧全空（假阴性）。改为 case-insensitive basename 匹配。
             if name.split(".")[-1].lower() not in {x.lower() for x in signals}:
                 continue
-        stuck.append({"signal": name, "value": scan["prev_value"].get(idc)})
+        _sv = scan["prev_value"].get(idc)
+        # **冻结在 X 与冻结在确定值是两种不同结论，必须分开说。**
+        #
+        # 旧的解释文案只写"可能是常量、未驱动或被 optimize 掉了" —— 而一个
+        # 从头到尾都是 `x` 的信号**不是常量**：它压根没有值。读者看到
+        # "常量"会以为 DUT 把它固定住了（设计意图），实际是没驱动。
+        # 这与 218/219/220/221 同族：**未定义不是值**。
+        _stuck_entry = {"signal": name, "value": _sv}
+        if isinstance(_sv, str) and any(c in _sv.lower() for c in "xz"):
+            _stuck_entry["unknown"] = True
+        stuck.append(_stuck_entry)
 
     # ---- 结论 3：握手死锁（VALID 拉高后 READY 从未拉高 / AHB-Lite HTRANS 非_idle 而 HREADY 低）----
     deadlocks = (_find_handshake_deadlocks(scan) + _find_apb_deadlocks(scan)
@@ -330,8 +340,20 @@ def diagnose_waveform(
         "stuck_signals": {
             "count": len(stuck),
             "signals": stuck[:20],
+            "unknown_count": sum(1 for x in stuck if x.get("unknown")),
+            # **三种成因分开表述**，因为它们对使用者的含义完全不同：
+            #   * 确定值恒定 -> 常量 / 被 optimize 掉（可能正常）；
+            #   * 恒定 X     -> 未驱动（几乎一定是 bug，且比"常量"严重）；
+            #   * 有翻转      -> 正常。
+            # 旧文案把前两者合称"可能是常量"，会把"没驱动"误导成"设计使然"。
             "interpretation": (
-                "这些信号在整个窗口内从未翻转，可能是常量、未驱动或被 optimize 掉了。"
+                ("这些信号在整个窗口内从未翻转。其中 "
+                 f"{sum(1 for x in stuck if x.get('unknown'))} 个恒定为 X/Z "
+                 "（未驱动，不是常量 —— 标了 unknown=true）；其余为确定值常量"
+                 "或被 optimize 掉。")
+                if any(x.get("unknown") for x in stuck) else
+                ("这些信号在整个窗口内从未翻转，但都是确定值 —— 可能是常量或"
+                 "被 optimize 掉了。")
                 if stuck else "无恒定信号（所有被观测信号都至少翻转一次）。"),
         },
     }
