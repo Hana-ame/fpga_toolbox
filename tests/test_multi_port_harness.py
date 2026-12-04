@@ -440,6 +440,21 @@ def test_undrivable_dut_reports_zero_drivers_explicitly() -> None:
         assert "NO interface driver" in msgs, (
             f"a zero-driver harness must say so explicitly: {msgs[:300]}")
 
+        # 3b) **所有** verifies 陈述都必须与"零驱动"一致。
+        # 上一条只查了"激励"那句；实测同一份报告里还有另一句
+        # "every successful transfer is recorded as a HARNESS_TXN JSON line"
+        # —— 零驱动时不可能有任何成功握手，所以这句也是空话（实跑 0 条 TXN）。
+        # 教训：修"报告自相矛盾"时要**逐条**核对整个 verifies 列表，
+        # 只改被抓到的那一句，剩下的照样在说谎。
+        txn_claims = [v for v in (d.get("verifies") or []) if "TXN" in v]
+        assert txn_claims, "verifies should mention transaction recording at all"
+        assert not any("every successful transfer is recorded" in v
+                       for v in txn_claims), (
+            f"with zero drivers there can be no successful transfer, so claiming "
+            f"records is a lie: {txn_claims}")
+        assert any("NO transaction is recorded" in v for v in txn_claims), (
+            f"must state that no transaction is recorded: {txn_claims}")
+
         # 4) 相反：有可驱动接口的 DUT 不得出现上面任何一条
         f2 = tdp / "full.sv"
         f2.write_text(

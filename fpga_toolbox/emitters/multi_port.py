@@ -1815,9 +1815,16 @@ def tool_emit_harness(
                  "(all partial/unsupported), so checks=0 and no stimulus "
                  "reached the DUT"),
                 "no multi-driver conflict (DUT outputs are read, not driven)",
-                "every successful transfer is recorded as a HARNESS_TXN JSON "
-                "line (parse with parse_harness_transactions, compare with "
-                "compare_transactions)",
+                # 同一条"按实际情况表述"的规则：零驱动时**不会有任何传输**，
+                # 此时声称"每次成功传输都被记录"是空话（实测 0 条 HARNESS_TXN）。
+                # 前一句已经说了 NOTHING was driven，这里再补一句会让报告看起来
+                # 像"记录了东西，只是没比对" —— 比不说更误导。
+                ("every successful transfer is recorded as a HARNESS_TXN JSON "
+                 "line (parse with parse_harness_transactions, compare with "
+                 "compare_transactions)"
+                 if _driven_iface_count else
+                 "NO transaction is recorded either (nothing was driven, so no "
+                 "handshake can succeed) - do not expect HARNESS_TXN lines"),
             ],
             "does_not_verify": [
                 "data transformation correctness - the harness RECORDS "

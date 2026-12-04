@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **214** · [修报告矛盾时要**逐条**核对，别只改被抓到的那一句](changelog/214-all-verifies-claims-must-hold.md)
 - **213** · [`checks=0` 的两义 + 报告自相矛盾](changelog/213-checks-zero-ambiguity-and-verifies-contradiction.md)
 - **212** · [未知参数覆盖被原样写进例化，导致生成的 harness 编译失败](changelog/212-unknown-param-override-breaks-elaboration.md)
 - **211** · ["只驱动不比对"的回放 + 未知算子静默返回空列表](changelog/211-empty-output-replay-and-unknown-ops.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **205** · [代码自查：预处理器两个漏展开 + scope 声明模型错误](changelog/205-code-review-preprocessor-and-scope.md)
 - **204** · [`emit_testbench` 拒绝 SV interface 端口时，必须指出真能跑通的那条路](changelog/204-interface-rejection-points-at-harness.md)
 - **203** · [切面回放真的能按实例路径截取了：裸实例名 + 共享 id 码](changelog/203-trace-replay-instance-scope.md)
-- **202** · [内置解析器补预处理器：`-D` / `` `ifdef `` 在零 EDA 路径上生效](changelog/202-builtin-preprocessor-ifdef.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
