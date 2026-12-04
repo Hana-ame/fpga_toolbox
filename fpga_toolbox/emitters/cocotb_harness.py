@@ -75,12 +75,27 @@ _RESPONSE_DATA_CANONS = (
 #: 通用接口（非标准总线）的驱动语义。
 #:
 #: 键是 `generic_iface.classify_generic()` 给出的 kind；值是
-#: `(请求侧角色, 响应 ready 角色或 None, 采样数据角色或 None)`。
-#: 标准总线走 `_dut_facing_request_members()` 的协议表，不在这里。
-_GENERIC_SPEC: Dict[str, Tuple[Sequence[str], Optional[str], Optional[str]]] = {
-    "handshake": (("valid",), "ready", "data"),
-    "mem_port": (("wr_en", "rd_en", "addr", "wdata"), None, "rdata"),
-    "ctrl_status": (("start",), "done", None),
+#: `(请求侧角色, 是否等握手, 采样角色)`。标准总线走
+#: `_dut_facing_request_members()` 的协议表，不在这里。
+#:
+#: 第二个元素**不是**"ready 信号名"而是"这个接口是否真有握手" —— 这个区分
+#: 是踩出来的：`ctrl_status` 的 `done` 是**完成状态位**，不是流控信号。
+#: 第一版把它当 ready 去 `_wait_high(dut, 'done')`，于是：
+#:
+#:   * DUT 的 `done` 依赖 `cfg_en`，而 `cfg` 接口没被驱动（`x`）；
+#:   * `x` 永远等不到高电平 -> 判定"握手停滞" -> 测试 FAIL，
+#:     报 "handshake never completed on: ctrl_status:default"。
+#:
+#: 症状指向 ctrl_status，根因在 cfg —— 一个无流控的控制口被当成流控口。
+#: 真实协议里 `start` 之后确实要等 `done`，但那是**有界等待后报告**，
+#: 不是"没等到就判失败"。
+_GENERIC_SPEC: Dict[str, Tuple[Sequence[str], bool, Optional[str]]] = {
+    "handshake": (("valid",), True, "data"),
+    "mem_port": (("wr_en", "rd_en", "addr", "wdata"), False, "rdata"),
+    # `done`/`busy` 是状态位，没有流控语义 —— 有界等待后如实报告即可。
+    "ctrl_status": (("start",), False, None),
+    # 纯配置口：完全没有请求/响应概念，只驱动它的输入并采样输出。
+    "cfg": ((), False, None),
 }
 
 
@@ -211,6 +226,13 @@ def _request_members(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
     rm = iface.get("role_map") or {}
     proto = str(iface.get("protocol") or "")
     kind = str(iface.get("kind") or "")
+    if kind == "generic" and proto == "cfg":
+        # 纯配置口没有"请求侧角色"可言 —— 它的全部输入都是配置字。
+        # 不驱它们的话 DUT 的 cfg_* 输入是 `x`，而 `x` 会顺着组合逻辑污染
+        # 每一个依赖配置的输出（实测：`cfg_en` 为 x -> `done` 为 x ->
+        # `out_valid` 为 x），症状是"其它接口莫名其妙停滞"。
+        return [str(pn) for pn in rm.values()
+                if pn and _dir_of(plan, str(pn)) != "output"]
     if kind == "generic":
         spec = _GENERIC_SPEC.get(proto)
         canons = spec[0] if spec else ()
@@ -224,6 +246,39 @@ def _request_members(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
         if _dir_of(plan, pn) == "output":
             continue          # DUT 自己驱动它，Python 只能读
         out.append(pn)
+    return out
+
+
+def _held_members(iface: Dict[str, Any], plan: HarnessPlan,
+                  request: Sequence[str]) -> List[str]:
+    """该接口里属于 DUT input、但**不在**协议动作序列里的成员（需保持驱动）。
+
+    ## 为什么必须有这一层
+
+    一个接口的 `role_map` 不止有协议动作信号，还常有配置字。实测形态：
+
+        ctrl_status: {start: start, done: done, cfg: cfg_mode}
+
+    `start` 是动作、`done` 是状态，而 `cfg_mode` 是**配置字**。只驱动协议
+    动作（`start`）的话 `cfg_mode` 悬空成 `x`，于是任何依赖它的输出都变成
+    `x`：
+
+        assign out_valid = cfg_en && (cfg_mode != 4'd0);   // -> x
+
+    `x` 在 cocotb 里被 `_get` 读成 0，于是握手接口一次事务都观测不到 ——
+    症状是"handshake:out 停滞"，根因在 `ctrl_status` 的一个配置字上。
+
+    一般原则：**被建模接口的每一个 DUT input 都必须被驱动**。协议角色表
+    只决定"哪些信号按哪一种节拍驱动"，不决定"要不要驱动"。
+    """
+    rm = iface.get("role_map") or {}
+    out: List[str] = []
+    for pn in rm.values():
+        name = str(pn)
+        if not name or name in out or name in request:
+            continue
+        if _dir_of(plan, name) == "input":
+            out.append(name)
     return out
 
 
@@ -277,15 +332,34 @@ def _pick(iface: Dict[str, Any], candidates: Sequence[str],
     return None
 
 
+def _has_handshake(iface: Dict[str, Any]) -> bool:
+    """该接口是否真有流控握手（`valid`/`ready` 那种），而不是状态位。
+
+    generic 接口里只有 `handshake` 类有流控；`mem_port` 是固定时序读写、
+    `ctrl_status` 的 `done`/`busy` 是状态位、`cfg` 根本没响应侧。把状态位
+    当握手去等会产出"停滞"假失败（实测：`done` 依赖未驱动的 `cfg_en`）。
+    标准总线一律有握手。
+    """
+    if str(iface.get("kind") or "") != "generic":
+        return True
+    spec = _GENERIC_SPEC.get(str(iface.get("protocol") or ""))
+    return bool(spec and spec[1])
+
+
 def _ready_signal(iface: Dict[str, Any], request: Sequence[str],
                   plan: HarnessPlan) -> Optional[str]:
-    """这一层该等的"这一拍完成"信号（必须是 DUT 驱动的信号）。"""
+    """这一层该等的"这一拍完成"信号（必须是 DUT 驱动的信号）。
+
+    generic 接口只在 `_has_handshake()` 为真时有意义；否则返回 None，
+    调用方走"固定拍数"分支。
+    """
     kind = str(iface.get("kind") or "")
     if kind == "generic":
-        spec = _GENERIC_SPEC.get(str(iface.get("protocol") or ""))
-        canon = spec[1] if spec else None
-        pn = _role(iface, canon) if canon else None
-        return pn if pn and pn not in request else None
+        if not _has_handshake(iface):
+            return None
+        rm = iface.get("role_map") or {}
+        pn = str(rm.get("ready") or "") or None
+        return pn if pn and pn not in request and _dir_of(plan, pn) != "input" else None
     for canon in _RESPONSE_READY_CANONS:
         pn = _role(iface, canon)
         if pn and pn not in request and _dir_of(plan, pn) != "input":
@@ -663,9 +737,64 @@ def _driver_lines(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
         L.append("    # could not map its ports to a known protocol role.")
         return L
 
+    # ---- ctrl_status：脉冲 start，然后**有界**等 done/busy 并如实报告 ----
+    # `done`/`busy` 是状态位而非流控信号：等不到只报告，不能判失败
+    # （见 `_has_handshake` 的说明）。这与 SV harness 的 HARNESS_CTRL_DONE 同义。
+    if str(iface.get("kind") or "") == "generic" and proto == "ctrl_status":
+        status = _role(iface, "done") or _role(iface, "busy")
+        held = _held_members(iface, plan, req)
+        L.append(f"    ctrl = {tuple(req)!r}")
+        L.append(f"    held = {tuple(held)!r}")
+        L.append(f"    status = {status!r}")
+        L.append(f"    clk = {clk!r}")
+        L.append("    # Configuration words carried by this interface must be")
+        L.append("    # driven too: leaving them at `x` poisons every output that")
+        L.append("    # depends on them (measured: an undriven cfg_mode made an")
+        L.append("    # unrelated handshake interface look stalled).")
+        L.append("    for i, nm in enumerate(held):")
+        L.append("        _set(dut, nm, 1)")
+        L.append("    for nm in ctrl:")
+        L.append("        _set(dut, nm, 1)")
+        L.append("    await _tick(dut, clk)")
+        L.append("    for nm in ctrl:")
+        L.append("        _set(dut, nm, 0)")
+        L.append("    completed = False")
+        L.append("    if status:")
+        L.append("        for _ in range(64):")
+        L.append("            await _tick(dut, clk)")
+        L.append("            if _get(dut, status, 0):")
+        L.append("                completed = True")
+        L.append("                break")
+        L.append("    record(" + repr(iface_id) + ", completed=completed)")
+        L.append("    if status and not completed:")
+        L.append("        # Reported, NOT failed: the status bit may legitimately")
+        L.append("        # need a configuration this structural harness does not set.")
+        L.append(f"        dut._log.warning('%s: {status} did not assert within 64 "
+                 f"cycles', {iface_id!r})")
+        L.append("    # TODO(golden): assert the completion time and any status")
+        L.append("    # outputs your reference model specifies.")
+        return L
+
+    # ---- cfg：纯配置口，把输入打上非零值并保持 ----
+    # 保持而不是打完就清：配置字在整个数据面运行期间都要有效，清掉会让
+    # 后续依赖配置的接口看到"未使能"。
+    if str(iface.get("kind") or "") == "generic" and proto == "cfg":
+        L.append(f"    cfg_ports = {tuple(req)!r}")
+        L.append("    for i, nm in enumerate(cfg_ports):")
+        L.append("        _set(dut, nm, 1 if i == 0 else (i & 1))")
+        L.append(f"    await _tick(dut, {clk!r}, 2)")
+        L.append("    # NOTE: values are held, not pulsed - a configuration that")
+        L.append("    # disappears mid-run makes downstream interfaces look disabled.")
+        L.append(f"    record({iface_id!r}, configured=list(cfg_ports))")
+        L.append("    # TODO(golden): drive the exact configuration your reference")
+        L.append("    # model assumes, then check the datapath it enables.")
+        return L
+
     # 请求侧：1-bit 当控制信号（置 1 表示发起），多 bit 打递增载荷。
     ctrl = [p for p in req if _width_of(plan, p) <= 1]
     payload = [p for p in req if _width_of(plan, p) > 1]
+    # 非动作类的 DUT input（配置字/边带）也必须驱动，见 `_held_members`。
+    held = _held_members(iface, plan, req)
     ready = _ready_signal(iface, req, plan)
     # 采样信号**必须**是 DUT 的 output 或方向未知 —— 采一个 Python 自己刚
     # 写进去的 input 会永远对得上，制造假通过。优先挑 DUT 实际驱动的那个。
@@ -674,11 +803,18 @@ def _driver_lines(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
               or _sample_signal(iface, plan))
     L.append(f"    ctrl = {tuple(ctrl)!r}")
     L.append(f"    payload = {tuple(payload)!r}")
+    L.append(f"    held = {tuple(held)!r}")
     L.append(f"    ready = {ready!r}")
     L.append(f"    sample = {sample!r}")
     L.append(f"    clk = {clk!r}")
     L.append("    if not ctrl and not payload:")
     L.append("        return")
+    L.append("    # Non-action DUT inputs (configuration/sideband) are held high for")
+    L.append("    # the whole run: leaving them at `x` silently poisons downstream")
+    L.append("    # logic, and `x` reads as 0 in Python so the symptom appears on a")
+    L.append("    # DIFFERENT interface than the undriven one.")
+    L.append("    for nm in held:")
+    L.append("        _set(dut, nm, 1)")
     L.append("    for i in range(beats):")
     L.append("        for nm in ctrl:")
     L.append("            _set(dut, nm, 1)")

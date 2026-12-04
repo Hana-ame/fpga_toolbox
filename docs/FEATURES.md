@@ -446,6 +446,23 @@ python3 /tmp/h/run_combo_top_cocotb.py     # 需要 cocotb 本体
   `HARNESS_TXN` 同形，直接 `compare_transactions()`，无需转换层。这条在
   零 EDA 的 CI 里被**真的执行**（import 生成物 → record → 比对），不是注释承诺。
 
+**通用接口 BFM 的四个坑**（每条都对应一个实测缺陷，见 changelog/201）：
+
+* `cfg` 类接口必须驱动。`generic_iface` 分四类（`handshake`/`mem_port`/
+  `ctrl_status`/`cfg`），`cfg` 没有"请求侧角色"，只写 `NOT_DRIVEN` 会让配置
+  输入悬空成 `x`。实测链：`cfg_en=x -> done=x -> ctrl_status 判停滞`、
+  `cfg_en=x -> out_valid=x -> handshake 零事务` —— 症状指向别的接口，根因在
+  这条被"如实登记后忽略"的 `cfg` 上。
+* `done`/`busy` 是**状态位**不是流控。流控超时该 **FAIL**（DUT 没接收激励，
+  什么都没验证）；状态位超时该**报告**（它可能需要本层没设置的前置配置）。
+  两者混谈会产生假失败。
+* 一般原则：**被建模接口的每一个 DUT input 都必须驱动**。协议角色表只决定
+  "按哪种节拍驱动"，不决定"要不要驱动" —— `cfg_mode` 挂在 `ctrl_status`
+  名下却不属动作/状态信号，只驱 `start` 时它悬空，照样毒化下游输出。
+* `.f` 的 `+define+` 必须透传到 cocotb runner。真实 RTL 用 `` `ifdef `` 切换
+  **端口位宽**，宏没传进去则 AST 与综合形态不一致，跑起来只是位宽截断/`x`，
+  错误信息完全指不到"宏没传"。
+
 返回体显式区分 `verifies` 与 `does_not_verify`：本工具保证连通性、liveness
 与事务可观测性，**不**验证数据变换正确性（需要上层 golden model）。这一节
 必须看，否则 `errs=0` 会被误读成功能正确。`does_not_verify` 里也写明了

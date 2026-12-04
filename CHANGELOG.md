@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **201** · [cocotb 通用 BFM 补齐：cfg 接口未被驱动 + `done` 被误当流控](changelog/201-cocotb-generic-bfm-coverage.md)
 - **200** · [`emit_harness --cocotb`：Python 协同激励层（审计四.P0 的最后一环）](changelog/200-cocotb-python-harness-layer.md)
 - **199** · [`emit_harness` 的 `phases` 语义校验](changelog/199-phases-semantic-validation.md)
 - **198** · [切面回放的两个修复：`fscanf` 换行转义 + `module` 字段被覆盖成空](changelog/198-replay-boundary-and-module-field.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **192** · [修复 `struct packed` 端口位宽退化与 SV `interface` 任务名错配](changelog/192-harness-struct-packed-and-sv-interface.md)
 - **191** · [`multi_port` 标准总线驱动器方向感知（支持 DUT=Master）](changelog/191-harness-master-slave-direction-aware.md)
 - **190** · [`multi_port` 夹具接入 `clock_domains` 按接口分域驱动与监测](changelog/190-harness-per-interface-clock-domain.md)
-- **189** · [实例参数覆盖 `param_overrides` 全链路传播](changelog/189-param-override-propagation.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

@@ -138,6 +138,47 @@ _DEAD = """module dead_dut (
 endmodule
 """
 
+#: 四种**通用**接口并存（审计二.1 说的"内部切面 80% 是非标准接口"）。
+#:
+#: * `mem_port`     —— BRAM 读写口，固定 1 拍读延迟
+#: * `ctrl_status`  —— `start` 进、`done` 出（`done` 是**状态位**不是流控）
+#: * `cfg`          —— 纯配置字（`cfg_mode`/`cfg_en`），无请求/响应概念
+#: * `handshake`    —— DUT 产出的 valid/ready
+#:
+#: `done`/`out_valid` 都依赖 `cfg_en`，所以这份夹具同时能暴露"配置口没被
+#: 驱动"这类缺陷：`cfg_en` 悬空为 `x` 时 `done` 也是 `x`，其它接口会跟着
+#: 表现为"停滞"，而根因根本不在那些接口上。
+_GENERIC = """module gen_dut (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        mem_wr_en,
+  input  logic [7:0]  mem_addr,
+  input  logic [15:0] mem_wdata,
+  output logic [15:0] mem_rdata,
+  input  logic        start,
+  output logic        done,
+  output logic        out_valid,
+  output logic [15:0] out_data,
+  input  logic        out_ready,
+  input  logic [3:0]  cfg_mode,
+  input  logic        cfg_en
+);
+  logic [15:0] mem [0:255];
+  logic [15:0] rd_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) rd_q <= 16'd0;
+    else begin
+      if (mem_wr_en) mem[mem_addr] <= mem_wdata;
+      rd_q <= mem[mem_addr];
+    end
+  end
+  assign mem_rdata = rd_q;
+  assign done      = cfg_en;
+  assign out_valid = cfg_en && (cfg_mode != 4'd0);
+  assign out_data  = rd_q + 16'd1;
+endmodule
+"""
+
 
 def _emit(tmp: Path, src: str, name: str, **kw):
     """把 RTL 写到 tmp 并调用 emit_harness(cocotb=True)。"""
@@ -651,6 +692,133 @@ def test_generated_artifacts_parse_on_windows_paths():
     return True
 
 
+def test_all_four_generic_interface_kinds_get_a_real_driver():
+    """四种通用接口都必须有真正驱动信号的函数，不能只登记 `NOT_DRIVEN`。
+
+    审计二.1 原文说内部切面「80% 是非标准接口」。`generic_iface` 分了四类
+    （`handshake` / `mem_port` / `ctrl_status` / `cfg`），cocotb 层必须四类
+    都覆盖，否则"通用接口支持"就是一句空话。
+
+    实测过的两个真实缺陷：
+
+    * `cfg` 类根本没进 `_GENERIC_SPEC` -> 生成物只有一句
+      `NOT_DRIVEN.append('cfg:cfg (no request members)')`，配置输入**一个
+      都没驱动**。`cfg_en` 悬空成 `x` 后 `done`/`out_valid` 也是 `x`，于是
+      其它接口全部表现为停滞 —— 根因却在这条被"如实登记"后忽略的接口上。
+    * `ctrl_status` 的 `done` 被当成流控信号去 `_wait_high` -> 等不到就判
+      `STALLED` 失败。`done` 是**状态位**，合理行为是"有界等待后报告"。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r = _emit(tdp, _GENERIC, "gen_dut")
+        arts = _art(r)
+        src = Path(arts["cocotb_test"]).read_text(encoding="utf-8")
+
+        kinds = {i.get("protocol") for i in r["data"]["interfaces"]
+                 if i.get("kind") == "generic"}
+        assert {"handshake", "mem_port", "ctrl_status", "cfg"} <= kinds, kinds
+
+        # 四类都要有 driver 函数，且都不是"只登记 NOT_DRIVEN"的空壳
+        for drv in arts["drivers"]:
+            assert f"async def {drv}(" in src, drv
+        # cfg 的两个配置输入必须真的被写（它们不在任何"请求侧角色"里）
+        assert "_set(dut, nm," in src
+        # ctrl_status 不得把 done 当握手去等成失败
+        assert "STALLED.append" in src          # 机制仍在（dead_dut 要用）
+        assert "completed" in src               # ctrl_status 的完成标记
+        assert "did not assert within" in src   # 有界等待后**报告**而非失败
+
+        # cfg 是保持而不是脉冲：配置在数据面运行期间必须持续有效
+        cfg_seg = src[src.index("cfg_ports = "):]
+        cfg_seg = cfg_seg[:cfg_seg.index("async def ") if "async def " in cfg_seg
+                          else len(cfg_seg)]
+        assert "for nm in ctrl" not in cfg_seg, (
+            "cfg driver must HOLD its values, not pulse them like ctrl_status")
+    print("coverage: 四类通用接口都有真实 driver（cfg 配置被驱、done 不作握手）")
+    return True
+
+
+def test_generic_harness_runs_clean_end_to_end():
+    """四种通用接口并存的 DUT 必须端到端 PASS，且无 NOT_DRIVEN/STALLED。
+
+    静态断言看不出"驱动写进去了但方向不对"，也看不出"配置口没驱导致 x 传播"。
+    这条在**有 cocotb + iverilog** 时真的跑一遍，并要求三个接口都出现事务。
+    """
+    if not (shutil.which("iverilog") and _cocotb_available()):
+        print("skip: requires iverilog + cocotb")
+        return True
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        arts = _art(_emit(tdp, _GENERIC, "gen_dut"))
+        proc = subprocess.run(
+            [sys.executable, str(arts["cocotb_runner"])],
+            cwd=str(Path(arts["cocotb_runner"]).parent),
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=300,
+        )
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-3000:]
+        # 四条接口都必须真的产生事务（cfg 每个配置周期一条、ctrl 一条）
+        for iface in ("handshake:out", "mem_port:mem",
+                      "ctrl_status:default", "cfg:cfg"):
+            assert iface in out, f"{iface} produced no transaction:\n{out[-2000:]}"
+        assert "NOT driven by this cocotb layer" not in out, (
+            "some modelled interface was silently skipped:\n" + out[-2000:])
+    print("coverage: 四类通用接口端到端 PASS（含 cfg / ctrl_status）")
+    return True
+
+
+def test_filelist_defines_reach_the_cocotb_runner():
+    r"""`.f` filelist 里的 `+define+` 必须进到生成 runner 的 defines 里。
+
+    审计一.1 的核心：真实 RTL 用 `` `ifdef `` 切换**端口位宽**。宏没传进去，
+    cocotb 拿到的 AST 与实际综合形态不一致 —— 生成物按 16 位驱动一个 32 位
+    端口，或反之，跑起来就是位宽截断/`x`，而错误信息完全指不到"宏没传"。
+
+    这条用 `` `ifdef `` 真实改变位宽的夹具，断言 SV harness 里声明出 32 位。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        (tdp / "inc").mkdir()
+        (tdp / "inc" / "defs.svh").write_text("// header\n", encoding="utf-8")
+        rtl = tdp / "dut.sv"
+        rtl.write_text(
+            "`ifdef WIDE\n`define DW 31:0\n`else\n`define DW 15:0\n`endif\n"
+            "module gen_dut (\n"
+            "  input logic clk, input logic rst_n,\n"
+            "  input logic mem_wr_en, input logic [7:0] mem_addr,\n"
+            "  input logic [`DW] mem_wdata, output logic [`DW] mem_rdata,\n"
+            "  input logic start, output logic done,\n"
+            "  output logic out_valid, output logic [`DW] out_data,\n"
+            "  input logic out_ready,\n"
+            "  input logic [3:0] cfg_mode, input logic cfg_en\n"
+            ");\n"
+            "  assign mem_rdata = mem_wdata; assign done = cfg_en;\n"
+            "  assign out_valid = cfg_en; assign out_data = mem_wdata;\n"
+            "endmodule\n", encoding="utf-8")
+        fl = tdp / "proj.f"
+        fl.write_text(f"+define+WIDE\n+incdir+{tdp / 'inc'}\n{rtl}\n",
+                      encoding="utf-8")
+
+        r = tool_emit_harness(rtl_file=str(rtl), out_dir=str(tdp / "out"),
+                              filelist=str(fl), cocotb=True,
+                              backend="iverilog", include_deps=False)
+        assert r["ok"], r.get("error")
+        arts = _art(r)
+
+        # 宏必须体现在产物里：32 位端口（WIDE 生效）
+        sv = Path(r["data"]["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+        assert "logic [31:0] h_mem_wdata" in sv, (
+            "the +define+WIDE from the .f filelist did not reach parsing; "
+            "width stayed 16-bit")
+        runner = Path(arts["cocotb_runner"]).read_text(encoding="utf-8")
+        assert "'WIDE'" in runner, (
+            "generated runner must pass the filelist macro to the simulator")
+    print("coverage: .f 的 +define+ 透传到 cocotb runner 与端口位宽")
+    return True
+
+
 def _cocotb_available() -> bool:
     """cocotb 是否可 import（CI 里没有，动态断言需跳过）。
 
@@ -759,6 +927,12 @@ def main() -> int:
     test_generated_runner_is_importable_without_cocotb()
     print("== test_generated_artifacts_parse_on_windows_paths ==")
     test_generated_artifacts_parse_on_windows_paths()
+    print("== test_all_four_generic_interface_kinds_get_a_real_driver ==")
+    test_all_four_generic_interface_kinds_get_a_real_driver()
+    print("== test_generic_harness_runs_clean_end_to_end ==")
+    test_generic_harness_runs_clean_end_to_end()
+    print("== test_filelist_defines_reach_the_cocotb_runner ==")
+    test_filelist_defines_reach_the_cocotb_runner()
     print("== test_cocotb_layer_is_opt_in ==")
     test_cocotb_layer_is_opt_in()
     print("== test_schema_declares_cocotb_and_call_tool_reaches_it ==")
