@@ -364,6 +364,74 @@ def test_interface_rejection_points_at_the_working_alternative() -> None:
             "SV interface harness must use the verilator backend")
 
 
+def test_anonymous_inline_struct_port_is_expanded() -> None:
+    """端口位置上的**匿名** `struct packed { ... } port` 必须展开出字段。
+
+    ## 为什么这是独立的缺口
+
+    `parse_struct_typedefs()` 只认 `typedef struct packed { ... } name_t;`。
+    但 SystemVerilog 允许在端口列表里**直接**写结构体：
+
+        input struct packed { logic en; logic [2:0] mode; } cfg
+
+    这种写法**没有 typedef 名**，旧实现抓不到它 —— 于是 `struct_ports`
+    恒为 `{}`，端口只剩一个 `width_expr` 字符串
+    `"struct packed{logic en;logic[2:0] mode;}sp.s"`。
+
+    下游后果：`emit_harness` 把它当成一个扁平向量驱动成 `3'b0`，
+    **无法单独配置 `.en` 或 `.mode`** —— 正是审计二.2 说的「LLM 看不到完整
+    字段，无法做细粒度接口拆解」。typedef 写法（`input cfg_t cfg`）是
+    正常的，所以这个缺口只咬匿名写法，容易漏。
+
+    判据：
+      1. `parse_anonymous_struct_ports()` 直接返回 `端口名 -> 字段表`；
+      2. `extract_interfaces` 的 `struct_ports[<port>]` 含字段名与位宽；
+      3. typedef 写法**不受影响**（反向断言，防止修成"一律按匿名处理"）。
+    """
+    from fpga_toolbox.core.sv_iface_expand import (
+        parse_anonymous_struct_ports,
+        parse_struct_typedefs,
+    )
+    from fpga_toolbox.registry import call_tool
+
+    src = """module sp (input logic clk,
+  input struct packed { logic en; logic [2:0] mode; } cfg,
+  output logic [7:0] y);
+  assign y = cfg.en ? cfg.mode : 8'd0;
+endmodule
+"""
+    # 1. 解析器直接返回端口名 -> 字段表
+    anon = parse_anonymous_struct_ports(src)
+    assert "cfg" in anon, f"匿名 struct 端口没被解析出来: {list(anon)}"
+    names = [f.name for f in anon["cfg"].fields]
+    assert names == ["en", "mode"], f"字段名不对: {names}"
+    widths = [f.width for f in anon["cfg"].fields]
+    assert widths == [1, 3], f"字段位宽不对: {widths}"
+
+    # 2. typedef 写法不受影响（它有自己的类型名）
+    typedef_src = (
+        "typedef struct packed { logic en; logic [2:0] mode; } cfg_t;\n"
+        "module norm (input cfg_t cfg, output logic [7:0] y); endmodule\n")
+    assert "cfg_t" in parse_struct_typedefs(typedef_src), "typedef 解析被破坏"
+    # 匿名解析器不该把 typedef 形式误报成匿名（那里是 `} cfg_t;`，不是端口名）
+    assert "cfg_t" not in parse_anonymous_struct_ports(typedef_src), (
+        "匿名解析器误把 typedef 形式当成匿名端口")
+
+    # 3. 端到端：extract_interfaces 的 struct_ports 必须带字段
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "sp.sv"
+        f.write_text(src)
+        r = call_tool("extract_interfaces", {"rtl_file": str(f)})
+        assert r["ok"], r.get("error")
+        sp = r["data"]["modules"][0].get("struct_ports") or {}
+        assert "cfg" in sp, f"struct_ports 里没有 cfg: {sp}"
+        fields = sp["cfg"]["fields"]
+        got = [fl["name"] for fl in fields]
+        assert got == ["en", "mode"], (
+            f"匿名 inline struct 的字段没有展开到 struct_ports: {fields}")
+        assert sp["cfg"]["total_width"] == 4, sp["cfg"]
+
+
 def main() -> int:
     test_resolve_width_uses_interface_parameters()
     test_parse_interface_members_and_modport_directions()
@@ -373,6 +441,8 @@ def main() -> int:
     test_expansion_does_not_break_interface_port_diagnosis()
     print("== test_interface_rejection_points_at_the_working_alternative ==")
     test_interface_rejection_points_at_the_working_alternative()
+    print("== test_anonymous_inline_struct_port_is_expanded ==")
+    test_anonymous_inline_struct_port_is_expanded()
     print("ALL test_sv_iface_expand.py TESTS PASSED")
     return 0
 

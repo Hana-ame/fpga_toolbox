@@ -612,6 +612,16 @@ def classify_module(mod: SVModuleAST,
                     _decl_types[_dm.group(2)] = _dm.group(1)
     except OSError:
         pass
+    # **匿名 inline struct 端口**：`input struct packed { logic en; ... } cfg`
+    # 没有 typedef 名，`parse_struct_typedefs()` 抓不到，`_decl_types` 也只
+    # 会把它当成一个扁平向量。这里单独解析端口列表里的匿名结构体，
+    # 按端口名建表，让字段层级进 `struct_ports`（审计二.2）。
+    _anon_structs: Dict[str, Any] = {}
+    try:
+        from .core.sv_iface_expand import parse_anonymous_struct_ports
+        _anon_structs = parse_anonymous_struct_ports(_src_for_types)
+    except Exception:      # noqa: BLE001 - 展开失败不该打死提取
+        _anon_structs = {}
     for _p in mod.ports:
         _ty = (getattr(_p, "width_expr", "") or "").strip()
         if _ty in ("", "<error>", "logic", "wire", "reg", "bit"):
@@ -619,6 +629,19 @@ def classify_module(mod: SVModuleAST,
         _tname = _ty.rsplit("::", 1)[-1].strip()
         _sd = struct_defs.get(_tname)
         if _sd is None:
+            # 匿名 inline struct：按端口名取字段表
+            _sd = _anon_structs.get(_p.name)
+            if _sd is None:
+                continue
+            _struct_ports[_p.name] = {
+                "struct_type": "(anonymous inline struct)",
+                "direction": _p.direction,
+                "fields": [
+                    {"name": f.name, "width": f.width, "width_expr": f.width_expr}
+                    for f in _sd.fields
+                ],
+                "total_width": sum(f.width for f in _sd.fields),
+            }
             continue
         _struct_ports[_p.name] = {
             "struct_type": _ty,

@@ -485,3 +485,120 @@ def parse_struct_typedefs(source: str) -> Dict[str, StructDef]:
             continue
         i += 1
     return out
+def parse_inline_struct_after_packed(toks: List[SVToken], i: int) -> Tuple[List[IfaceMember], int]:
+    """解析端口/信号声明位置上的**匿名** `struct packed { ... } name`。
+
+    SystemVerilog 允许在端口列表里直接写结构体：
+
+        input struct packed { logic en; logic [2:0] mode; } cfg
+
+    这种写法**没有 typedef 名**，所以 `parse_struct_typedefs()` 抓不到它
+    （那个函数只认 `typedef struct packed { ... } name_t;`）。而真实工程
+    用匿名 inline struct 的并不少 —— 尤其是从 UVM/VIP 拷过来的端口列表。
+
+    字段信息此前完全丢失：`extract_interfaces` 只能给 `width_expr` 一个
+    字符串 `"struct packed{logic en;logic[2:0] mode;}sp.s"`，下游按一个
+    扁平向量驱动，**无法单独配置 `.mode` 或 `.en`** —— 正是审计二.2 说的
+    「LLM 看不到完整字段，无法做细粒度接口拆解」。
+
+    入参 `i` 指向 `struct` 关键字；返回 `(字段表, i_after_closing_brace)`。
+    `i` 不指向 `struct` 时返回 `([], i)`。
+    """
+    if (i >= len(toks) or toks[i].value != "struct"):
+        return [], i
+    j = i + 1
+    # 可选 packed / signed / unsigned
+    while j < len(toks) and toks[j].value in ("packed", "signed", "unsigned"):
+        j += 1
+    if j >= len(toks) or toks[j].value != "{":
+        return [], i
+    depth = 0
+    fields: List[IfaceMember] = []
+    cur_type: List[SVToken] = []
+    while j < len(toks):
+        t = toks[j]
+        if t.value == "{":
+            depth += 1
+            j += 1
+            continue
+        if t.value == "}":
+            depth -= 1
+            j += 1
+            if depth == 0:
+                return fields, j
+            continue
+        if depth == 1 and t.kind == "IDENT" and _is_type_token(t):
+            cur_type = []
+            while j < len(toks) and _is_type_token(toks[j]):
+                cur_type.append(toks[j])
+                j += 1
+            wt: List[SVToken] = []
+            if j < len(toks) and toks[j].value == "[":
+                d2 = 0
+                while j < len(toks):
+                    wt.append(toks[j])
+                    if toks[j].value == "[":
+                        d2 += 1
+                    elif toks[j].value == "]":
+                        d2 -= 1
+                        if d2 == 0:
+                            j += 1
+                            break
+                    j += 1
+                we, w = _parse_width(wt)
+            else:
+                we, w = "", 1
+            while j < len(toks) and toks[j].value != ";":
+                if toks[j].kind == "IDENT":
+                    fields.append(IfaceMember(
+                        name=toks[j].value, width_expr=we, width=w))
+                j += 1
+            j += 1
+            continue
+        j += 1
+    return fields, j
+
+
+def parse_anonymous_struct_ports(source: str) -> Dict[str, StructDef]:
+    """找出模块里所有**匿名** `struct packed {...}` 端口，返回 `端口名 -> 字段表`。
+
+    只处理 `struct packed { ... } portname` 这种**直接写在端口列表里**的
+    写法；`typedef struct packed { ... } name_t;` 交给
+    `parse_struct_typedefs()`，两者不重叠。
+
+    返回的 `StructDef.name` 填的是**端口名**（而非类型名 —— 匿名结构体没有
+    类型名），调用方可以按端口名去 `struct_ports` 里取字段表。
+    """
+    toks = sv_tokenize(source or "")
+    out: Dict[str, StructDef] = {}
+    n = len(toks)
+    i = 0
+    while i < n:
+        if toks[i].value == "struct":
+            fields, after = parse_inline_struct_after_packed(toks, i)
+            if fields:
+                # `} portname` —— 结构体闭合后紧跟的标识符是端口名。
+                #
+                # **但要排除 typedef 形式**：`} name_t;` 后面是分号（类型名），
+                # 而 `} portname` 后面是 `,` / `)` / 换行（端口列表分隔符）。
+                # 不排除的话，一个文件里同时有 typedef 和匿名端口时，
+                # typedef 的**类型名**会被误当成端口名，污染返回表
+                # （实测：`typedef struct packed{...} cfg_t; module norm(
+                #  input cfg_t cfg...)` 会同时报出 `cfg_t` 和 `cfg`，其中
+                # `cfg_t` 是假的）。反向断言 `test_anonymous_inline_struct_port_
+                # is_expanded` 抓到的正是这个误报。
+                _next_ok = False
+                if after < n:
+                    _nxt = toks[after]
+                    if _nxt.kind == "IDENT":
+                        _after_tok = toks[after + 1] if after + 1 < n else None
+                        _next_ok = not (
+                            _after_tok is not None
+                            and _after_tok.value == ";")
+                if _next_ok:
+                    _pname = toks[after].value
+                    out[_pname] = StructDef(name=_pname, fields=fields)
+                i = after
+                continue
+        i += 1
+    return out
