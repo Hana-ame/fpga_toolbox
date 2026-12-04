@@ -30,6 +30,7 @@ def parse_sv_file(
     diagnostics: Optional[List[str]] = None,
     staged_rtl_files: Optional[List[str]] = None,
     project_ctx: Any = None,
+    defines: Optional[List[str]] = None,
 ) -> List[SVModuleAST]:
     """Parse an RTL file using slang AST when available (backend='auto'/'slang'), else builtin parser.
 
@@ -61,7 +62,22 @@ def parse_sv_file(
             diagnostics.append("slang not found on PATH; using builtin parser")
         if backend == "slang":
             raise RuntimeError("Requested parser backend 'slang' is unavailable or failed to parse.")
-    return SVModuleParser(sv_tokenize(_read_rtl(rtl_path, diagnostics)), str(rtl_path)).parse_all()
+    # ---- builtin 后端的条件编译支持（审计一.1）----
+    # slang 后端通过 `-D` 支持宏；builtin 后端此前**完全不支持**（`strip_comments`
+    # 把所有 ` 开头的行整行丢弃），于是 `` `ifdef `` 切换的端口位宽会解析成 1。
+    # 这在零 EDA / 无 slang 的机器上是**默认行为**，而 README 承诺「零 EDA 强
+    # 依赖，仅 PyYAML」—— 等于把审计承诺绑死在一个可选依赖上。
+    #
+    # 宏来源优先级：显式 `defines` 参数 > project_ctx.defines（filelist 的
+    # `+define+` / -D）。两者都为空时**仍然预处理** —— "没有任何宏"正意味着
+    # "所有 `ifdef 都不成立"，那是有效结论，不能跳过（第一版跳过，结果两个
+    # 分支的内容都被保留）。
+    _defines = list(defines or [])
+    if not _defines and project_ctx is not None:
+        _defines = [str(d) for d in (getattr(project_ctx, "defines", None) or [])]
+    return SVModuleParser(
+        sv_tokenize(_read_rtl(rtl_path, diagnostics), _defines or None),
+        str(rtl_path)).parse_all()
 
 
 __all__ = [

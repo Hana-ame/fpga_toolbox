@@ -446,6 +446,20 @@ python3 /tmp/h/run_combo_top_cocotb.py     # 需要 cocotb 本体
   `HARNESS_TXN` 同形，直接 `compare_transactions()`，无需转换层。这条在
   零 EDA 的 CI 里被**真的执行**（import 生成物 → record → 比对），不是注释承诺。
 
+**零 EDA 下的条件编译**（审计一.1 的另一半）。`slang` 后端通过 `-D` 支持宏，
+但内置解析器此前**完全没有预处理器**：`lexer.strip_comments()` 把所有反引号
+开头的行整行丢弃（对 `timescale` 正确，对 `ifdef` 是灾难），于是
+`ifdef WIDE` 下的 `define DW 31:0` 失效、端口位宽被解析成 **1**。
+README 承诺「零 EDA 强依赖，仅 PyYAML」，所以这不是可选路径问题 ——
+CI 的 `test-no-eda` / `no slang` 两个 job 走的正是它。
+
+`lexer.preprocess()` 提供有限但真实的预处理：对象式 `define` 文本替换、
+`ifdef` / `ifndef` / `elsif` / `else` / `endif` 嵌套求值、`undef`（文档里
+省略反引号前缀，实现在指令名前有一个反引号）；带参宏只登记不展开、`include`
+不展开（头文件宏由 filelist 的 `+define+` 提供）。`parse_sv_file(defines=...)`
+显式传入或从 `project_ctx.defines` 兜底，`sv_tokenize` **无条件**预处理 ——
+「没传宏」意味着「所有 ifdef 都不成立」，那是有效结论。
+
 **通用接口 BFM 的四个坑**（每条都对应一个实测缺陷，见 changelog/201）：
 
 * `cfg` 类接口必须驱动。`generic_iface` 分四类（`handshake`/`mem_port`/
@@ -459,7 +473,7 @@ python3 /tmp/h/run_combo_top_cocotb.py     # 需要 cocotb 本体
 * 一般原则：**被建模接口的每一个 DUT input 都必须驱动**。协议角色表只决定
   "按哪种节拍驱动"，不决定"要不要驱动" —— `cfg_mode` 挂在 `ctrl_status`
   名下却不属动作/状态信号，只驱 `start` 时它悬空，照样毒化下游输出。
-* `.f` 的 `+define+` 必须透传到 cocotb runner。真实 RTL 用 `` `ifdef `` 切换
+* `.f` 的 `+define+` 必须透传到 cocotb runner。真实 RTL 用 `ifdef` 切换
   **端口位宽**，宏没传进去则 AST 与综合形态不一致，跑起来只是位宽截断/`x`，
   错误信息完全指不到"宏没传"。
 

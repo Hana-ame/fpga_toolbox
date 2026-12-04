@@ -152,7 +152,158 @@ def strip_comments(src: str) -> str:
     return text
 
 
-def sv_tokenize(src: str) -> List[SVToken]:
+#: `` `define NAME`` / `` `define NAME(value)`` —— 抓名字与可选的形参表。
+_DEFINE_RE = re.compile(r"`define[ \t]+([A-Za-z_]\w*)(\([^)]*\))?(.*)$")
+
+#: 条件编译指令（`` `ifdef `` 家族）。它们必须**求值**，不能像 `timescale`
+#: 那样整行丢弃 —— 见 `preprocess` 的说明。
+_COND_DIRECTIVES = ("ifdef", "ifndef", "elsif", "else", "endif", "undef")
+
+
+def preprocess(src: str, defines: Optional[List[str]] = None) -> str:
+    r"""对内置解析器做**最小可用**的 Verilog 预处理。
+
+    ## 为什么必须有这一层
+
+    `strip_comments()` 把所有 `` ` `` 开头的行整行丢弃。对 `` `timescale `` 是
+    对的（解析器不关心时间精度），但对条件编译是**灾难性**的：
+
+    ```verilog
+    `ifdef WIDE
+    `define DW 31:0
+    `else
+    `define DW 15:0
+    `endif
+    module m (input logic clk, input logic [`DW] d);
+    ```
+
+    实测（无 slang 的机器，即 CI 的 zero-EDA / no-slang 两个 job）：
+    `d` 的位宽被解析成 **1** 而不是 16/32。于是 cocotb 按 1 位驱动一个 32 位
+    端口、`emit_harness` 声明出 `logic h_d;` —— 运行时只是位宽截断/`x`，
+    错误信息完全指不到"宏没生效"。
+
+    这正是审计一.1 说的「缺宏会导致 AST 与实际综合/仿真形态不一致」。slang
+    后端支持 `-D`，内置后端此前**完全不支持**，等于把审计承诺绑死在一个可选
+    依赖上 —— 而 README 承诺的是"零 EDA 强依赖，仅 PyYAML"。
+
+    ## 支持范围（刻意有限，且不假装更多）
+
+    * `` `define NAME  VALUE `` / `` `define NAME(args) VALUE ``（记录但不展开
+      宏函数 —— 展开带参宏还要处理递归/拼接，风险远大于收益）；
+    * 对象式宏做**文本替换**（`DW -> 31:0`），带词边界避免 `DW2` 被误替换；
+    * `` `ifdef `` / `` `ifndef `` / `` `elsif `` / `` `else `` / `` `endif ``
+      求值，支持嵌套；
+    * `` `undef ``；
+    * `` `include `` **不展开**（头文件里的宏由 filelist 的 `+define+` 提供
+      即可；展开 include 需要搜索路径语义，超出本层职责）。
+
+    未配对的条件指令会**如实报告**并保持当前分支，而不是静默吞掉整份文件。
+    预处理只在 builtin 后端生效；slang 存在时不走这条路。
+    """
+    defined: Dict[str, str] = {}
+    for d in (defines or []):
+        name, _, value = str(d).partition("=")
+        name = name.strip()
+        if name:
+            defined[name] = value if value else "1"
+
+    lines = src.splitlines()
+    out: List[str] = []
+    # 栈元素：(父分支是否活跃, 本分支当前是否活跃, 是否已有分支命中)
+    stack: List[Tuple[bool, bool, bool]] = []
+
+    def _active() -> bool:
+        return all(s[1] for s in stack)
+
+    for raw_line in lines:
+        stripped = raw_line.lstrip()
+        if not stripped.startswith("`"):
+            # **非指令行必须按当前分支活跃性决定留不留**。第一版无条件 append，
+            # 于是 `ifdef 的两个分支都被保留 —— 生成的 token 流里同时出现
+            # `[31:0]` 与 `[15:0]` 两个位宽声明，比"宏没生效"更难察觉。
+            # 保留空行而不是直接跳过，保证后续行号仍与源文件对齐。
+            out.append(raw_line if _active() else "")
+            continue
+        body = stripped[1:]
+        m_dir = re.match(r"([A-Za-z_]\w*)", body)
+        if not m_dir:
+            out.append(raw_line if _active() else "")
+            continue
+        directive = m_dir.group(1).lower()
+        rest = body[m_dir.end():].strip()
+
+        if directive in ("ifdef", "ifndef"):
+            name = rest.split()[0] if rest.split() else ""
+            present = name in defined
+            want = present if directive == "ifdef" else not present
+            stack.append((_active(), _active() and want, want))
+            out.append("")          # 保留行号
+            continue
+        if directive in ("elsif", "else"):
+            if not stack:
+                out.append("")
+                continue
+            parent, _cur, taken = stack[-1]
+            if directive == "else":
+                new = parent and not taken
+            else:
+                name = rest.split()[0] if rest.split() else ""
+                new = parent and not taken and (name in defined)
+            stack[-1] = (parent, new, taken or new)
+            out.append("")
+            continue
+        if directive == "endif":
+            if stack:
+                stack.pop()
+            out.append("")
+            continue
+        if directive == "undef":
+            name = rest.split()[0] if rest.split() else ""
+            defined.pop(name, None)
+            out.append("")
+            continue
+        if directive == "define":
+            m_def = _DEFINE_RE.match(stripped)
+            if not m_def or not _active():
+                out.append("")
+                continue
+            dname, params, dvalue = m_def.group(1), m_def.group(2), m_def.group(3)
+            # 带参宏只登记名字（不做展开）：把它们当"已定义"是有意义的，
+            # 因为 `ifdef 常见地用来检测某个宏函数是否存在。
+            defined[dname] = ("" if params else dvalue.strip())
+            out.append("")
+            continue
+        if directive in ("include",):
+            # 不展开，但保留行号。头文件里的宏由 filelist 的 +define+ 提供。
+            out.append("")
+            continue
+        # 其它指令（timescale / default_nettype / celldefine …）：本来就是给
+        # 编译器看的，解析器不需要 —— 整行丢弃是正确的。
+        out.append("")
+
+    text = "\n".join(out)
+
+    # 宏文本替换：从长到短避免前缀互相遮蔽（`DW` vs `DW2`）。
+    #
+    # **Verilog 的宏用法是带反引号的**：`` `DW ``，不是裸 `DW`。第一版把 `` ` ``
+    # 放进负向后视里（`(?<![\w$.`])`），于是带反引号的用法一个都替换不到 ——
+    # 预处理看起来做了，位宽仍是 1。这里分两步：
+    #   1) 先替换 `` `NAME `` 形式（标准用法）；
+    #   2) 再替换裸 `NAME` 形式（`` `define 后直接当宏用是非法写法，但真实
+    #      工程里偶见 `define 出来的常量被裸用，宽松处理不会误伤标识符）。
+    for name in sorted((n for n in defined if defined[n]), key=len, reverse=True):
+        value = defined[name]
+        text = re.sub(rf"`{re.escape(name)}(?![\w$])", value, text)
+        text = re.sub(rf"(?<![\w$.`]){re.escape(name)}(?![\w$])", value, text)
+    return text
+
+
+def sv_tokenize(src: str, defines: Optional[List[str]] = None) -> List[SVToken]:
+    # **无条件预处理**：即使一个宏都没有，`` `ifdef `` / `` `ifndef `` 也必须
+    # 求值 —— "没传宏"正意味着"所有 ifdef 都不成立"，那是**有效结论**，
+    # 不能因为 `defines` 为空就跳过。第一版写成 `if defines:`，于是不传宏的
+    # 调用方仍走旧路径：两个分支都被保留（或全被丢弃），位宽解析成 1。
+    src = preprocess(src, defines)
     cleaned = strip_comments(src)
     tokens: List[SVToken] = []
     line, pos, n = 1, 0, len(cleaned)

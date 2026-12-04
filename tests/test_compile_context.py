@@ -310,7 +310,88 @@ def test_large_project_does_not_reparse_same_file() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. CST 不可用时的 fallback 必须照常工作（覆盖启发式路径）
+# 6. 内置解析器的条件编译（零 EDA 路径上的审计一.1 缺口）
+# ---------------------------------------------------------------------------
+def test_builtin_backend_honours_ifdef_defines() -> None:
+    r"""内置解析器必须支持 `` `ifdef `` 条件编译。
+
+    ## 为什么这条不能只靠 slang 覆盖
+
+    `slang` 后端支持 `-D`，所以开发机（装了 slang）上一切正常。但 README
+    承诺「零 EDA 强依赖，仅 PyYAML」—— CI 的 `test-no-eda` 与 `no slang`
+    两个 job 走的是**内置解析器**，而它此前**完全没有预处理器**：
+    `strip_comments()` 把所有 `` ` `` 开头的行整行丢弃，于是
+
+    .. code-block:: verilog
+
+        `ifdef WIDE
+        `define DW 31:0
+        `else
+        `define DW 15:0
+        `endif
+        module m (input logic [`DW] d);
+
+    会把 `d` 的位宽解析成 **1**（不是 16 也不是 32）。下游按 1 位驱动一个
+    32 位端口，运行时只是位宽截断/`x`，错误信息完全指不到"宏没生效"。
+
+    实测确认：这条让 CI 的 zero-EDA / no-slang 两个 job 变红，而本地
+    （有 slang）全绿 —— 典型的"只在降级路径上暴露"的缺陷。
+    """
+    from fpga_toolbox.core.lexer import preprocess
+    from fpga_toolbox.core.sv_parser import parse_sv_file
+
+    src = (
+        "`ifdef WIDE\n"
+        "`define DW 31:0\n"
+        "`else\n"
+        "`define DW 15:0\n"
+        "`endif\n"
+        "module m (input logic clk, input logic [`DW] d);\n"
+        "endmodule\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "m.sv"
+        f.write_text(src, encoding="utf-8")
+
+        # 不传宏 -> else 分支 -> 16 位
+        mods = parse_sv_file(f, backend="builtin")
+        widths = {p.name: p.width for p in mods[0].ports}
+        assert widths["d"] == 16, (
+            f"builtin backend ignored the `else branch: d={widths['d']} (want 16)")
+
+        # 传 WIDE -> then 分支 -> 32 位
+        mods = parse_sv_file(f, backend="builtin", defines=["WIDE"])
+        widths = {p.name: p.width for p in mods[0].ports}
+        assert widths["d"] == 32, (
+            f"builtin backend ignored -DWIDE: d={widths['d']} (want 32)")
+
+    # 嵌套 / ifndef / undef
+    nested = (
+        "`ifdef A\n"
+        "`ifdef B\nlogic ab;\n`else\nlogic a;\n`endif\n"
+        "`else\nlogic none;\n`endif\n"
+    )
+    assert "logic ab;" in preprocess(nested, ["A", "B"])
+    assert "logic a;" in preprocess(nested, ["A"])
+    assert "logic none;" in preprocess(nested, [])
+    # **只能有一个分支存活**：两个分支都保留会让 token 流里同时出现两份声明，
+    # 比"宏没生效"更难察觉（第一版就是这个 bug）。
+    assert preprocess(nested, ["A", "B"]).count("logic") == 1
+    assert preprocess("`ifdef A\nlogic ab;\n`else\nlogic a;\n`endif",
+                      ["A"]).count("logic") == 1
+    # ifndef 的默认分支是"未定义时成立"
+    ifn = "`ifndef X\nlogic a;\n`else\nlogic b;\n`endif\n"
+    assert "logic a;" in preprocess(ifn)
+    assert "logic b;" in preprocess(ifn, ["X"])
+    # undef 之后分支要翻回去
+    und = "`undef A\n`ifdef A\nlogic ab;\n`else\nlogic a;\n`endif\n"
+    assert "logic a;" in preprocess(und, ["A"])
+    print("coverage: 内置解析器支持 ifdef/ifndef/elsif/undef 与宏替换")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 7. CST 不可用时的 fallback 必须照常工作（覆盖启发式路径）
 # ---------------------------------------------------------------------------
 def test_heuristic_fallback_still_works_without_slang() -> None:
     """无 slang 时必须退回启发式，且**仍然识别仓库内已知例化**。
@@ -388,6 +469,8 @@ def main() -> int:
     test_unknown_modules_stay_out_of_instantiated_modules()
     print("== test_large_project_does_not_reparse_same_file ==")
     test_large_project_does_not_reparse_same_file()
+    print("== test_builtin_backend_honours_ifdef_defines ==")
+    test_builtin_backend_honours_ifdef_defines()
     print("== test_heuristic_fallback_still_works_without_slang ==")
     test_heuristic_fallback_still_works_without_slang()
     print("ALL test_compile_context.py TESTS PASSED")
