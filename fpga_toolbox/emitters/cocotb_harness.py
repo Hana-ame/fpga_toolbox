@@ -922,25 +922,33 @@ def _driver_lines(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
                      (getattr(plan, "cfg_values", {}) or {}).items()
                      if isinstance(v, (int, str))
                      and str(v).lstrip("-").isdigit()}
-        _mine = {nm: _cfg_vals[nm] for nm in req if nm in _cfg_vals}
+        # **`req` 只有一个 cfg 口**（`role_map` 单值），同接口的其余配置口在
+        # `cfg_ports` 里 —— 与 SV 层同一缺口，两层都要补齐，否则 SV 层驱了
+        # 三个口而 cocotb 层只驱一个（层间不一致，见 changelog 219/227）。
+        _all_cfg_ports: List[str] = []
+        for _cand in list(req) + list(iface.get("cfg_ports") or []):
+            _cand = str(_cand or "")
+            if _cand and _cand not in _all_cfg_ports:
+                _all_cfg_ports.append(_cand)
+        _mine = {nm: _cfg_vals[nm] for nm in _all_cfg_ports if nm in _cfg_vals}
         if _mine:
             L.append(f"    cfg_values = {_mine!r}")
             L.append("    # Values come from the caller's cfg_values: this is a")
             L.append("    # real configuration, not a keep-alive placeholder.")
             L.append("    for nm, val in cfg_values.items():")
             L.append("        _set(dut, nm, val)")
-            _rest = [nm for nm in req if nm not in _mine]
+            _rest = [nm for nm in _all_cfg_ports if nm not in _mine]
             if _rest:
                 L.append(f"    for nm in {tuple(_rest)!r}:")
                 L.append("        _set(dut, nm, 1)   # keep-alive for unset cfg inputs")
         else:
-            L.append(f"    cfg_ports = {tuple(req)!r}")
+            L.append(f"    cfg_ports = {tuple(_all_cfg_ports)!r}")
             L.append("    for i, nm in enumerate(cfg_ports):")
             L.append("        _set(dut, nm, 1 if i == 0 else (i & 1))")
         L.append(f"    await _tick(dut, {clk!r}, 2)")
         L.append("    # NOTE: values are held, not pulsed - a configuration that")
         L.append("    # disappears mid-run makes downstream interfaces look disabled.")
-        L.append(f"    record({iface_id!r}, configured=list({tuple(req)!r}))")
+        L.append(f"    record({iface_id!r}, configured=list({tuple(_all_cfg_ports)!r}))")
         L.append("    # TODO(golden): assert the datapath this configuration enables.")
         return L
 

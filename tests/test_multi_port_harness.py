@@ -1041,6 +1041,111 @@ endmodule
                 f"{name}: 错误信息应说明具体原因（含 {needle!r}），实际: {err}")
 
 
+# ---------------------------------------------------------------------------
+# 7f. cfg 端口表 HTML：让"有哪些配置口、各多宽、这次取了什么值"可核对
+# ---------------------------------------------------------------------------
+def test_cfg_table_html_lists_ports_widths_and_values() -> None:
+    """必须产出一张可读的 cfg 端口表，且内容与 `cfg_values` 一致。
+
+    ## 为什么需要这张表
+
+    `cfg_values` 是**按端口名**传的 dict。真实 DUT 有十几个 cfg 口时，调用方
+    （尤其 LLM）只能翻 `extract_interfaces` 的 JSON 去猜 "有哪些口、各多宽"。
+    猜错的代价很高：端口名拼错会静默退回 `1'b1`（changelog 225 才加了 `E109`
+    拦这个），位宽猜错会被 SystemVerilog **静默截断**。
+
+    一张表把三件事一起说清。表格而不是 JSON，是因为"人核对配置"是视觉任务 ——
+    一眼能发现"cfg_mode 我写的是 3，表里怎么是 1"。
+
+    判据（缺一条都会让表失去意义）：
+      1. `artifacts.cfg_table` 存在且是**已写出**的 HTML 文件；
+      2. 每个 cfg 端口都有一行，含**位宽**与**本次取值**；
+      3. 取值的来源（cfg_values vs 默认保活）必须标出来 ——
+         否则"表里写着 1"分不清是我配的 1 还是保活的 1；
+      4. 未指定值时必须有警告面板说明"这不代表 DUT 在期望模式下"。
+    """
+    rtl = """module mm (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic [1:0] cfg_mode,
+  input  logic       cfg_en,
+  output logic [7:0] out_data,
+  output logic       out_valid
+);
+  assign out_valid = cfg_en;
+  assign out_data  = {6'b0, cfg_mode};
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "mm.sv"
+        f.write_text(rtl)
+
+        # --- 1. 指定了值：三要素齐全 ---
+        r = call_tool("emit_harness",
+                      {"rtl_file": str(f), "out_dir": str(tdp / "set"),
+                       "include_deps": False,
+                       "cfg_values": {"cfg_mode": 3, "cfg_en": 1}})
+        assert r["ok"], r.get("error")
+        cfg_table = r["data"]["artifacts"].get("cfg_table")
+        assert cfg_table, (
+            f"没有产出 cfg 端口表 artifacts.cfg_table: "
+            f"{sorted(r['data']['artifacts'])}")
+        html = Path(cfg_table).read_text(encoding="utf-8")
+        assert Path(cfg_table).suffix == ".html", cfg_table
+        # 每个端口都有行
+        for port in ("cfg_mode", "cfg_en"):
+            assert port in html, f"表里缺少端口 {port}"
+        # 位宽必须出现（2 bit / 1 bit）
+        assert "2 bit" in html, "表里没有位宽信息，位宽猜错会被静默截断"
+        assert "1 bit" in html
+        # 取值与来源
+        assert "cfg_values" in html, "表里没有标出取值来源"
+        assert ">3<" in html or "3 (0x3)" in html, "cfg_mode=3 没有出现在表里"
+        # 指定齐全时不该有"你在用保活值"的警告
+        assert "没有</b>指定任何" not in html, (
+            "三个口都配了却仍报'没指定任何 cfg_values'")
+
+        # --- 2. 一个都不指定：必须有警告 ---
+        r2 = call_tool("emit_harness",
+                       {"rtl_file": str(f), "out_dir": str(tdp / "none"),
+                        "include_deps": False})
+        assert r2["ok"], r2.get("error")
+        html2 = Path(r2["data"]["artifacts"]["cfg_table"]).read_text(
+            encoding="utf-8")
+        assert "保活" in html2, (
+            "未指定任何配置值时，表里没有说清那是保活值而不是业务配置")
+        assert "不代表" in html2 or "证明" in html2, (
+            "未指定时应明确说明'这只证明端口不悬空，不代表配置正确'")
+
+        # --- 3. 只指定一部分：要指出哪些还在用保活值 ---
+        r3 = call_tool("emit_harness",
+                       {"rtl_file": str(f), "out_dir": str(tdp / "part"),
+                        "include_deps": False,
+                        "cfg_values": {"cfg_mode": 2}})
+        assert r3["ok"], r3.get("error")
+        html3 = Path(r3["data"]["artifacts"]["cfg_table"]).read_text(
+            encoding="utf-8")
+        assert "cfg_en" in html3 and "未指定" in html3, (
+            "部分指定时，表里没有指出 cfg_en 仍在用保活值")
+
+        # --- 4. 没有 cfg 口的模块：表格要说明"没有"，不能静默空表 ---
+        plain = tdp / "plain.sv"
+        plain.write_text(
+            "module plain(input logic clk, input logic rst_n,"
+            " output logic [7:0] out_data, output logic out_valid);\n"
+            "  assign out_valid = 1'b1; assign out_data = 8'h5A;\n"
+            "endmodule\n")
+        r4 = call_tool("emit_harness",
+                       {"rtl_file": str(plain), "out_dir": str(tdp / "plain"),
+                        "include_deps": False})
+        assert r4["ok"], r4.get("error")
+        html4 = Path(r4["data"]["artifacts"]["cfg_table"]).read_text(
+            encoding="utf-8")
+        assert "没有识别到" in html4, (
+            "没有 cfg 口时表格应显式说明，而不是留一张空表让人以为漏了")
+
+
 def test_transaction_parser_tolerates_noise() -> None:
     """解析器必须能从混杂日志里抽出事务，且**不因一行读不懂就整体失败**。
 
@@ -1434,6 +1539,7 @@ def main() -> int:
     test_action_counter_is_separate_from_verified_counter()
     test_cfg_values_drive_real_configuration()
     test_cfg_values_rejects_values_that_would_silently_mislead()
+    test_cfg_table_html_lists_ports_widths_and_values()
     print("== test_w120_fires_for_unmodeled_ports ==")
     test_w120_fires_for_unmodeled_ports()
     print("== test_sv_interface_port_is_instantiated_and_driven ==")

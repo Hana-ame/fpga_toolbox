@@ -130,12 +130,25 @@ class GenericInterface:
     #: 用于判定"哪些端口已被这个接口解释"，避免它们既不在 role_map 里、
     #: 又被重复报成 unanchored（LLM 会以为还有一个未知接口没处理）。
     members: List[str] = field(default_factory=list)
+    #: `kind == "cfg"` 时**全部**配置端口（不止第一个）。
+    #:
+    #: 旧实现只写 `ports["cfg"] = cf[0]` —— 一个组里有多个配置口时，
+    #: 除第一个以外**全部静默丢弃**。实测三个 cfg 口
+    #: （`cfg_mode` / `cfg_en` / `cfg_bypass`）只识别出一个，
+    #: `cfg_bypass` 落进 `out_of_scope_ports` 被 tie 成 `1'b0` —— 而用户
+    #: 完全看不出少了什么（他在 `cfg_values` 里写 `cfg_bypass` 会得到
+    #: 「端口不存在」的错，更困惑的是这个端口明明在 RTL 里）。
+    #:
+    #: 保留 `ports["cfg"]` 指向首个（既有消费者按单值读，不能破坏），
+    #: 新增本字段承载全部；`cfg_values` 按端口名索引，天然支持多值。
+    cfg_ports: List[str] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "kind": self.kind,
             "group": self.group,
             "role_map": dict(self.ports),
+            **({"cfg_ports": list(self.cfg_ports)} if self.cfg_ports else {}),
             "directions": dict(self.directions),
             "widths": dict(self.widths),
             "members": list(self.members),
@@ -422,7 +435,12 @@ def classify_generic(
                     "busy" if re.search(r"busy|active", nm, re.I) else "status")
                 iface.ports.setdefault(key, nm)
             if cf:
+                # **全部 cfg 口都要保留**（见 `cfg_ports` 的说明）。
+                # `ports["cfg"]` 仍指向首个以兼容既有消费者，但
+                # `cfg_ports` 承载全部，且 `ports` 里其余角色也会在下面
+                # 逐个补上（`cfg` 角色只能存一个，故用独立列表）。
                 iface.ports.setdefault("cfg", cf[0])
+                iface.cfg_ports = list(cf)
             iface.evidence.append(
                 f"control={st} / status={sr} / cfg={cf} in group "
                 f"'{group or '(no prefix)'}'")

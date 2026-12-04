@@ -992,6 +992,51 @@ endmodule
             f"整轮没有任何确定观测却 PASS（假通过）:\n{out[-3000:]}")
 
 
+def test_cocotb_drives_every_cfg_port_not_just_the_first():
+    """cocotb 层必须驱动同接口的**全部** cfg 口，不能只驱动第一个。
+
+    227 的缺陷在 cocotb 层有同样的形态：`role_map` 是单值 dict，
+    `req`（= `_request_members`）里同一个 cfg 槽位只装一个端口，于是
+    `cfg_bypass` 既不会被 `cfg_values` 下发、也不会被 keep-alive 覆盖 ——
+    它落进 `out_of_scope_ports` 被 tie 成 `1'b0`。
+
+    而 SV 层修好了同一缺陷，所以**修一层不修另一层 = 层间不一致**（219 的
+    教训）：SV 跑 mode=5+bypass=1，cocotb 跑 mode=5+bypass=0，
+    两份报告都说通过，但测的是两个不同设计。
+
+    判据是**生成物文本**（静态）：`cfg_values = {'cfg_mode': 5,
+    'cfg_bypass': 1}` 两项都必须出现，且 keep-alive 只覆盖未指定的口。
+    """
+    if not (shutil.which("iverilog") and _cocotb_available()):
+        print("skip: requires iverilog + cocotb")
+        return
+    rtl = """module mm (
+  input  logic       clk, input logic rst_n,
+  input  logic [1:0] cfg_mode, input logic cfg_en, input logic cfg_bypass,
+  output logic [7:0] out_data, output logic out_valid
+);
+  assign out_valid = cfg_en;
+  assign out_data  = {5'b0, cfg_mode} + (cfg_bypass ? 8'd32 : 8'd0);
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        # `cfg_mode` 是 2 bit（最大 3），取 3 而不是 5 —— 否则会被 225 的
+        # E109 位宽校验拒绝（那正是它该做的事：拦住会静默截断的值）。
+        arts = _art(_emit(tdp, rtl, "mm", cfg_values={"cfg_mode": 3,
+                                                       "cfg_bypass": 1}))
+        test_py = Path(arts["cocotb_test"]).read_text(encoding="utf-8")
+        # 两个用户指定的口都要进 cocotb 的 cfg_values
+        assert "cfg_values = {'cfg_mode': 3, 'cfg_bypass': 1}" in test_py, (
+            "cocotb 层只下发了部分 cfg 口 —— 未下发的会被 out_of_scope "
+            "tie 成 1'b0，与 SV 层不一致:\n"
+            + "\n".join(ln for ln in test_py.splitlines() if "cfg" in ln)[:600])
+        # 未指定的 cfg_en 必须仍有 keep-alive
+        assert "cfg_en" in test_py, (
+            "未指定的 cfg_en 应被 keep-alive 覆盖:\n"
+            + "\n".join(ln for ln in test_py.splitlines() if "cfg" in ln)[:600])
+
+
 def test_cfg_values_reach_the_cocotb_layer_too():
     """`cfg_values` 必须同时在 cocotb 层生效，且与 SV 层同源。
 
@@ -1249,6 +1294,8 @@ def main() -> int:
     test_multi_clock_reset_release_waits_every_domain()
     print("== test_x_status_bit_is_unknown_not_negative ==")
     test_x_status_bit_is_unknown_not_negative()
+    print("== test_cocotb_drives_every_cfg_port_not_just_the_first ==")
+    test_cocotb_drives_every_cfg_port_not_just_the_first()
     print("== test_cfg_values_reach_the_cocotb_layer_too ==")
     test_cfg_values_reach_the_cocotb_layer_too()
     print("== test_filelist_defines_reach_the_cocotb_runner ==")

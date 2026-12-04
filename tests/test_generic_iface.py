@@ -240,6 +240,78 @@ def test_one_sided_handshake_is_reported_not_invented() -> None:
 # ---------------------------------------------------------------------------
 # 5. 时钟/复位不属于接口
 # ---------------------------------------------------------------------------
+def test_all_cfg_ports_in_one_group_are_preserved() -> None:
+    """同组多个 cfg 口**一个都不能丢**。
+
+    ## 实测缺陷
+
+    `role_map` 是 `Dict[str, str]`（role -> 端口名，单值），而同一个
+    `cfg` 槽位只能放一个端口。旧代码 `iface.ports.setdefault("cfg", cf[0])`
+    只取 `cf[0]`，其余 cfg 口**静默丢弃** —— 它们会落进
+    `out_of_scope_ports` 被 tie 成 `1'b0`。
+
+    症状隐蔽：`out_of_scope_ports` 本来就是"未建模端口"清单，多一条看起来
+    无害；而 harness 报告 `errs=0` 照常通过。真实代价：
+
+      * 该口永远保持 `1'b0`（tie 值），而它**影响数据通路**；
+      * 使用者在 `cfg_values` 里写它的名字会得到「端口不存在」，更困惑
+        —— 这个口明明在 RTL 里；
+      * 报告没有任何提示说"少了一个配置口"。
+
+    fixture 三个 cfg 口（`cfg_mode` / `cfg_en` / `cfg_bypass`），修前只
+    识别两个。
+    """
+    from fpga_toolbox.generic_iface import classify_generic
+    from fpga_toolbox.registry import call_tool
+
+    ports = [
+        {"name": "cfg_mode", "direction": "input", "width": 4},
+        {"name": "cfg_en", "direction": "input", "width": 1},
+        {"name": "cfg_bypass", "direction": "input", "width": 1},
+        {"name": "out_valid", "direction": "output", "width": 1},
+        {"name": "out_data", "direction": "output", "width": 16},
+    ]
+    ifaces = classify_generic(ports)
+    seen = set()
+    for i in ifaces:
+        seen |= set(i.cfg_ports or [])
+    for want in ("cfg_mode", "cfg_en", "cfg_bypass"):
+        assert want in seen, (
+            f"cfg 口 {want} 被丢弃了 —— 同组的多个 cfg 口只有一个会进 "
+            f"role_map，其余必须进 cfg_ports。识别到的: {sorted(seen)}")
+
+    # 端到端：emit_harness 里三个口都要被驱动
+    rtl = """module mm (
+  input  logic       clk, input logic rst_n,
+  input  logic [1:0] cfg_mode, input logic cfg_en, input logic cfg_bypass,
+  output logic [7:0] out_data, output logic out_valid
+);
+  assign out_valid = cfg_en;
+  assign out_data  = {5'b0, cfg_mode} + (cfg_bypass ? 8'd32 : 8'd0);
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "mm.sv"
+        f.write_text(rtl)
+        r = call_tool("emit_harness",
+                      {"rtl_file": str(f), "out_dir": str(tdp / "out"),
+                       "include_deps": False,
+                       "cfg_values": {"cfg_mode": 1, "cfg_bypass": 1}})
+        assert r["ok"], r.get("error")
+        sv = (Path(r["data"]["artifacts"]["sv_harness"]).read_text(encoding="utf-8"))
+        for port in ("cfg_mode", "cfg_en", "cfg_bypass"):
+            assert f"h_{port} <=" in sv, (
+                f"{port} 没有被驱动 —— 它会被 out_of_scope tie 成 1'b0，"
+                f"而用户以为已经用 cfg_values 配好了: "
+                f"{[ln for ln in sv.splitlines() if port in ln][:5]}")
+        # `cfg_table` 也必须列出全部三个口（表格漏报比不生成更危险，
+        # 因为用户照着表核对，看不见的口会一直保持保活值）
+        tbl = Path(r["data"]["artifacts"]["cfg_table"]).read_text(encoding="utf-8")
+        for port in ("cfg_mode", "cfg_en", "cfg_bypass"):
+            assert port in tbl, f"cfg 端口表里缺少 {port}"
+
+
 def test_clock_and_reset_are_not_interface_members() -> None:
     """时钟/复位由 clocks/resets 单独报告，不能混进接口成员列表。
 
@@ -381,6 +453,8 @@ def main() -> int:
     test_standard_bus_ports_are_not_double_reported()
     print("== test_unanchored_reports_only_truly_unknown_ports ==")
     test_unanchored_reports_only_truly_unknown_ports()
+    print("== test_all_cfg_ports_in_one_group_are_preserved ==")
+    test_all_cfg_ports_in_one_group_are_preserved()
     print("ALL test_generic_iface.py TESTS PASSED")
     return 0
 

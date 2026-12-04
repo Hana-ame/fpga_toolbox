@@ -1098,6 +1098,9 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **228** · [时序断言在负载下假失败：`assert elapsed < 4.0`](changelog/228-timing-assertion-under-load.md)
+- **227** · [同组多个 cfg 口只留第一个：`cfg_bypass` 静默消失](changelog/227-multiple-cfg-ports-dropped.md)
+- **226** · [可配置寄存器表要做成 HTML：`<mod>_cfg.html`](changelog/226-cfg-register-html-table.md)
 - **225** · [配置寄存器只能"保活"不能"配置"：`cfg_values` 入参](changelog/225-cfg-values-for-real-register-configuration.md)
 - **224** · [索引性能：`rglob` 扫两遍不剪枝 + filelist 快速路径根本没生效](changelog/224-index-performance-prune-and-filelist-fastpath.md)
 - **223** · [全量跑 501 个用例时偶发一次失败：测试自己的 TOCTOU 端口竞态](changelog/223-flaky-http-test-port-toctou.md)
@@ -1107,8 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **219** · [同一份 DUT 在两个层里得到相反的判定：SV 失败、cocotb 通过](changelog/219-sv-and-cocotb-disagree-on-pass.md)
 - **218** · [全 X 的观测被计成"通过的检查" + 配置口/边带口根本没驱动](changelog/218-x-observation-counted-as-pass.md)
 - **217** · [单向流被判成"无法握手"→ 真实中间段零驱动](changelog/217-unidirectional-stream-was-abandoned.md)
-- **216** · [`closure_is_complete=False` 分不出两种原因](changelog/216-closure-incomplete-reasons.md)
-- **215** · [`interfaces_expandable` 一词两义：无接口时也回 `True`](changelog/215-interface-expandable-is-two-valued.md)
-- **214** · [修报告矛盾时要**逐条**核对，别只改被抓到的那一句](changelog/214-all-verifies-claims-must-hold.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
