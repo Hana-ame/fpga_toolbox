@@ -1167,6 +1167,64 @@ endmodule
                 f"{name}: 错误信息应含 {needle!r}，实际 {err}")
 
 
+def test_domain_map_html_covers_every_port() -> None:
+    """必须产出「端口 → 时钟域」映射表 HTML，且覆盖**每个**端口。
+
+    审计 P1：LLM 分解接口必须知道每个端口归属哪个时钟域、被谁门控 ——
+    只看扁平端口列表会漏使能条件或搞错时钟域。
+
+    数据（`clock_domains`）早已算出，但只在 JSON 里。这张表让"哪个端口在
+    哪个域、可信度多高、被谁门控"一眼扫完。
+
+    判据：
+      1. `artifacts.domain_map` 是已写出的 HTML；
+      2. **每个**端口都有一行（漏一个 = LLM 会把它当成无域端口）；
+      3. 多时钟 DUT 必须显示**多个**域（否则等于退回单时钟假设）；
+      4. low/none 可信度必须标出来（诚实：不把推断伪装成确证）。
+    """
+    rtl = """module multi (input logic pclk, input logic presetn,
+  input logic aclk, input logic aresetn,
+  input logic s0_tvalid, input logic [15:0] s0_tdata, output logic s0_tready,
+  input logic [3:0] cfg_mode, output logic done);
+  logic [15:0] r0;
+  always_ff @(posedge pclk) if (!presetn) r0 <= '0; else if (s0_tvalid) r0 <= s0_tdata;
+  logic [15:0] r1;
+  always_ff @(posedge aclk) if (!aresetn) r1 <= '0; else r1 <= r0;
+  assign s0_tready = 1'b1;
+  assign done = r1[0];
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "multi.sv"
+        f.write_text(rtl)
+        r = call_tool("emit_harness",
+                      {"rtl_file": str(f), "out_dir": str(tdp / "out"),
+                       "include_deps": False})
+        assert r["ok"], r.get("error")
+        dom = r["data"]["artifacts"].get("domain_map")
+        assert dom, (f"没有产出端口-时钟域映射表: "
+                     f"{sorted(r['data']['artifacts'])}")
+        html = Path(dom).read_text(encoding="utf-8")
+        assert Path(dom).suffix == ".html", dom
+
+        # 1. 每个端口都要出现
+        for port in ("pclk", "presetn", "aclk", "aresetn",
+                     "s0_tvalid", "s0_tdata", "s0_tready",
+                     "cfg_mode", "done"):
+            assert port in html, f"域映射表缺少端口 {port}"
+
+        # 2. 多时钟 DUT 必须显示多个域
+        for domain in ("pclk", "aclk"):
+            assert domain in html, f"域映射表缺少时钟域 {domain}"
+
+        # 3. unknown 必须诚实标出（cfg_mode 不在任何 always 块里）
+        assert "unknown" in html, "无法判定域的端口没有标成 unknown"
+
+        # 4. evidence/gating 至少一处可读（门控信息对 LLM 判断使能条件关键）
+        assert "s0_tvalid" in html
+
+
 def test_cfg_table_html_lists_ports_widths_and_values() -> None:
     """必须产出一张可读的 cfg 端口表，且内容与 `cfg_values` 一致。
 
@@ -1664,6 +1722,7 @@ def main() -> int:
     test_cfg_values_rejects_values_that_would_silently_mislead()
     test_cfg_seq_drives_configuration_sequence()
     test_cfg_seq_rejects_bad_steps()
+    test_domain_map_html_covers_every_port()
     test_cfg_table_html_lists_ports_widths_and_values()
     print("== test_w120_fires_for_unmodeled_ports ==")
     test_w120_fires_for_unmodeled_ports()

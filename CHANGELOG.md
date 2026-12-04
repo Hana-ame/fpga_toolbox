@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **234** · [端口-时钟域映射表 HTML（审计 P1）](changelog/234-port-clock-domain-map-html.md)
 - **233** · [`cfg_seq` 提升到 `harness_run` 顶层：每步配置都能被观测](changelog/233-cfg-seq-promoted-to-harness-run.md)
 - **232** · [`cfg_seq` 的每步观测对齐：本轮未跑通，已回退](changelog/232-cfg-seq-observation-alignment-not-done.md)
 - **231** · [配置时序：`cfg_seq` 让多模式设计跑完所有分支](changelog/231-cfg-seq-configuration-sequence.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **225** · [配置寄存器只能"保活"不能"配置"：`cfg_values` 入参](changelog/225-cfg-values-for-real-register-configuration.md)
 - **224** · [索引性能：`rglob` 扫两遍不剪枝 + filelist 快速路径根本没生效](changelog/224-index-performance-prune-and-filelist-fastpath.md)
 - **223** · [全量跑 501 个用例时偶发一次失败：测试自己的 TOCTOU 端口竞态](changelog/223-flaky-http-test-port-toctou.md)
-- **222** · [波形诊断层：冻结在 `x` 的信号被称作"常量"](changelog/222-frozen-x-is-not-a-constant.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

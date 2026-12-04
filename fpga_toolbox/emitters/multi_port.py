@@ -2193,6 +2193,110 @@ _CFG_HTML_TMPL = """<!DOCTYPE html>
 """
 
 
+_DOMAIN_HTML_TMPL = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>{mod} 端口-时钟域映射表</title>
+<style>
+  body {{ font: 14px/1.6 -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+          margin: 2rem auto; max-width: 1100px; padding: 0 1rem; color: #1f2328; }}
+  @media (prefers-color-scheme: dark) {{ body {{ color: #e6edf3; background: #0d1117; }} }}
+  h1 {{ font-size: 1.5rem; margin-bottom: .2rem; }}
+  .sub {{ color: #656d76; margin-bottom: 1.5rem; }}
+  table {{ border-collapse: collapse; width: 100%; margin: 1rem 0;
+           border: 1px solid #d0d7de; }}
+  th, td {{ border: 1px solid #d0d7de; padding: .45rem .7rem; text-align: left; }}
+  th {{ background: #f6f8fa; font-weight: 600; }}
+  @media (prefers-color-scheme: dark) {{ th {{ background: #161b22; }} }}
+  td.mono, th.mono {{ font-family: ui-monospace, Menlo, monospace; }}
+  .dom {{ font-weight: 600; }}
+  .badge {{ padding: .05rem .45rem; border-radius: .6rem; font-size: .78rem;
+            border: 1px solid currentColor; }}
+  .ev {{ font-size: .85rem; color: #656d76; }}
+  code {{ background: #eff1f3; padding: .1rem .3rem; border-radius: 3px; }}
+  @media (prefers-color-scheme: dark) {{ code {{ background: #21262d; }} }}
+</style>
+</head>
+<body>
+<h1>{mod} · 端口-时钟域映射表</h1>
+<div class="sub">共 {n_ports} 个端口，归属 {n_domains} 个时钟域。由
+<code>emit_harness</code> 从 <code>always</code> 块的敏感列表与复位条件反推。</div>
+<table>
+<thead><tr>
+<th class="mono">端口</th><th>方向</th><th class="mono">时钟域</th>
+<th>可信度</th><th>被谁门控</th><th>证据</th>
+</tr></thead>
+<tbody>
+{rows}
+</tbody>
+</table>
+</body>
+</html>
+"""
+
+
+def render_domain_map_html(plan: HarnessPlan) -> str:
+    """生成「端口 → 时钟/复位域」映射表的 HTML。
+
+    ## 为什么需要（审计 P1）
+
+    LLM 做接口分解时必须知道**每个端口归属哪个时钟域、哪些控制输入影响
+    数据通路** —— 仅靠扁平端口列表容易漏掉使能条件或搞错时钟域。
+
+    `extract_interfaces` 已经算出 `clock_domains`（每个端口 -> 域 +
+    confidence + evidence + gated_by），但**只在 JSON 里**，人/LLM 要翻
+    嵌套结构才能读。做成一张表（沿用 cfg 端口表的风格）让"哪个端口在哪个
+    域、可信度多高"一眼扫完。
+
+    ## low confidence 为什么也要显示
+
+    `pclk` 自己的 domain 判据是 `low`（时钟端口不写在 always 块里，是从
+    敏感列表反推的）。把 low 标出来比隐藏它更诚实 —— 使用者知道"这几个
+    是推断的，其余是确证的"，而不是拿到一张看起来全部确证的表。
+    """
+    import html as _html
+
+    cd = plan.clock_domains or {}
+    doms: Dict[str, List[Dict[str, Any]]] = {}
+    for b in plan.bindings:
+        info = cd.get(b.port) or {}
+        domain = str(info.get("domain") or "(unknown)")
+        conf = str(info.get("confidence") or "none")
+        doms.setdefault(domain, []).append({
+            "port": b.port,
+            "direction": b.direction,
+            "confidence": conf,
+            "evidence": str(info.get("evidence") or ""),
+            "gated_by": [str(x) for x in (info.get("gated_by") or [])],
+            "how": b.how,
+        })
+
+    _conf_color = {"high": "#3fb950", "low": "#d29922", "none": "#8b949e"}
+    rows: List[str] = []
+    for domain in sorted(doms):
+        for e in doms[domain]:
+            color = _conf_color.get(e["confidence"], "#8b949e")
+            gated = ("、".join(f"<code>{_html.escape(g)}</code>"
+                               for g in e["gated_by"]) or "—")
+            rows.append(f"""<tr>
+<td class="mono">{_html.escape(e['port'])}</td>
+<td>{_html.escape(e['direction'])}</td>
+<td><span class="dom">{_html.escape(domain)}</span></td>
+<td><span class="badge" style="color:{color};border-color:{color}44">{e['confidence']}</span></td>
+<td>{gated}</td>
+<td class="ev">{_html.escape(e['evidence'])}</td>
+</tr>""")
+
+    n_ports = sum(len(v) for v in doms.values())
+    return _DOMAIN_HTML_TMPL.format(
+        mod=_html.escape(str(plan.module_name)),
+        n_ports=n_ports,
+        n_domains=len(doms),
+        rows="\n".join(rows),
+    )
+
+
 def render_cfg_table_html(plan: HarnessPlan) -> str:
     """生成 cfg 端口表的 HTML（调用方可以直接打开/归档/转发）。
 
@@ -2639,6 +2743,18 @@ def tool_emit_harness(
         notes.append(f"cfg table HTML could not be written ({exc}); "
                      f"the harness itself is complete.")
 
+    # **端口-时钟域映射表**（审计 P1）：LLM 分解接口必须知道每个端口归属
+    # 哪个时钟域、被谁门控 —— 只看扁平端口列表会漏使能条件或搞错时钟域。
+    # 与 cfg 表同一套基础设施（写失败不拖垮 harness）。
+    _dom_html_path: Optional[str] = None
+    try:
+        _dom_html_path = str(od / f"{mname}_domains.html")
+        (od / f"{mname}_domains.html").write_text(
+            render_domain_map_html(plan), encoding="utf-8")
+    except OSError as exc:
+        notes.append(f"domain map HTML could not be written ({exc}); "
+                     f"the harness itself is complete.")
+
     _driven_iface_count = int(plan.driven_iface_count)
     diags = []
     for w in notes:
@@ -2654,6 +2770,8 @@ def tool_emit_harness(
                           "sim_script": str(script),
                           **({"cfg_table": _cfg_html_path}
                              if _cfg_html_path else {}),
+                          **({"domain_map": _dom_html_path}
+                             if _dom_html_path else {}),
                           **({"cocotb": _cocotb_arts} if _cocotb_arts else {})},
             "interfaces": plan.interfaces,
             "unmodeled_ports": plan.unmodeled,
