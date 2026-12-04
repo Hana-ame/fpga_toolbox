@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **225** · [配置寄存器只能"保活"不能"配置"：`cfg_values` 入参](changelog/225-cfg-values-for-real-register-configuration.md)
 - **224** · [索引性能：`rglob` 扫两遍不剪枝 + filelist 快速路径根本没生效](changelog/224-index-performance-prune-and-filelist-fastpath.md)
 - **223** · [全量跑 501 个用例时偶发一次失败：测试自己的 TOCTOU 端口竞态](changelog/223-flaky-http-test-port-toctou.md)
 - **222** · [波形诊断层：冻结在 `x` 的信号被称作"常量"](changelog/222-frozen-x-is-not-a-constant.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **216** · [`closure_is_complete=False` 分不出两种原因](changelog/216-closure-incomplete-reasons.md)
 - **215** · [`interfaces_expandable` 一词两义：无接口时也回 `True`](changelog/215-interface-expandable-is-two-valued.md)
 - **214** · [修报告矛盾时要**逐条**核对，别只改被抓到的那一句](changelog/214-all-verifies-claims-must-hold.md)
-- **213** · [`checks=0` 的两义 + 报告自相矛盾](changelog/213-checks-zero-ambiguity-and-verifies-contradiction.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

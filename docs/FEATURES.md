@@ -1272,6 +1272,7 @@ OpenLane 在 DRC/LVS 失败时，都会写出一份字段齐全的报告；只�
 | `E106` | Quartus Fitter 报错/失败（`Error (N)`、`Fitter failed`）；fit_summary 仍完整，资源数字不可当作成功证据 |
 | `E107` | OpenLane 流程失败：`flow_errors > 0` 或 `lvs_errors > 0`（版图与网表不一致） |
 | `E108` | OpenLane DRC 不干净，或在 `--require-drc-clean` 下找不到 DRC 字段（缺失证据 ≠ 通过） |
+| `E109` | `emit_harness` 的 `cfg_values` 被拒绝：端口名在 DUT 上不存在（拼错会静默退回 `1'b1` 保活常量）、目标端口不是 input、值不是整数/为负、或值超出端口位宽（SystemVerilog 会**静默截断**赋值）。配置值有错时整体失败而不生成 harness —— 否则会得到一份「配置了错误值但 `errs=0`」的假通过 |
 
 `E060`（Fmax/WNS 低于门限）/ `E061`（时序不干净）与 Vivado 侧共用语义。
 

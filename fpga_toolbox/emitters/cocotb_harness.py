@@ -912,15 +912,36 @@ def _driver_lines(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
     # 保持而不是打完就清：配置字在整个数据面运行期间都要有效，清掉会让
     # 后续依赖配置的接口看到"未使能"。
     if str(iface.get("kind") or "") == "generic" and proto == "cfg":
-        L.append(f"    cfg_ports = {tuple(req)!r}")
-        L.append("    for i, nm in enumerate(cfg_ports):")
-        L.append("        _set(dut, nm, 1 if i == 0 else (i & 1))")
+        # **调用方给了 cfg_values 就用它**，否则退回按位置猜的保活值。
+        #
+        # 旧的 `1 if i == 0 else (i & 1)` 是纯占位（只保证不等于 x），
+        # 与 SV 层一致地存在同一个缺口：多模式设计永远只跑到一种配置。
+        # 两侧必须用同一个值源，否则同一份 DUT 在 SV 层与 cocotb 层跑的是
+        # 不同配置 —— 那是比"都没配"更糟的层间不一致（见 changelog 219）。
+        _cfg_vals = {str(k): int(v) for k, v in
+                     (getattr(plan, "cfg_values", {}) or {}).items()
+                     if isinstance(v, (int, str))
+                     and str(v).lstrip("-").isdigit()}
+        _mine = {nm: _cfg_vals[nm] for nm in req if nm in _cfg_vals}
+        if _mine:
+            L.append(f"    cfg_values = {_mine!r}")
+            L.append("    # Values come from the caller's cfg_values: this is a")
+            L.append("    # real configuration, not a keep-alive placeholder.")
+            L.append("    for nm, val in cfg_values.items():")
+            L.append("        _set(dut, nm, val)")
+            _rest = [nm for nm in req if nm not in _mine]
+            if _rest:
+                L.append(f"    for nm in {tuple(_rest)!r}:")
+                L.append("        _set(dut, nm, 1)   # keep-alive for unset cfg inputs")
+        else:
+            L.append(f"    cfg_ports = {tuple(req)!r}")
+            L.append("    for i, nm in enumerate(cfg_ports):")
+            L.append("        _set(dut, nm, 1 if i == 0 else (i & 1))")
         L.append(f"    await _tick(dut, {clk!r}, 2)")
         L.append("    # NOTE: values are held, not pulsed - a configuration that")
         L.append("    # disappears mid-run makes downstream interfaces look disabled.")
-        L.append(f"    record({iface_id!r}, configured=list(cfg_ports))")
-        L.append("    # TODO(golden): drive the exact configuration your reference")
-        L.append("    # model assumes, then check the datapath it enables.")
+        L.append(f"    record({iface_id!r}, configured=list({tuple(req)!r}))")
+        L.append("    # TODO(golden): assert the datapath this configuration enables.")
         return L
 
     # 请求侧：1-bit 当控制信号（置 1 表示发起），多 bit 打递增载荷。

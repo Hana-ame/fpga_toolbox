@@ -915,6 +915,132 @@ def test_transaction_monitor_emits_machine_readable_lines() -> None:
 # ---------------------------------------------------------------------------
 # 11. Python 侧解析：能从仿真日志还原事务，且容忍噪声
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 7e. cfg_values：配置口必须能下发**业务值**，而不只是保活常量
+# ---------------------------------------------------------------------------
+def test_cfg_values_drive_real_configuration() -> None:
+    """`cfg_values` 必须真的把配置值送到 DUT，而不是退回保活常量。
+
+    ## 为什么需要
+
+    cfg 口此前的驱动一律是 `h_<port> <= 1'b1;` —— 那是**结构保活**：只为
+    防止端口悬空读成 `x` 污染下游。它不解决功能问题：一个 `cfg_mode` 有 4
+    种取值的多模式设计，永远只能跑到 mode=1。
+
+    真实分段测试的主线是「先配寄存器 → 再灌数据流 → 再读状态」。没有配置
+    值入参，这条主线根本走不通（审计 P0 的第二条）。
+
+    ## 判据
+
+    用一个**输出直接反映配置值**的 DUT（`out_data = cfg_mode << 1`），
+    这样"配置到底有没有生效"看输出就知道，不依赖任何猜测：
+
+      * 默认          -> cfg_mode = 1 -> data = 2
+      * cfg_values=3  -> cfg_mode = 3 -> data = 6
+    """
+    rtl = """module mode_dut (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic [3:0] cfg_mode,
+  input  logic       cfg_en,
+  output logic [7:0] out_data,
+  output logic       out_valid
+);
+  assign out_valid = cfg_en;
+  assign out_data  = {4'b0, cfg_mode} << 1;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "mode_dut.sv"
+        f.write_text(rtl)
+
+        def _run(out_sub: str, extra: dict):
+            out = tdp / out_sub
+            r = call_tool("emit_harness",
+                          {"rtl_file": str(f), "out_dir": str(out),
+                           "include_deps": False, **extra})
+            assert r["ok"], r.get("error")
+            sv = Path(r["data"]["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+            if not _has_sim():
+                return sv, None
+            sim = subprocess.run(["bash", str(r["data"]["artifacts"]["sim_script"])],
+                                 capture_output=True, text=True, timeout=600)
+            assert sim.returncode == 0, sim.stdout + sim.stderr
+            return sv, sim.stdout
+
+        # 1. 默认：保活常量 1
+        sv_def, out_def = _run("d", {})
+        assert "h_cfg_mode <= 1'b1;" in sv_def, (
+            f"默认情况下 cfg 口应保持保活常量 1'b1:\n{sv_def[:2000]}")
+        if out_def is not None:
+            m = re.search(r"HARNESS_STREAM_VALID out_valid=1 data=(\S+)", out_def)
+            assert m, out_def
+            assert int(m.group(1), 16) == 2, (
+                f"默认 cfg_mode=1 时 out_data 应是 2（1<<1），实际 {m.group(1)}")
+
+        # 2. 指定 cfg_mode=3 -> 必须真的下发
+        sv_v3, out_v3 = _run("v3", {"cfg_values": {"cfg_mode": 3, "cfg_en": 1}})
+        assert "h_cfg_mode <= 3;" in sv_v3, (
+            f"cfg_values 没有写进生成物:\n{sv_v3[:2000]}")
+        if out_v3 is not None:
+            m = re.search(r"HARNESS_STREAM_VALID out_valid=1 data=(\S+)", out_v3)
+            assert m, out_v3
+            assert int(m.group(1), 16) == 6, (
+                f"cfg_mode=3 时 out_data 应是 6（3<<1），实际 {m.group(1)} —— "
+                f"配置值没有真正送达 DUT")
+
+
+def test_cfg_values_rejects_values_that_would_silently_mislead() -> None:
+    """非法 `cfg_values` 必须**整体失败**，不能"警告 + 照常生成"。
+
+    五类错，每一类都会产出"能编译、能跑、errs=0"的 harness，而寄存器里
+    是调用方没期望的值 —— 这是最难排查的假通过（配置错了但仿真绿了）：
+
+      1. 端口名拼错  -> 值被忽略，该口退回 `1'b1`（以为配了 3，实际 1）
+      2. 值超位宽    -> SystemVerilog **静默截断**（以为配了 20，实际 4）
+      3. 负数        -> 伪装的巨大无符号值
+      4. 非整数      -> 生成物里是垃圾字面量
+      5. 目标是 output -> 多驱动或编译失败
+    """
+    rtl = """module mode_dut (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic [3:0] cfg_mode,
+  input  logic       cfg_en,
+  output logic [7:0] out_data,
+  output logic       out_valid
+);
+  assign out_valid = cfg_en;
+  assign out_data  = {4'b0, cfg_mode} << 1;
+endmodule
+"""
+    bad_cases = [
+        ("typo", {"cfg_mod": 3}, "does not exist"),
+        ("overflow", {"cfg_mode": 20}, "does not fit"),
+        ("negative", {"cfg_mode": -1}, "negative"),
+        ("notint", {"cfg_mode": "abc"}, "not an integer"),
+        ("outport", {"out_data": 5}, "not an input"),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "mode_dut.sv"
+        f.write_text(rtl)
+        for name, cv, needle in bad_cases:
+            r = call_tool("emit_harness",
+                          {"rtl_file": str(f), "out_dir": str(tdp / name),
+                           "include_deps": False, "cfg_values": cv})
+            assert r["ok"] is False, (
+                f"非法 cfg_values {cv} 被接受了 —— 会生成一份配置错误的 "
+                f"harness 且 errs=0: {r.get('data')}")
+            codes = [d.get("code") for d in (r.get("diagnostics") or [])]
+            assert "E109" in codes, (
+                f"{name}: 拒绝时没有报 E109（调用方无法程序化识别）: {codes}")
+            err = str(r.get("error") or "")
+            assert needle in err, (
+                f"{name}: 错误信息应说明具体原因（含 {needle!r}），实际: {err}")
+
+
 def test_transaction_parser_tolerates_noise() -> None:
     """解析器必须能从混杂日志里抽出事务，且**不因一行读不懂就整体失败**。
 
@@ -1306,6 +1432,8 @@ def main() -> int:
     test_every_driven_interface_leaves_a_check_count()
     test_x_observation_is_not_counted_as_a_passing_check()
     test_action_counter_is_separate_from_verified_counter()
+    test_cfg_values_drive_real_configuration()
+    test_cfg_values_rejects_values_that_would_silently_mislead()
     print("== test_w120_fires_for_unmodeled_ports ==")
     test_w120_fires_for_unmodeled_ports()
     print("== test_sv_interface_port_is_instantiated_and_driven ==")

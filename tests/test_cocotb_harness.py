@@ -992,6 +992,93 @@ endmodule
             f"整轮没有任何确定观测却 PASS（假通过）:\n{out[-3000:]}")
 
 
+def test_cfg_values_reach_the_cocotb_layer_too():
+    """`cfg_values` 必须同时在 cocotb 层生效，且与 SV 层同源。
+
+    ## 为什么必须两层都验
+
+    219 的教训：同一份 DUT 在两个层得到**相反结论**时，使用者信哪个都是赌。
+    配置值更严重 —— 两层跑的是**不同配置**，等于两个人在测两个不同的设计，
+    而两份报告都会说"通过"。
+
+    ## 判据用 DUT 输出反证，不看生成物文本
+
+    只看生成物里有 `cfg_values = {...}` 不够（那是"我以为配了"，不是
+    "DUT 真的收到了"）。fixture 让输出直接反映配置值：
+
+        assign out_data = {4'b0, cfg_mode} << 1;
+
+    于是 `cfg_mode=7` 必须观测到 `out_data=14`。生成物文本断言 + 运行时
+    观测断言各一条，缺一不可。
+    """
+    if not (shutil.which("iverilog") and _cocotb_available()):
+        print("skip: requires iverilog + cocotb")
+        return
+    rtl = """module cd (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic [3:0] cfg_mode,
+  output logic [7:0] out_data,
+  output logic       out_valid
+);
+  assign out_valid = 1'b1;
+  assign out_data  = {4'b0, cfg_mode} << 1;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        for val, expected in ((0, 0), (3, 6), (7, 14), (15, 30)):
+            # 每组取值用**独立子目录**：`_emit` 的 out_dir 是
+            # `tmp/out_<name>`，同目录反复生成会互相覆盖产物。
+            sub = tdp / f"v{val}"
+            sub.mkdir()
+            arts = _art(_emit(sub, rtl, "cd", cfg_values={"cfg_mode": val}))
+            test_py = Path(arts["cocotb_test"]).read_text(encoding="utf-8")
+            # 1. 静态：配置值来自调用方，而不是按位置猜的占位值
+            assert f"cfg_values = {{'cfg_mode': {val}}}" in test_py, (
+                f"cfg_values 没有进 cocotb 生成物 (val={val}):\n"
+                f"{[ln for ln in test_py.splitlines() if 'cfg' in ln][:10]}")
+            # 2. 动态：DUT 的输出必须真的随配置变化
+            proc = subprocess.run(
+                [sys.executable, str(arts["cocotb_runner"])],
+                cwd=str(Path(arts["cocotb_runner"]).parent),
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=300,
+            )
+            out = proc.stdout + proc.stderr
+            assert proc.returncode == 0, out[-2500:]
+            # 3. **反证 DUT 真的收到了这个配置值**：把生成物里的 cfg driver
+            #    插一条观测打印，读出 out_data 与期望核对。
+            #
+            #    只断言 returncode==0 是不够的 —— 配置值没送达时 DUT 一样
+            #    跑得完、一样 PASS（这正是本测试要防的假通过）。
+            tf = Path(arts["cocotb_test"])
+            src = tf.read_text(encoding="utf-8")
+            marker = "    record('cfg:default', configured=list(('cfg_mode',)))"
+            assert marker in src, (
+                f"cfg driver 形状变了，测试需要同步更新:\n"
+                f"{[ln for ln in src.splitlines() if 'configured=' in ln]}")
+            src = src.replace(
+                marker,
+                marker + "\n"
+                "    await _tick(dut, 'clk', 2)\n"
+                '    dut._log.info("CFGPROBE %0d", _get(dut, "out_data", -999))')
+            tf.write_text(src, encoding="utf-8")
+            proc2 = subprocess.run(
+                [sys.executable, str(arts["cocotb_runner"])],
+                cwd=str(Path(arts["cocotb_runner"]).parent),
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=300,
+            )
+            out2 = proc2.stdout + proc2.stderr
+            probed = [ln.split("CFGPROBE")[1].strip()
+                      for ln in out2.splitlines() if "CFGPROBE" in ln]
+            assert probed, f"没读到 out_data 观测（val={val}）:\n{out2[-2000:]}"
+            assert int(probed[0]) == expected, (
+                f"cfg_mode={val} 时 DUT 的 out_data 应为 {expected}，"
+                f"实际 {probed[0]} —— 配置值没有真正送达 DUT")
+    print("coverage: cfg_values 在 cocotb 层生效（4 组取值静态+动态反证）")
+
 def test_filelist_defines_reach_the_cocotb_runner():
     r"""`.f` filelist 里的 `+define+` 必须进到生成 runner 的 defines 里。
 
@@ -1162,6 +1249,8 @@ def main() -> int:
     test_multi_clock_reset_release_waits_every_domain()
     print("== test_x_status_bit_is_unknown_not_negative ==")
     test_x_status_bit_is_unknown_not_negative()
+    print("== test_cfg_values_reach_the_cocotb_layer_too ==")
+    test_cfg_values_reach_the_cocotb_layer_too()
     print("== test_filelist_defines_reach_the_cocotb_runner ==")
     test_filelist_defines_reach_the_cocotb_runner()
     print("== test_cocotb_layer_is_opt_in ==")

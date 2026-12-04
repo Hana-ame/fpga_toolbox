@@ -130,6 +130,17 @@ class HarnessPlan:
     #: 报告里的话术必须据此切换，否则会出现"verifies 说都驱动了 / checks=0"
     #: 的自相矛盾（实测过：只有 partial_handshake 的 DUT 就是这样）。
     driven_iface_count: int = 0
+    #: 调用方指定的**配置值**：端口名 -> 值。
+    #:
+    #: 为什么需要：cfg 口此前一律驱成 `1'b1` 保活（防止悬空 x 污染下游）。
+    #: 那是"结构保活"，不是"功能配置" —— 真实分段测试的核心序列是
+    #: 「先配寄存器 → 再灌数据流 → 再读状态」，配置值必须是**业务值**。
+    #: 没有这个入参时，`cfg_mode=1` 这类设计永远只能跑到一种模式。
+    cfg_values: Dict[str, Any] = field(default_factory=dict)
+    #: `cfg_values` 的校验错误（端口不存在 / 非 input / 位宽溢出 / 非法值）。
+    #: 非空时 `emit_harness` 必须返回失败，而不是生成一个"配错了值但照常
+    #: 跑完 errs=0"的 harness。
+    cfg_value_errors: List[str] = field(default_factory=list)
 
 
 def plan_harness(
@@ -138,6 +149,7 @@ def plan_harness(
     top_name: Optional[str] = None,
     param_overrides: Optional[Dict[str, Any]] = None,
     phases: Optional[List[Dict[str, Any]]] = None,
+    cfg_values: Optional[Dict[str, Any]] = None,
 ) -> HarnessPlan:
     """根据 `extract_interfaces` 的模块数据规划多端口 harness。
 
@@ -148,6 +160,9 @@ def plan_harness(
     name = str(module.get("module_name") or "dut")
     top = top_name or f"tb_{name}_harness"
     plan = HarnessPlan(module_name=name, top_name=top)
+    # 配置值先原样收下，位宽/合法性校验在 `_validate_cfg_values` 里做
+    # （需要 bindings 的 width 信息，而 bindings 在下面才建好）。
+    plan.cfg_values = dict(cfg_values or {})
 
     clocks = [dict(c) for c in (module.get("clocks") or []) if c.get("port")]
     resets = [dict(r) for r in (module.get("resets") or []) if r.get("port")]
@@ -393,6 +408,58 @@ def plan_harness(
         plan.phase_errors, plan.phase_bindings = validate_phases(
             plan.phases, plan.interfaces)
         plan.warnings.extend(plan.phase_errors)
+
+    # ---- `cfg_values` 校验 ----
+    # **必须在生成前校验，且必须报错而不是静默丢弃。**
+    #
+    # 三类错都会产出一个"能编译、能跑、errs=0"的 harness，而它配的寄存器
+    # 值与调用方以为的不同 —— 典型假通过：
+    #
+    #   1. 端口名写错（`cfg_mod` vs `cfg_mode`）：值被静默忽略，该口退回
+    #      `1'b1` 保活常量。用户以为配了 3，实际是 1。
+    #   2. 值超出端口位宽：SystemVerilog 赋值**静默截断**（`h_cfg_mode <=
+    #      8'd20` 给 4 位端口得到 4）。用户以为配了 20。
+    #   3. 目标端口不是 DUT input：写它会造成多驱动或直接编译失败。
+    _cfg_errs: List[str] = []
+    _bind_by_port = {b.port: b for b in plan.bindings if b.port}
+    for _cp, _cv in (plan.cfg_values or {}).items():
+        _b = _bind_by_port.get(str(_cp))
+        if _b is None:
+            _cfg_errs.append(
+                f"cfg_values: port '{_cp}' does not exist on module "
+                f"'{plan.module_name}'. Known ports: "
+                f"{sorted(_bind_by_port)[:12]}"
+                f"{'...' if len(_bind_by_port) > 12 else ''}. A typo here "
+                f"silently falls back to the 1'b1 keep-alive value, so the "
+                f"register would hold 1 while you believe it holds {_cv!r}.")
+            continue
+        if _b.direction != "input":
+            _cfg_errs.append(
+                f"cfg_values: port '{_cp}' is a DUT {_b.direction} "
+                f"('{_b.how}'), not an input - it cannot be driven by the "
+                f"harness. Only DUT inputs accept configuration values.")
+            continue
+        try:
+            _iv = int(str(_cv), 0) if not isinstance(_cv, int) else int(_cv)
+        except (TypeError, ValueError):
+            _cfg_errs.append(
+                f"cfg_values: value {_cv!r} for port '{_cp}' is not an "
+                f"integer (accepts int or a numeric string like '0x3').")
+            continue
+        if _iv < 0:
+            _cfg_errs.append(
+                f"cfg_values: value {_iv} for port '{_cp}' is negative; use "
+                f"the port's unsigned encoding (e.g. two's complement).")
+            continue
+        if _b.width and _b.width > 1 and _iv >= (1 << _b.width):
+            _cfg_errs.append(
+                f"cfg_values: value {_iv} does not fit port '{_cp}' "
+                f"(width {_b.width} bit, max {(_b.width and (1 << _b.width) - 1)}). "
+                f"SystemVerilog would SILENTLY TRUNCATE the assignment, so the "
+                f"register would hold {_iv % (1 << _b.width)}.")
+    if _cfg_errs:
+        plan.cfg_value_errors = list(_cfg_errs)
+        plan.warnings.extend(_cfg_errs)
 
     return plan
 
@@ -1575,12 +1642,26 @@ def _generic_drive_block(kind: str, group: str, safe: str,
         _cfg_ports = [str(pn) for pn in rm.values()
                       if pn and _dir_of(plan, str(pn)) == "input"]
         if _cfg_ports:
-            lines.append("    // configuration: drive all cfg inputs to 1 and HOLD.")
-            lines.append("    // Not cosmetic: an undriven cfg_* reads as `x` and")
-            lines.append("    // poisons every output that depends on it, making")
-            lines.append("    // OTHER interfaces look broken.")
-            for _cp in _cfg_ports:
-                lines.append(f"    h_{_cp} <= 1'b1;")
+            # **调用方给了值就用值，没给才退回保活常量。**
+            #
+            # 保活常量（1'b1）只解决"端口悬空读成 x"，不解决"我要跑某种
+            # 配置模式"。真实分段测试的主线是「先配寄存器 → 再灌数据流 →
+            # 再读状态」，配置值必须是业务值；否则 `cfg_mode` 只有一种取值，
+            # 多模式设计的其它分支永远测不到。
+            _user_cfg = {k: v for k, v in (plan.cfg_values or {}).items()
+                         if k in _cfg_ports}
+            _defaulted = [p for p in _cfg_ports if p not in _user_cfg]
+            if _user_cfg:
+                lines.append("    // configuration from caller (cfg_values): "
+                             "business values, maintained for the whole run.")
+                for _cp, _cv in _user_cfg.items():
+                    lines.append(f"    h_{_cp} <= {_cv};")
+            if _defaulted:
+                lines.append("    // configuration: unspecified cfg inputs are kept")
+                lines.append("    // active (1) so they never read as `x` and poison")
+                lines.append("    // outputs on OTHER interfaces.")
+                for _cp in _defaulted:
+                    lines.append(f"    h_{_cp} <= 1'b1;")
             if clk:
                 lines.append(f"    repeat (2) @(posedge {clk});")
             # **配置驱动是"动作"，不是"核对"** —— 不能计入 `checks`。
@@ -1678,6 +1759,7 @@ def tool_emit_harness(
     param_overrides: Optional[Dict[str, Any]] = None,
     phases: Optional[List[Dict[str, Any]]] = None,
     cocotb: bool = False,
+    cfg_values: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """生成多端口可组合 harness（审计第三部分第一条，P0）。
 
@@ -1738,7 +1820,21 @@ def tool_emit_harness(
         _effective_overrides: Optional[Dict[str, Any]] = _applied
     else:
         _effective_overrides = param_overrides
-    plan = plan_harness(mod, param_overrides=_effective_overrides, phases=phases)
+    plan = plan_harness(mod, param_overrides=_effective_overrides, phases=phases,
+                        cfg_values=cfg_values)
+    if plan.cfg_value_errors:
+        # **配置值有错必须整体失败**，不能"警告 + 照常生成"。生成物会拿
+        # 保活常量（1'b1）继续跑，`errs=0` 看起来全绿，而寄存器里是你没
+        # 期望的值 —— 这是最难排查的一类假通过（配置错了，但仿真通过了）。
+        return err_result(
+            "emit_harness",
+            "cfg_values rejected: " + " | ".join(plan.cfg_value_errors),
+            diagnostics=[{
+                "severity": "ERROR", "code": "E109",
+                "path": "cfg_values",
+                "message": "; ".join(plan.cfg_value_errors),
+            }],
+        )
     notes: List[str] = []
     if _unknown_params:
         notes.append(
