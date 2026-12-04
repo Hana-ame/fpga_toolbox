@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **240** · [更正 239 的「八进制」误判 + trace.json 加 `value_base` 字段](changelog/240-correct-239-octal-misjudgment.md)
 - **239** · [captured 与 observed 的值格式/对齐不一致（审计 P2，已确认未修）](changelog/239-captured-vs-observed-format-mismatch.md)
 - **238** · [反压开启时报告层没说明"观测值会偏离录制值"](changelog/238-backpressure-report-value-exact.md)
 - **237** · [反压注入时 driver 头部注释是误导的（审计 P2）](changelog/237-backpressure-header-warning.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **231** · [配置时序：`cfg_seq` 让多模式设计跑完所有分支](changelog/231-cfg-seq-configuration-sequence.md)
 - **230** · [packed struct 端口按字段驱动 + 字段级 `cfg_values`](changelog/230-struct-port-field-level-driving.md)
 - **229** · [匿名 inline struct 端口的字段层级未展开](changelog/229-anonymous-inline-struct-not-expanded.md)
-- **228** · [时序断言在负载下假失败：`assert elapsed < 4.0`](changelog/228-timing-assertion-under-load.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

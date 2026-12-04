@@ -1052,6 +1052,8 @@ def main() -> int:
     # test_backpressure_report_marks_value_exact_false 用 pytest 的
     # tmp_path fixture，不在此处注册（这里没有 tmp 目录可给）；
     # pytest 运行时会自动收集它。
+    # test_trace_json_signals_declare_value_base 用 pytest 的 tmp_path
+    # fixture，不在此处注册（这里没有临时目录可给）；pytest 会自动收集。
     print("ALL test_trace_replay.py TESTS PASSED")
     return 0
 

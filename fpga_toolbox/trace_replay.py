@@ -524,6 +524,12 @@ def build_trace_record(
             "width": inputs[full].width,
             "full_name": full,
             "values": vals,
+            # **值是二进制字符串**（VCD 里 `b1000` 原样保留）。
+            # 显式标出来，避免调用方误判成八进制/十进制 —— 实测踩过：
+            # `110` 被当成八进制（=72），而它是二进制（=6），导致
+            # captured 与 observed 的比对结论完全错误（changelog 240）。
+            # 注：这个字段只在 trace.json 里，不在 driver 里。
+            "value_base": 2,
         }
     for full, vals in out_vals.items():
         base = full.split(".")[-1]
@@ -532,6 +538,7 @@ def build_trace_record(
             "width": outputs[full].width,
             "full_name": full,
             "values": vals,
+            "value_base": 2,
         }
     return rec
 
