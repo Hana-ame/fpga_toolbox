@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **230** · [packed struct 端口按字段驱动 + 字段级 `cfg_values`](changelog/230-struct-port-field-level-driving.md)
 - **229** · [匿名 inline struct 端口的字段层级未展开](changelog/229-anonymous-inline-struct-not-expanded.md)
 - **228** · [时序断言在负载下假失败：`assert elapsed < 4.0`](changelog/228-timing-assertion-under-load.md)
 - **227** · [同组多个 cfg 口只留第一个：`cfg_bypass` 静默消失](changelog/227-multiple-cfg-ports-dropped.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **221** · [解析层的第三次"分母"：`x == x` 判相等、无数据记录混进事务流](changelog/221-x-equals-x-and-unobserved-records.md)
 - **220** · [判据的分母错了：`len(transactions())` 把配置记录也算成"验证"](changelog/220-verified-count-denominator.md)
 - **219** · [同一份 DUT 在两个层里得到相反的判定：SV 失败、cocotb 通过](changelog/219-sv-and-cocotb-disagree-on-pass.md)
-- **218** · [全 X 的观测被计成"通过的检查" + 配置口/边带口根本没驱动](changelog/218-x-observation-counted-as-pass.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

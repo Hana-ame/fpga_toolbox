@@ -432,6 +432,80 @@ endmodule
         assert sp["cfg"]["total_width"] == 4, sp["cfg"]
 
 
+def test_struct_port_fields_are_driven_individually() -> None:
+    """packed struct 端口必须按**字段**驱动，且 `cfg_values` 能用点号路径。
+
+    ## 229 只做了一半
+
+    229 让 `extract_interfaces` 展开出字段层级（`struct_ports[cfg].fields`）。
+    但字段信息**到此为止** —— `emit_harness` 仍把整个 struct 当扁平向量
+    `3'b0` 驱动，LLM 无法单独配置 `.en` 或 `.mode`。
+
+    实测还暴露一个连带 bug：解析器对 `struct packed { logic en;
+    logic [2:0] mode; }` 给出的端口 width 是 **3**（把最后一个字段的宽当成
+    整个端口宽），而字段实际总和是 **4**。若只按 `width<=0` 才回填，
+    字段切片会生成 `h_cfg[3:1]`，而 `h_cfg` 只声明了 `[2:0]` —— **越界**。
+
+    判据（缺一条都漏缺陷）：
+      1. 端口位宽 = 字段总和（`4`，不是解析器给的 `3`）；
+      2. 生成物里每个字段都有独立的切片赋值（`h_cfg[0]`、`h_cfg[3:1]`）；
+      3. `cfg_values` 的点号路径 `cfg.mode` 精确命中该字段。
+    """
+    from fpga_toolbox.registry import call_tool
+    src = """module sp (input logic clk,
+  input struct packed { logic en; logic [2:0] mode; } cfg,
+  output logic [7:0] y);
+  assign y = cfg.en ? cfg.mode : 8'd0;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = Path(td) / "sp.sv"
+        f.write_text(src)
+
+        # 1. 端口位宽必须等于字段总和
+        ex = call_tool("extract_interfaces", {"rtl_file": str(f)})
+        sp = ex["data"]["modules"][0].get("struct_ports") or {}
+        assert sp.get("cfg", {}).get("total_width") == 4, sp
+        h = call_tool("emit_harness",
+                      {"rtl_file": str(f), "out_dir": str(tdp / "out"),
+                       "include_deps": False})
+        assert h["ok"], h.get("error")
+        sv = Path(h["data"]["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+        # 2. 每个字段独立切片，且不越界（声明须是 [3:0] 而非 [2:0]）
+        assert "logic [3:0] h_cfg" in sv or "logic[3:0] h_cfg" in sv, (
+            "h_cfg 声明宽度不是字段总和 4 —— 字段切片会越界:\n"
+            + "\n".join(ln for ln in sv.splitlines() if "h_cfg" in ln))
+        assert "h_cfg[0]" in sv, "没有 .en 的字段切片"
+        assert "h_cfg[3:1]" in sv, "没有 .mode 的字段切片"
+        assert "  assign h_cfg = " not in sv, (
+            "struct 端口仍被当成扁平向量整体驱动")
+
+        # 3. cfg_values 点号路径精确命中字段
+        h2 = call_tool("emit_harness",
+                       {"rtl_file": str(f), "out_dir": str(tdp / "out2"),
+                        "include_deps": False,
+                        "cfg_values": {"cfg.mode": 2, "cfg.en": 1}})
+        assert h2["ok"], h2.get("error")
+        sv2 = Path(h2["data"]["artifacts"]["sv_harness"]).read_text(
+            encoding="utf-8")
+        assert "assign h_cfg[0] = 1;" in sv2, (
+            ".en=1 没有下发生成物:\n"
+            + "\n".join(ln for ln in sv2.splitlines() if "h_cfg" in ln))
+        assert "assign h_cfg[3:1] = 2;" in sv2, (
+            ".mode=2 没有下发生成物:\n"
+            + "\n".join(ln for ln in sv2.splitlines() if "h_cfg" in ln))
+
+        # 4. 非法字段名必须报错（否则静默退回，用户以为配了）
+        bad = call_tool("emit_harness",
+                        {"rtl_file": str(f), "out_dir": str(tdp / "bad"),
+                         "include_deps": False,
+                         "cfg_values": {"cfg.nosuch": 1}})
+        assert bad["ok"] is False, (
+            f"不存在的字段 cfg.nosuch 被接受了: {bad.get('data')}")
+        assert "nosuch" in str(bad.get("error") or ""), bad.get("error")
+
+
 def main() -> int:
     test_resolve_width_uses_interface_parameters()
     test_parse_interface_members_and_modport_directions()
@@ -443,6 +517,8 @@ def main() -> int:
     test_interface_rejection_points_at_the_working_alternative()
     print("== test_anonymous_inline_struct_port_is_expanded ==")
     test_anonymous_inline_struct_port_is_expanded()
+    print("== test_struct_port_fields_are_driven_individually ==")
+    test_struct_port_fields_are_driven_individually()
     print("ALL test_sv_iface_expand.py TESTS PASSED")
     return 0
 

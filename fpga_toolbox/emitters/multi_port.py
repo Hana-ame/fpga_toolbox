@@ -83,6 +83,15 @@ class PortBinding:
     sv_interface: Optional[Dict[str, Any]] = None
     #: packed struct 端口的原始类型名（存在时避免 width==0 退化为 1-bit）
     struct_type: Optional[str] = None
+    #: packed struct 端口的**字段表**：
+    #: ``[{"name": "en", "width": 1, "lsb": 0}, ...]``（`lsb` = 该字段在
+    #: 打包向量里的最低位）。
+    #:
+    #: 旧实现只回填 total_width，字段信息到此为止；harness 于是把整个
+    #: struct 当一个扁平向量 `3'b0` 驱动 —— LLM 无法对 `.mode` / `.en`
+    #: 单独下发配置（审计二.2）。有了字段表，`cfg_values` 就能用
+    #: ``{"cfg.mode": 2, "cfg.en": 1}`` 点号路径精确到字段。
+    struct_fields: Optional[List[Dict[str, Any]]] = None
 
     def as_dict(self) -> Dict[str, Any]:
         d = {"port": self.port, "direction": self.direction,
@@ -91,6 +100,8 @@ class PortBinding:
              "sv_interface": self.sv_interface}
         if self.struct_type:
             d["struct_type"] = self.struct_type
+        if self.struct_fields:
+            d["struct_fields"] = self.struct_fields
         return d
 
 
@@ -221,11 +232,30 @@ def plan_harness(
             str(pn), {"name": str(pn), "direction": str(sinfo.get("direction") or ""),
                       "width": 0})
         tw = int(sinfo.get("total_width") or 0)
-        if tw > 0 and row["width"] <= 0:
+        if tw > 0:
+            # **字段总和才是权威位宽**。解析器对 `struct packed {...}`
+            # 给出的 width 常常是**错的**：它把最后一个字段的宽度
+            # （`logic [2:0]` -> 3）当成整个端口的宽度，而实际总和是
+            # `en(1) + mode(3) = 4`。若只按 `width<=0` 才回填，会保留错
+            # 的 3 —— 于是字段切片会生成 `h_cfg[3:1]`，而 `h_cfg` 只声明了
+            # `[2:0]`，**越界**。
             row["width"] = tw
         stype = str(sinfo.get("struct_type") or "")
         if stype:
             row["struct_type"] = stype
+        # 字段表也要带过去（驱动层按 lsb 切片逐字段赋值）
+        _flds = sinfo.get("fields") or []
+        if _flds:
+            # 按声明顺序从低位排起：第一个字段占 [0:...]，依次往上。
+            # 这是 packed struct 的标准布局（先声明的字段在最低位）。
+            _lsb = 0
+            _with_lsb: List[Dict[str, Any]] = []
+            for f in _flds:
+                _w = int(f.get("width") or 0)
+                _with_lsb.append({"name": str(f.get("name")),
+                                  "width": _w, "lsb": _lsb})
+                _lsb += _w
+            row["struct_fields"] = _with_lsb
 
     # ---- 标准总线接口 ----
     # 每个接口的 port_map 是 {canonical_signal: dut_port}
@@ -402,8 +432,10 @@ def plan_harness(
                 struct_type=_stype))
             continue
         # 未归属任何接口：如实列为 unmodeled
+        _sf = row.get("struct_fields")
         plan.bindings.append(PortBinding(
-            pn, direction, width, how="observe", struct_type=_stype))
+            pn, direction, width, how="observe", struct_type=_stype,
+            struct_fields=_sf))
         plan.unmodeled.append({"name": pn, "direction": direction,
                                "width": width})
 
@@ -440,7 +472,46 @@ def plan_harness(
     _cfg_errs: List[str] = []
     _bind_by_port = {b.port: b for b in plan.bindings if b.port}
     for _cp, _cv in (plan.cfg_values or {}).items():
-        _b = _bind_by_port.get(str(_cp))
+        _cp = str(_cp)
+        # **点号路径**：`cfg.mode` 精确到 packed struct 端口的字段。
+        # 旧实现只认端口名，于是 struct 端口只能整体驱动成一个整数 ——
+        # LLM 无法单独配置 `.mode` / `.en`（审计二.2）。
+        _dot = _cp.find(".")
+        if _dot > 0:
+            _b = _bind_by_port.get(_cp[:_dot])
+            _fld = _cp[_dot + 1:]
+            if _b is None:
+                _cfg_errs.append(
+                    f"cfg_values: port '{_cp[:_dot]}' (in '{_cp}') does not "
+                    f"exist on module '{plan.module_name}'.")
+                continue
+            _flist = _b.struct_fields or []
+            _fmeta = next((f for f in _flist if f.get("name") == _fld), None)
+            if _fmeta is None:
+                _cfg_errs.append(
+                    f"cfg_values: field '{_fld}' does not exist in struct "
+                    f"port '{_cp[:_dot]}'. Available fields: "
+                    f"{[f.get('name') for f in _flist]}.")
+                continue
+            try:
+                _iv = int(str(_cv), 0) if not isinstance(_cv, int) else int(_cv)
+            except (TypeError, ValueError):
+                _cfg_errs.append(
+                    f"cfg_values: value {_cv!r} for '{_cp}' is not an "
+                    f"integer.")
+                continue
+            if _iv < 0:
+                _cfg_errs.append(
+                    f"cfg_values: value {_iv} for '{_cp}' is negative.")
+                continue
+            _fw = int(_fmeta.get("width") or 1)
+            if _fw > 1 and _iv >= (1 << _fw):
+                _cfg_errs.append(
+                    f"cfg_values: value {_iv} does not fit field "
+                    f"'{_cp}' (width {_fw} bit, max {(1 << _fw) - 1}). "
+                    f"SystemVerilog would SILENTLY TRUNCATE it.")
+            continue
+        _b = _bind_by_port.get(_cp)
         if _b is None:
             _cfg_errs.append(
                 f"cfg_values: port '{_cp}' does not exist on module "
@@ -925,7 +996,44 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
         if b.how != "observe":
             continue
         if b.direction == "input":
-            L.append(f"  assign h_{b.port} = {_tie_value(b)};  // unmodeled input")
+            # **packed struct 端口按字段展开**，而不是一个扁平向量。
+            #
+            # 旧实现 `assign h_cfg = 3'b0;` 把 `.en`/`.mode` 揉成一个整数，
+            # LLM 无法对单个字段下发配置 —— 它甚至不知道这个向量里哪几位
+            # 对应 `.mode`。按 `lsb` 切片后：
+            #
+            #   assign h_cfg[0] = 1'b0;   // .en
+            #   assign h_cfg[2:1] = 3'b0; // .mode
+            #
+            # 于是 `cfg_values = {"cfg.mode": 2}` 能精确命中，字段名与 RTL
+            # 一致（审计二.2）。
+            _sf = b.struct_fields or []
+            if b.struct_type and _sf:
+                _cv = plan.cfg_values or {}
+                L.append(f"  // {b.port}: packed struct with "
+                         f"{len(_sf)} field(s)")
+                for _f in _sf:
+                    _w = int(_f.get("width") or 1)
+                    _l = int(_f.get("lsb") or 0)
+                    _fname = str(_f.get("name"))
+                    # 有点号路径就用调用方的值，否则保活 0
+                    _path = f"{b.port}.{_fname}"
+                    _val = _cv.get(_path)
+                    if _val is not None:
+                        _vs = str(_val)
+                    elif _w == 1:
+                        _vs = "1'b0"
+                    else:
+                        _vs = f"{_w}'b0"
+                    if _w == 1:
+                        L.append(f"  assign h_{b.port}[{_l}] = {_vs};  "
+                                 f"// .{_fname}")
+                    else:
+                        L.append(
+                            f"  assign h_{b.port}[{_l + _w - 1}:{_l}] = "
+                            f"{_vs};  // .{_fname}")
+            else:
+                L.append(f"  assign h_{b.port} = {_tie_value(b)};  // unmodeled input")
         elif b.direction == "output":
             L.append(f"  // unmodeled output h_{b.port} observed only")
 
