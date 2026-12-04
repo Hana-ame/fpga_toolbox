@@ -301,12 +301,56 @@ def preprocess(src: str, defines: Optional[List[str]] = None) -> str:
     # 而这个异常发生在 **parse_sv_file 内部**，直接把整仓索引打成 0 个模块
     # （实测：CI 的 stress_real_ip 报 "0 module(s), expected >= 10"，
     # 全部 26 项检查里有 9 项连带失败）。函数形式的替换串不做任何转义解释。
-    for name in sorted((n for n in defined if defined[n]), key=len, reverse=True):
-        value = defined[name]
-        text = re.sub(rf"`{re.escape(name)}(?![\w$])",
-                      lambda _m, _v=value: _v, text)
-        text = re.sub(rf"(?<![\w$.`]){re.escape(name)}(?![\w$])",
-                      lambda _m, _v=value: _v, text)
+    # **字符串字面量内部不替换**。Verilog 的宏展开不会进入字符串：
+    #
+    #     `define MODE "fast"
+    #     initial $display("MODE is MODE_STRING");
+    #
+    # 旧实现整体 re.sub，把字符串里的 `MODE` 也换掉，产出
+    #     $display(""fast" is MODE_STRING")
+    # —— 双引号被嵌套、`$display` 输出内容全错、SV 解析器即使不崩也会看到
+    # 一份与源文件不同的代码（而 AST 是后续所有工具的输入）。
+    #
+    # 做法：把字符串整段挖出来占位，替换完再放回。占位符用 \x00 包裹
+    # `CODE`（与本文件 strip_comments 的既有哨兵风格一致），不使用文本里
+    # 可能出现的字符组合。
+    _lits: List[str] = []
+
+    def _stash_lit(m: re.Match) -> str:
+        _lits.append(m.group(0))
+        return f"\x00STRLIT{len(_lits) - 1}\x00"
+
+    text = re.sub(r'"(?:[^"\\]|\\.)*"', _stash_lit, text)
+
+    # **迭代到不动点**，不能只扫一遍。
+    #
+    # 宏值里可以引用另一个宏，而按名字长度排序**只解决了一半**：
+    #     `define W 8            （短）
+    #     `define DW W-1:0        （长，值里引用短的 W）
+    # 长度降序先替 DW 再替 W，恰好对。但反过来就漏：
+    #     `define LONGNAME 4     （长）
+    #     `define S LONGNAME+1   （短，值里引用长的 LONGNAME）
+    # 先替 LONGNAME、后替 S，而 S 展开后**又冒出** LONGNAME —— 单趟扫描结束，
+    # 结果停在 `LONGNAME+1`。实测确认。
+    #
+    # 不动点迭代覆盖链式引用（A->B->C->9），并设上界防止互相引用的宏死循环
+    # （`define A B / `define B A）。上界取宏数量的两倍再加 8：合法的嵌套
+    # 层数不会超过不同宏的个数。
+    _names = [n for n in sorted(defined, key=len, reverse=True) if defined[n]]
+    _max_pass = max(1, len(_names) * 2 + 8)
+    for _pass in range(_max_pass):
+        _before = text
+        for name in _names:
+            value = defined[name]
+            text = re.sub(rf"`{re.escape(name)}(?![\w$])",
+                          lambda _m, _v=value: _v, text)
+            text = re.sub(rf"(?<![\w$.`]){re.escape(name)}(?![\w$])",
+                          lambda _m, _v=value: _v, text)
+        if text == _before:
+            break
+
+    for _i, _lit in enumerate(_lits):
+        text = text.replace(f"\x00STRLIT{_i}\x00", _lit)
     return text
 
 

@@ -400,6 +400,29 @@ def test_builtin_backend_honours_ifdef_defines() -> None:
           "assign y = `PREFIX 1);\n")
     out_bs = preprocess(bs)          # 字符串替换串会在这里抛 bad escape
     assert "assign y" in out_bs
+    # ---- 字符串字面量内部不得被替换 ----
+    # `define MODE "fast" 之后 $display("MODE is ...") 里的 MODE 是**文本**，
+    # Verilog 的宏展开不进字符串。旧实现整体 re.sub，把字符串里的 MODE 也
+    # 换掉，产出 `$display(""fast" is ...")` —— 双引号嵌套、消息内容全错，
+    # 而 AST 是后续所有工具的输入。
+    _lit = preprocess('`define DW 32\n$display("DW=%0d", x);\n')
+    assert '"DW=%0d"' in _lit, (
+        f"macro substitution must NOT rewrite text inside string literals: {_lit!r}")
+
+    # ---- 展开必须迭代到不动点（顺序无关）----
+    # 宏值可以引用另一个宏，而"按名字长度排序"只解决一半：
+    #   `define LONGNAME 4 / `define S LONGNAME+1
+    # 先替长的、后替短的，而 S 展开后又冒出 LONGNAME —— 单趟扫描漏展开，
+    # 结果停在 `LONGNAME+1`（实测）。反方向的 W/DW 组合恰好能过，所以
+    # 只测一种顺序会漏掉这个缺陷。
+    _chain = preprocess('`define LONGNAME 4\n`define S LONGNAME+1\nassign y = `S;\n')
+    assert "4+1" in _chain, f"nested macro must fully expand: {_chain!r}"
+    _deep = preprocess('`define A B\n`define B C\n`define C 9\nassign y = `A;\n')
+    assert "9" in _deep and " A" not in _deep, f"chained macro A->B->C: {_deep!r}"
+    # 互相引用的宏不能死循环
+    _cyc = preprocess('`define A B\n`define B A\nassign y = `A;\n')
+    assert "assign" in _cyc, "mutually-referencing macros must terminate"
+
     print("coverage: 内置解析器支持 ifdef/ifndef/elsif/undef 与宏替换")
     return True
 

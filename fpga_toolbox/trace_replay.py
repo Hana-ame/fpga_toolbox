@@ -246,31 +246,30 @@ def parse_vcd_traces(
             decls = id_meta.get(idc)
             if not decls:
                 continue
-            # 一个 id 可以对应多个 scope 里的同名信号（同一物理网络在父子层
-            # 都被 dump）。挑**属于当前 scope 且最具体**的那条声明。
+            # **一次值变化要记到该 id 的每一条在范围内声明上**，不是只挑一条。
             #
-            # 为什么不是"取第一条"：实测一份多时钟 TB 的 VCD 里 `pclk` 的 id
-            # 同时声明在
-            #     tb_mc_apb_regfile_apb.pclk        （TB 顶层连线）
-            #     tb_mc_apb_regfile_apb.dut.pclk    （DUT 端口）
-            # 取第一条会拿到 TB 那层，于是调用方按 `.dut.pclk` 查找时找不到
-            # —— 而这个测试正是在验证"DUT 的每个时钟域都真的翻转了"，拿到
-            # TB 层连线会掩盖 DUT 端口未接的情况。
-            # 判据：**路径最长**（最深）的那条声明。父子都 dump 时最深的那层
-            # 最接近 DUT 边界，也是最不可能被上层连线"看起来一样"误导的。
-            full = width = vtype = None
+            # 一个 id 被多处声明有两种情形，两种都要求"全部记录"：
+            #   * 父子层都 dump：tb.pclk 与 tb.dut.pclk 是同一网络的两处声明；
+            #   * 兄弟实例共享：u_a.clk 与 u_b.clk 因为**真的连在一起**而共用
+            #     一个 id 码（Icarus 实测常见）。
+            # 它们都是"同一个物理网络"，所以同一次值变化对每条声明都成立。
+            #
+            # 早先的实现只挑一条，踩过两个方向相反的坑：
+            #   1. 取"第一条" -> 捕获 tb.dut 时拿到 TB 层连线，调用方按
+            #      `.dut.pclk` 查找找不到（test_multi_clock_domains 打红）；
+            #   2. 改成"取最深一条" -> 修好了父子场景，但 `scope=''` 全量捕获
+            #      时兄弟实例的 `u_b.clk` 被丢掉（实测只剩 u_a.clk）。
+            # 两个坑的对偶说明"挑一条"这个模型本身就是错的：不是选哪条，
+            # 而是每条都属于当前捕获范围。
             for cand_full, cand_w, cand_v in decls:
                 if not _in_scope(cand_full, scope, want):
                     continue
-                if full is None or len(cand_full) > len(full):
-                    full, width, vtype = cand_full, cand_w, cand_v
-            if full is None:
-                continue
-            tr = cap.signals.get(full)
-            if tr is None:
-                tr = SignalTrace(full_name=full, width=width, var_type=vtype)
-                cap.signals[full] = tr
-            tr.changes.append((cur_time, val))
+                tr = cap.signals.get(cand_full)
+                if tr is None:
+                    tr = SignalTrace(full_name=cand_full, width=cand_w,
+                                     var_type=cand_v)
+                    cap.signals[cand_full] = tr
+                tr.changes.append((cur_time, val))
 
     if not cap.signals:
         hint = (f"no signals matched scope={scope!r}"

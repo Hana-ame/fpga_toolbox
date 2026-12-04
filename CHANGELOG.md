@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **205** · [代码自查：预处理器两个漏展开 + scope 声明模型错误](changelog/205-code-review-preprocessor-and-scope.md)
 - **204** · [`emit_testbench` 拒绝 SV interface 端口时，必须指出真能跑通的那条路](changelog/204-interface-rejection-points-at-harness.md)
 - **203** · [切面回放真的能按实例路径截取了：裸实例名 + 共享 id 码](changelog/203-trace-replay-instance-scope.md)
 - **202** · [内置解析器补预处理器：`-D` / `` `ifdef `` 在零 EDA 路径上生效](changelog/202-builtin-preprocessor-ifdef.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **196** · [`emit_harness` 支持声明式多阶段编排 `phases`](changelog/196-harness-declarative-phases-and-responder.md)
 - **195** · [`trace_replay` 全面升级（NBA / 输出比对 / 握手反压 / 流式向量 / 多时钟 / FST）](changelog/195-trace-replay-nba-export-backpressure-streaming-fst.md)
 - **194** · [修复 `HARNESS_TXN` JSON 引号与完整握手触发条件](changelog/194-harness-txn-json-quoting-and-handshake.md)
-- **193** · [注册 `compare_harness_transactions` MCP 工具（第 32 个原子工具）](changelog/193-mcp-tool-compare-harness-transactions.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

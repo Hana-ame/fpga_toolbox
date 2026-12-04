@@ -459,6 +459,18 @@ def test_shared_ids_across_scopes_do_not_clobber() -> None:
         assert find_clock_edges(cap), (
             "clock edges must be found once the shared-id clk is kept")
 
+        # ---- 全量捕获时，**两个兄弟的 clk 都必须保留** ----
+        # 早先的实现"只挑一条声明"（先挑第一条、后挑最深一条），在父子场景
+        # 修好了，但 `scope=''` 全量捕获时兄弟实例的 clk 会被丢掉：
+        # 实测只剩 u_a.clk，u_b.clk 消失。同一 id 被兄弟共享意味着**同一个
+        # 物理网络**，一次值变化对每条声明都成立 —— 不是"选哪条"的问题。
+        cap_all, err_all = parse_vcd_traces(vcd, scope="")
+        assert err_all is None, err_all
+        both = sorted(k for k in cap_all.signals if k.endswith(".clk"))
+        assert any(k.endswith("u_a.clk") for k in both), both
+        assert any(k.endswith("u_b.clk") for k in both), (
+            f"full capture lost the sibling's clk (same id, two declarations): {both}")
+
 
 def test_trace_json_schema_validation() -> None:
     """读回时 schema / 边沿 / 值长度不符都要拒绝（防止消费坏文件）。"""
