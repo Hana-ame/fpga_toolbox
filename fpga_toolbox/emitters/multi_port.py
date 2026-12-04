@@ -1850,8 +1850,66 @@ def compare_transactions(
                 return int(_s, 16)
         return val
 
+    # **空 keys / 全不存在的 keys 必须拒绝**，否则比对退化成"什么都不比"。
+    #
+    # `_sig()` 对缺失字段返回 None，于是 keys 里全是 `rec.get(k)` 取不到的名字
+    # 时，每条记录都变成同一个 `(None, None, ...)` —— 任意两份事务列表都会
+    # "完全相等"，`ok=True`。实测：
+    #
+    #     compare_transactions([{iface:a,data:1}, {iface:b,data:2}],
+    #                          [{iface:z,data:99}, {iface:y,data:98}],
+    #                          keys=())        -> ok=True, matched=2
+    #     compare_transactions(..., keys=("nosuchfield",)) -> ok=True
+    #
+    # 这是最危险的一类假通过：调用方以为做了比对、工具也回了 ok，实际一个
+    # 字段都没比。参考模型全错也会通过。
+    #
+    # 拒绝而不是"回退到默认 keys"：调用方显式传了 keys，说明它想比特定字段；
+    # 那个字段不存在是**调用方的错误**，静默改判据会让它永远不知道自己的
+    # 参考模型其实没被检查。
+    _keys = tuple(str(k) for k in keys)
+    if not _keys:
+        result_empty: Dict[str, Any] = {
+            "ok": False, "matched": 0,
+            "total_expected": len(expected), "total_actual": len(actual),
+            "first_mismatch": {
+                "index": 0,
+                "reason": ("keys is empty: nothing would be compared, so every "
+                           "transaction pair would trivially match. Pass at least "
+                           "one field name (default is ('iface', 'data'))."),
+            },
+            "keys": [],
+        }
+        return result_empty
+    # **两边都没有事务时直接判等**：空序列 == 空序列，这是有效结论。
+    # 此时字段存在性无从判断（一条记录都没有），不能因此报"字段不存在"——
+    # 那会把合法的"两边都空"变成失败。
+    if not actual and not expected:
+        return {
+            "ok": True, "matched": 0,
+            "total_expected": 0, "total_actual": 0,
+            "first_mismatch": None, "keys": list(_keys),
+        }
+    _present = {k for k in _keys
+                if any(k in (r or {}) for r in list(actual) + list(expected))}
+    _missing = [k for k in _keys if k not in _present]
+    if _missing:
+        return {
+            "ok": False, "matched": 0,
+            "total_expected": len(expected), "total_actual": len(actual),
+            "first_mismatch": {
+                "index": 0,
+                "reason": (f"key(s) {_missing} appear in NO transaction on either "
+                           f"side, so those fields cannot be compared. Available "
+                           f"fields: "
+                           f"{sorted({k for r in list(actual) + list(expected) for k in (r or {})})}. "
+                           f"Refusing to report a pass on fields that do not exist."),
+            },
+            "keys": list(_keys),
+        }
+
     def _sig(rec: Dict[str, Any]) -> Tuple[Any, ...]:
-        return tuple(_norm(rec.get(k)) if k == "data" else rec.get(k) for k in keys)
+        return tuple(_norm(rec.get(k)) if k == "data" else rec.get(k) for k in _keys)
 
     exp = [_sig(r) for r in expected]
     act = [_sig(r) for r in actual]

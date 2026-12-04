@@ -655,6 +655,58 @@ def test_compare_transactions_detects_payload_and_count_mismatch() -> None:
     assert r4["ok"] is True, f"只比 keys 里的字段时应当相等: {r4}"
 
 
+def test_compare_transactions_refuses_degenerate_keys() -> None:
+    """`keys` 退化成"什么都不比"时必须**拒绝**，不能回 ok。
+
+    ## 这是最危险的一类假通过
+
+    `_sig()` 用 `rec.get(k)` 取字段，取不到就是 `None`。于是 keys 里全是
+    记录中没有的名字时，每条事务都变成同一个 `(None, ...)` 元组 —— 任意两份
+    列表都会"完全相等"：
+
+        compare_transactions([{iface:a,data:1}], [{iface:z,data:99}],
+                             keys=())            -> ok=True  （一个字段没比）
+        compare_transactions(..., keys=("nosuch",)) -> ok=True
+
+    参考模型全错也会通过，而调用方看到 `ok=True` 就认为"Scoreboard 通过了"。
+    实测确认这两种退化都能拿到 ok=True。
+
+    修法是**显式拒绝**而不是回退到默认 keys：调用方显式传 keys 说明它想比
+    特定字段；那个字段不存在是**调用方的错误**，静默改判据会让它永远不知道
+    自己的参考模型根本没被检查。
+
+    同时要保住"两边都空 = 相等"这条合法结论（空序列 == 空序列）。
+    """
+    from fpga_toolbox.emitters.multi_port import compare_transactions
+
+    a = [{"iface": "a", "data": 1}]
+    e = [{"iface": "z", "data": 99}]
+
+    # 空 keys：拒绝
+    r = compare_transactions(a, e, keys=())
+    assert r["ok"] is False, f"empty keys must NOT compare as equal: {r}"
+    assert "keys is empty" in r["first_mismatch"]["reason"], r["first_mismatch"]
+
+    # 全不存在的 keys：拒绝，并列出可用字段
+    r2 = compare_transactions(a, e, keys=("nosuchfield",))
+    assert r2["ok"] is False, f"nonexistent key must NOT compare as equal: {r2}"
+    assert "nosuchfield" in r2["first_mismatch"]["reason"], r2["first_mismatch"]
+    assert "iface" in r2["first_mismatch"]["reason"], (
+        f"error should list available fields: {r2['first_mismatch']}")
+
+    # 部分存在的 keys 也要拒绝（否则缺失的那个维度静默不比）
+    r3 = compare_transactions(a, e, keys=("iface", "nosuch"))
+    assert r3["ok"] is False, r3
+
+    # 合法边界：两边都空 = 相等（不能因为"无从判断字段"就报错）
+    r4 = compare_transactions([], [])
+    assert r4["ok"] is True, f"empty vs empty must be equal: {r4}"
+
+    # 合法边界：真的相等仍然通过
+    r5 = compare_transactions(a, [{"iface": "a", "data": 1}])
+    assert r5["ok"] is True, r5
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -855,6 +907,8 @@ def main() -> int:
     test_transaction_parser_tolerates_noise()
     print("== test_compare_transactions_detects_payload_and_count_mismatch ==")
     test_compare_transactions_detects_payload_and_count_mismatch()
+    print("== test_compare_transactions_refuses_degenerate_keys ==")
+    test_compare_transactions_refuses_degenerate_keys()
     print("== test_invalid_phase_plan_is_rejected ==")
     test_invalid_phase_plan_is_rejected()
     print("== test_duplicate_phase_interface_is_rejected ==")
