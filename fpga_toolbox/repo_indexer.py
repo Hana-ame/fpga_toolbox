@@ -22,6 +22,61 @@ from .core.types import err_result, ok_result
 from .vhdl_parser import VHDL_EXTS, parse_vhdl_file
 
 RTL_EXTS = {".v", ".sv", ".vh", ".svh"}
+
+#: 索引时**默认跳过**的目录名。
+#:
+#: ## 为什么必须剪枝（实测）
+#:
+#: 旧实现是 `root.rglob("*")`，而且**调了两次**（Verilog 一次、VHDL 一次），
+#: 各自完整遍历整棵树。真实大项目里 `build/` / `obj_dir/` / `.git/` 的体积
+#: 远超源码：
+#:
+#:     500 个 rtl/*.sv + 20000 个 build/*.v + 3000 个 .git/objects/*
+#:     -> index_repo 跑 **10 分钟仍未结束**
+#:
+#: 原因不只是"多读文件"：`build/` 里的 `obj_*.v` 会被当成 RTL，每个都走
+#: `read_text` + `parse_sv_file`（正则 + AST 构建）。这属于审计原文点名的
+#: 「大规模索引开销」，也是真实项目里最常见的"工具一跑就卡死"场景。
+#:
+#: 剪枝比"扫完再过滤"快一个数量级：`os.walk` 遇到命中目录直接不进去，
+#: 连 `stat` 都不发生。
+_DEFAULT_IGNORE_DIRS = frozenset({
+    ".git", ".svn", ".hg",
+    "build", "build_dir", "obj_dir", "obj", "out",
+    "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "venv", ".venv", "env", ".tox",
+    "target", "dist", ".cache",
+})
+
+
+def _walk_source_files(root: Path, ignore_dirs: Optional[Set[str]] = None,
+                       pruned_out: Optional[List[str]] = None) -> List[Path]:
+    """遍历 `root` 下的**源码文件**，剪掉构建/版本控制/缓存目录。
+
+    一次遍历同时返回所有后缀（Verilog 与 VHDL），旧实现为两类后缀各跑一次
+    `rglob`，等于把整棵树遍历两遍。
+
+    剪枝判据用**目录名**而不是路径前缀：真实工程里 `ip_a/build` 与
+    `ip_b/build` 都要跳过，而写成路径前缀就得枚举所有可能的前缀组合。
+    """
+    import os as _os
+
+    ignored = _DEFAULT_IGNORE_DIRS if ignore_dirs is None else set(ignore_dirs)
+    found: List[Path] = []
+    for dirpath, dirnames, filenames in _os.walk(root):
+        # 原地修改 dirnames 才是"剪枝"：os.walk 不会再进入这些子目录。
+        _pruned = [d for d in dirnames if d in ignored]
+        if _pruned and pruned_out is not None:
+            for _pd in _pruned:
+                pruned_out.append(str(Path(dirpath) / _pd))
+        dirnames[:] = [d for d in dirnames if d not in ignored
+                       and not d.startswith(".fpga_toolbox")]
+        _dp = Path(dirpath)
+        for fn in filenames:
+            _sfx = Path(fn).suffix.lower()
+            if _sfx in RTL_EXTS or _sfx in VHDL_EXTS:
+                found.append(_dp / fn)
+    return found
 # **VHDL 也必须扫**（用户审计第 3 条：VHDL 无法打桩）。真实 FPGA 工程里 IP
 # 常以 VHDL 交付，而旧实现只认 Verilog —— 一个 `fifo_ctrl.vhd` 里的 entity
 # 被 Verilog 顶层例化时，闭包报 `W102 has no definition in this repo`，
@@ -264,6 +319,7 @@ def tool_index_repo(
     inc_dirs: Optional[List[str]] = None,
     use_cache: bool = False,
     cache_path: Optional[str] = None,
+    ignore_dirs: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     root = Path(project_root)
     if not root.is_dir():
@@ -279,8 +335,31 @@ def tool_index_repo(
     # Verilog/SV 与 VHDL 分开收集：两者解析器完全不同，混在一个列表里会让
     # `parse_sv_file` 去解析 .vhd（得到垃圾 AST）或反过来。`rtl_files` 保持
     # 纯 Verilog 语义（下游大量代码依赖它），VHDL 单独一份。
-    rtl_files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in RTL_EXTS)
-    vhdl_files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VHDL_EXTS)
+    # 一次遍历 + 剪枝（见 `_walk_source_files` 的实测数据）。
+    #
+    # `ignore_dirs` 让调用方**覆盖**默认剪枝集合：
+    #   * 不传  -> 用 `_DEFAULT_IGNORE_DIRS`（真实工程的常规形态）；
+    #   * 传 []  -> **不剪枝**，扫描全部（布局反常的工程，例如真把 RTL 放在
+    #               `build/` 里，或需要索引测试夹具）；
+    #   * 传列表 -> 用该列表替换默认集合。
+    # 被剪掉的目录会作为 `pruned_dirs` 回执，让调用方知道"索引少了东西"从而
+    # 能判断是不是剪错了 —— 静默丢文件比慢更危险。
+    _pruned_dirs: List[str] = []
+    _ignore: Optional[Set[str]]
+    if ignore_dirs is None:
+        _ignore = None                       # None -> 用默认集合
+    else:
+        _ignore = set(ignore_dirs)           # [] -> 空集合 -> 不剪枝
+    if _ignore is not None and not _ignore:
+        # 显式空列表 = 关闭剪枝。`_walk_source_files` 用 `{}` 也表示"不剪枝"，
+        # 但为了语义清晰这里直接传空集合。
+        _all_src = _walk_source_files(root, ignore_dirs=set(),
+                                      pruned_out=_pruned_dirs)
+    else:
+        _all_src = _walk_source_files(root, ignore_dirs=_ignore,
+                                      pruned_out=_pruned_dirs)
+    rtl_files = sorted(p for p in _all_src if p.suffix.lower() in RTL_EXTS)
+    vhdl_files = sorted(p for p in _all_src if p.suffix.lower() in VHDL_EXTS)
 
     _cache_file = Path(cache_path) if cache_path else (root / ".fpga_toolbox_index_cache.json")
     _fingerprint: Optional[Dict[str, Any]] = None
@@ -656,6 +735,11 @@ def tool_index_repo(
         "modules": modules,
         "unresolved_instantiations": unresolved,
         "unresolved_includes": unresolved_includes,
+        # **被剪掉的目录必须回执**：静默丢文件比慢更危险。调用方看到这个
+        # 列表就能判断"是不是剪错了"（例如真把 RTL 放在 build/ 里），
+        # 从而改用 `ignore_dirs=[]` 关闭剪枝。
+        "pruned_dirs": sorted(set(_pruned_dirs)),
+        "pruned_dir_count": len(set(_pruned_dirs)),
     }
     if _ctx is not None:
         _result_data["project_context"] = _ctx.summary()

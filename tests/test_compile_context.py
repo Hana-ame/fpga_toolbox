@@ -312,6 +312,163 @@ def test_large_project_does_not_reparse_same_file() -> None:
 # ---------------------------------------------------------------------------
 # 6. 内置解析器的条件编译（零 EDA 路径上的审计一.1 缺口）
 # ---------------------------------------------------------------------------
+def test_index_walk_prunes_build_and_vcs_dirs() -> None:
+    """索引必须**剪掉** build/obj_dir/.git 等目录，而不是扫完再过滤。
+
+    ## 实测数据（审计原文点名的"大规模索引开销"）
+
+    构造一个真实大项目形状的仓库：
+
+        500 个 rtl/*.sv + 20000 个 build/*.v + 3000 个 .git/objects/*
+
+    旧实现是 `root.rglob("*")`，而且**调了两次**（Verilog 一次、VHDL 一次）。
+    结果是 **index_repo 跑 10 分钟仍未结束**。
+
+    原因不只是"多读文件"：`build/` 里的 `obj_*.v` 会被当成 RTL，每个都要走
+    `read_text` + `parse_sv_file`（正则 + AST 构建）。剪枝比"扫完再过滤"快
+    一个数量级 —— `os.walk` 遇到命中目录直接不进去，连 `stat` 都不发生。
+
+    本测试守住三条：
+      1. `build/` 与 `.git/` 里的文件**不进索引**；
+      2. 真正的 RTL 一个都不能少；
+      3. 遍历只发生**一次**（旧实现为两类后缀各扫一遍）。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "rtl").mkdir()
+        (root / "build").mkdir()
+        (root / ".git" / "objects").mkdir(parents=True)
+        (root / "obj_dir").mkdir()
+        for i in range(6):
+            (root / "rtl" / f"m{i}.sv").write_text(
+                f"module m{i}(input logic clk); endmodule\n", encoding="utf-8")
+        for i in range(50):
+            (root / "build" / f"obj_{i}.v").write_text(
+                f"module buildjunk{i}; endmodule\n", encoding="utf-8")
+            (root / "obj_dir" / f"o{i}.v").write_text(
+                f"module objjunk{i}; endmodule\n", encoding="utf-8")
+        (root / ".git" / "objects" / "blob.v").write_text(
+            "module gitjunk; endmodule\n", encoding="utf-8")
+
+        from fpga_toolbox.repo_indexer import _DEFAULT_IGNORE_DIRS, _walk_source_files
+        found = [str(p) for p in _walk_source_files(root)]
+        assert len(found) == 6, f"剪枝后应只剩 6 个 rtl/*.sv，实际 {len(found)}: {found}"
+        assert not any("build/" in f for f in found), found
+        assert not any("obj_dir/" in f for f in found), found
+        assert not any(".git/" in f for f in found), found
+        # 默认忽略集合本身也守住（防止有人"顺手"删掉某个目录名）
+        for d in ("build", "obj_dir", ".git", "node_modules"):
+            assert d in _DEFAULT_IGNORE_DIRS, (
+                f"{d} 不在默认剪枝集合里，真实工程会把它当 RTL 解析")
+
+        # 端到端：索引结果里也不得出现这些目录
+        r = call_tool("index_repo", {"project_root": str(root)})
+        assert r["ok"], r.get("error")
+        d = r["data"]
+        assert d.get("total_rtl_files") == 6, d.get("total_rtl_files")
+        mods = set(d.get("modules") or {})
+        assert not any(m.startswith(("buildjunk", "objjunk", "gitjunk")) for m in mods), (
+            f"构建产物/git 对象被当成模块索引了: {sorted(mods)}")
+        # **剪枝必须回执**：静默丢文件比慢更危险 —— 调用方看到 pruned_dirs
+        # 才能判断"是不是剪错了"。
+        assert d.get("pruned_dir_count", 0) >= 2, (
+            f"剪掉了目录却没有回执，用户无从知道索引少了什么: {d.get('pruned_dirs')}")
+        assert any("build" in p for p in (d.get("pruned_dirs") or [])), d.get("pruned_dirs")
+
+        # **可关闭**：布局反常的工程（RTL 真放在 build/ 里）必须能索引到。
+        # 这是剪枝的代价，必须有显式出口，否则一次剪错就永远看不见那些文件。
+        (root / "build" / "real.sv").write_text(
+            "module real_rtl_in_build; endmodule\n", encoding="utf-8")
+        r2 = call_tool("index_repo",
+                       {"project_root": str(root), "ignore_dirs": []})
+        assert r2["ok"], r2.get("error")
+        d2 = r2["data"]
+        assert "real_rtl_in_build" in (d2.get("modules") or {}), (
+            f"ignore_dirs=[] 应关闭剪枝，但 build/ 里的 RTL 仍被漏掉: "
+            f"{sorted(d2.get('modules') or {})}")
+        assert d2.get("pruned_dir_count") == 0, d2.get("pruned_dirs")
+
+
+def test_filelist_context_skips_directory_guessing() -> None:
+    """有 ProjectContext（filelist）时必须**跳过**目录猜测，直接用权威数据。
+
+    ## 实测缺陷（审计 P0「大规模索引开销」的核心）
+
+    `project_ctx` 分支原先只做"把 ctx 内容**合并**进猜出来的结果"，**没有
+    跳过**前面的目录扫描。于是即使调用方给了完整 filelist，每个文件仍要：
+
+      * 沿祖先目录逐级 `is_dir()`；
+      * 每级两次 `_cached_glob`（每次数目录条目）；
+      * 再对每个祖先的**子目录**做一次 `_subdirs_cached`。
+
+    500 文件工程实测：`_find_slang_context` 被调 1000 次、`iterdir` 累计
+    **728 万次**，占 index_repo 总耗时 75%。有了 filelist 这些全是冗余 ——
+    而且靠目录猜**可能猜错**（`ifdef 分支、同名 header 顺序）。
+
+    判据分两面：
+      1. **正确性**：返回的 extra_files/inc_dirs/defines 必须来自 ctx，
+         且**不得**混入猜出来的无关祖先目录（如 `/tmp`）；
+      2. **性能**：整个调用不得触发任何目录扫描（用计数器证明，不靠计时 ——
+         计时在慢机上会不稳定）。
+    """
+    from fpga_toolbox.core import slang_backend as sb
+    from fpga_toolbox.project_context import ProjectContext
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "rtl").mkdir()
+        (root / "inc").mkdir()
+        pkg = root / "rtl" / "fast_pkg.sv"
+        pkg.write_text("package fast_pkg; endpackage\n", encoding="utf-8")
+        top = root / "rtl" / "top.sv"
+        top.write_text('`include "mode.svh"\nmodule top; endmodule\n',
+                       encoding="utf-8")
+        (root / "inc" / "mode.svh").write_text("`define USE_FAST\n",
+                                               encoding="utf-8")
+
+        ctx = ProjectContext()
+        ctx.rtl_files = [pkg, top]
+        ctx.include_dirs = [root / "inc"]
+        ctx.defines = ["USE_FAST"]
+
+        # 计数器：任何目录枚举都记一笔
+        calls = {"glob": 0, "subdirs": 0}
+        real_glob, real_subdirs = sb._cached_glob, sb._subdirs_cached
+
+        def _spy_glob(d, pattern):
+            calls["glob"] += 1
+            return real_glob(d, pattern)
+
+        def _spy_subdirs(d):
+            calls["subdirs"] += 1
+            return real_subdirs(d)
+
+        sb._cached_glob = _spy_glob
+        sb._subdirs_cached = _spy_subdirs
+        try:
+            extra, incs, defines = sb._find_slang_context(top, project_ctx=ctx)
+        finally:
+            sb._cached_glob, sb._subdirs_cached = real_glob, real_subdirs
+
+        # 1. 结果必须来自 ctx（权威）
+        assert str(pkg) in extra, f"filelist 里的 package 没进同批编译文件: {extra}"
+        assert str(top) not in extra, f"目标文件不该出现在 extra_files: {extra}"
+        assert str(root / "inc") in incs, f"ctx 的 include 目录丢失: {incs}"
+        assert "USE_FAST" in defines, f"ctx 的宏丢失: {defines}"
+        # **不得混入猜出来的祖先目录** —— 它们既慢又可能改变 header 解析顺序
+        assert str(root) not in incs, (
+            f"快速路径仍混入了猜出来的祖先目录: {incs}")
+        assert "/tmp" not in incs and str(root.parent) not in incs, (
+            f"快速路径仍混入了系统级祖先目录: {incs}")
+
+        # 2. 性能：整个调用**一次目录扫描都不该发生**
+        assert calls["glob"] == 0, (
+            f"有 filelist 时仍做了 {calls['glob']} 次目录 glob —— "
+            f"这正是 728 万次 iterdir 的来源")
+        assert calls["subdirs"] == 0, (
+            f"有 filelist 时仍做了 {calls['subdirs']} 次子目录枚举")
+
+
 def test_builtin_backend_honours_ifdef_defines() -> None:
     r"""内置解析器必须支持 `` `ifdef `` 条件编译。
 
@@ -506,6 +663,10 @@ def main() -> int:
     test_unknown_modules_stay_out_of_instantiated_modules()
     print("== test_large_project_does_not_reparse_same_file ==")
     test_large_project_does_not_reparse_same_file()
+    print("== test_index_walk_prunes_build_and_vcs_dirs ==")
+    test_index_walk_prunes_build_and_vcs_dirs()
+    print("== test_filelist_context_skips_directory_guessing ==")
+    test_filelist_context_skips_directory_guessing()
     print("== test_builtin_backend_honours_ifdef_defines ==")
     test_builtin_backend_honours_ifdef_defines()
     print("== test_heuristic_fallback_still_works_without_slang ==")

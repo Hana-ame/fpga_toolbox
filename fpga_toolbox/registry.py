@@ -51,6 +51,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "inc_dirs": {"type": "array", "items": {"type": "string"}, "description": "Optional include search directories."},
                 "use_cache": {"type": "boolean", "description": "Enable persistent disk incremental index cache keyed by file mtime/size/hash and compile context (default false)."},
                 "cache_path": {"type": "string", "description": "Optional path for the persistent index cache JSON (default <project_root>/.fpga_toolbox_index_cache.json)."},
+                "ignore_dirs": {"type": "array", "items": {"type": "string"}, "description": "Directory NAMES to prune while walking (default: .git, build, obj_dir, node_modules, venv, ...). Pruning is what keeps a real project indexable: build/ holds tens of thousands of .v artifacts that would otherwise be parsed as RTL. Pass [] to disable pruning entirely (e.g. RTL genuinely lives in a directory named build/); the response reports pruned_dirs either way so a wrong guess is visible."},
             },
             "required": ["project_root"],
             "additionalProperties": False,
