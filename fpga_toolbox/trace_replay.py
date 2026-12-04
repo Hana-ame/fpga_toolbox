@@ -514,6 +514,31 @@ def build_trace_record(
         "clock_edges": list(edges),
         "edge_count": len(edges),
         "signals": {},
+        # **采样语义说明**（审计 P2）。
+        #
+        # 这是连续三轮误判的根因：`values[i]` 是第 i 个 posedge 时刻的
+        # **变化后生效值**（VCD 里 `b1000` 的 posedge，`value_at(t)` 取
+        # <=t 的最近变化）。但没有任何字段说明这一点，导致：
+        #
+        #   * 239：把 `110` 当成八进制（=72），而它是二进制（=6），于是
+        #     得出「captured 与 observed 格式不一致」的错误结论；
+        #   * 240：改口说「采样语义差异」，但也没说清差异在哪；
+        #   * 241：彻底实测才搞清——回放 driver 用 NBA 采样（`<=`），
+        #     序列比 captured 天然错开一拍。
+        #
+        # 显式写出来，让调用方（尤其 LLM）不用猜。
+        "sampling": {
+            # values[i] 对应 clock_edges[i]，取该边沿**之后**的稳定值
+            "alignment": "values[i] is the value in effect at clock_edges[i]",
+            # 值是二进制字符串（VCD 里 `b1000` 原样保留）
+            "value_base": 2,
+            # 回放 driver 用 NBA 采样（下一拍才可见），与这里的
+            # posedge 生效值**天然错开一拍** —— 这是预期行为，不是 bug
+            "replay_sampling": (
+                "the replay driver samples with NBA (non-blocking "
+                "assignment), so its observed sequence is offset by one "
+                "clock versus `values` here. This is expected behavior."),
+        },
     }
     in_vals = sample_at_edges(cap, edges, inputs)
     out_vals = sample_at_edges(cap, edges, outputs)

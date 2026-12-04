@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **242** · [`trace.json` 加采样语义说明字段（审计 P2）](changelog/242-trace-json-sampling-semantics.md)
 - **241** · [更正 239/240 的采样语义误判 + trace.json 加采样语义说明](changelog/241-correct-sampling-semantics-misjudgment.md)
 - **240** · [更正 239 的「八进制」误判 + trace.json 加 `value_base` 字段](changelog/240-correct-239-octal-misjudgment.md)
 - **239** · [captured 与 observed 的值格式/对齐不一致（审计 P2，已确认未修）](changelog/239-captured-vs-observed-format-mismatch.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **233** · [`cfg_seq` 提升到 `harness_run` 顶层：每步配置都能被观测](changelog/233-cfg-seq-promoted-to-harness-run.md)
 - **232** · [`cfg_seq` 的每步观测对齐：本轮未跑通，已回退](changelog/232-cfg-seq-observation-alignment-not-done.md)
 - **231** · [配置时序：`cfg_seq` 让多模式设计跑完所有分支](changelog/231-cfg-seq-configuration-sequence.md)
-- **230** · [packed struct 端口按字段驱动 + 字段级 `cfg_values`](changelog/230-struct-port-field-level-driving.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
