@@ -232,6 +232,82 @@ def test_ambiguous_include_is_reported_not_guessed() -> None:
             "有歧义 = 闭包不完整；旧实现只看未解析实例化，会错报 True")
 
 
+def test_incomplete_closure_explains_which_reason() -> None:
+    """`closure_is_complete=False` 必须能分辨**原因**，不能只给一个布尔。
+
+    ## 为什么布尔不够
+
+    `False` 有两种完全不同的成因，对调用方的行动也完全不同：
+
+    | 成因 | 该做什么 |
+    |---|---|
+    | 缺模块（vendor IP / 加密 IP / 未克隆子模块） | 生成黑盒 stub、或挂载厂商仿真库 |
+    | 缺口文件（`include 找不到 / 同名歧义） | 修 include 路径、补 `-I` 顺序、或写完整相对路径消歧义 |
+
+    旧实现只给 `closure_is_complete=False`，调用方（尤其 LLM）只能靠解析诊断码
+    （W101/W102/W118）反推 —— 猜错方向的代价是折腾一轮才发现"原来不是这个
+    问题"。这与 213/215 修的是同一类缺陷：**同一个值承载两种原因**。
+
+    修法：新增 `closure_incomplete_reasons` 列表，取值
+    `missing_include` / `unresolved_instantiation`，两者可同时出现。
+    """
+    print("coverage: 闭包不完整时给出结构化原因")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "rtl").mkdir()
+
+        # 情形 1：只缺模块
+        (root / "rtl" / "only_vendor.sv").write_text(
+            "module only_vendor(input logic clk);\n"
+            "  vendor_mystery u_v(.clk(clk));\n"
+            "endmodule\n", encoding="utf-8")
+        r1 = call_tool("resolve_deps", {"target_module": "only_vendor",
+                                        "project_root": str(root)})
+        assert r1["ok"], r1.get("error")
+        d1 = r1["data"]
+        assert d1["closure_is_complete"] is False, d1["closure_is_complete"]
+        assert d1.get("closure_incomplete_reasons") == ["unresolved_instantiation"], (
+            f"缺模块必须明确标成 unresolved_instantiation: "
+            f"{d1.get('closure_incomplete_reasons')}")
+
+        # 情形 2：只缺口文件
+        (root / "rtl" / "need_header.sv").write_text(
+            '`include "nope_missing.svh"\n'
+            "module need_header(input logic clk); endmodule\n",
+            encoding="utf-8")
+        r2 = call_tool("resolve_deps", {"target_module": "need_header",
+                                        "project_root": str(root)})
+        assert r2["ok"], r2.get("error")
+        d2 = r2["data"]
+        assert d2["closure_is_complete"] is False
+        assert d2.get("closure_incomplete_reasons") == ["missing_include"], (
+            f"缺口文件必须明确标成 missing_include: "
+            f"{d2.get('closure_incomplete_reasons')}")
+
+        # 情形 3：两者都有 -> 两条原因都在
+        (root / "rtl" / "both.sv").write_text(
+            '`include "nope_missing.svh"\n'
+            "module both(input logic clk);\n"
+            "  vendor_mystery u_v(.clk(clk));\n"
+            "endmodule\n", encoding="utf-8")
+        r3 = call_tool("resolve_deps", {"target_module": "both",
+                                        "project_root": str(root)})
+        d3 = r3["data"]
+        assert sorted(d3.get("closure_incomplete_reasons") or []) == \
+            ["missing_include", "unresolved_instantiation"], d3
+
+        # 情形 4：完整闭包 -> 空列表（防误报）
+        (root / "rtl" / "ok_mod.sv").write_text(
+            "module ok_mod(input logic clk); endmodule\n", encoding="utf-8")
+        r4 = call_tool("resolve_deps", {"target_module": "ok_mod",
+                                        "project_root": str(root)})
+        d4 = r4["data"]
+        assert d4["closure_is_complete"] is True, d4
+        assert d4.get("closure_incomplete_reasons") == [], (
+            f"完整闭包不该有原因条目（防误报）: "
+            f"{d4.get('closure_incomplete_reasons')}")
+
+
 def test_unambiguous_include_path_resolves_cleanly() -> None:
     """带完整相对路径的 include 必须唯一解析、零告警（防过度报警）。"""
     print("coverage: 明确 include 路径零告警")
@@ -335,6 +411,9 @@ def main() -> int:
     test_macro_defines_change_parsed_ports()
     test_duplicate_header_basenames_are_all_indexed()
     test_ambiguous_include_is_reported_not_guessed()
+    print("== test_incomplete_closure_explains_which_reason ==")
+    test_incomplete_closure_explains_which_reason()
+    print("== test_unambiguous_include_path_resolves_cleanly ==")
     test_unambiguous_include_path_resolves_cleanly()
     test_context_convenience_api()
     test_include_dir_order_is_preserved()

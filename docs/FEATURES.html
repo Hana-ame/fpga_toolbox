@@ -259,7 +259,10 @@ if not r["ok"]:
     "closure_is_complete": true
   }
 }</code></pre></div>
-<p><code>closure_is_complete: false</code> 是给调用方的<strong>单点信号</strong>：这份文件清单不完整， 别直接拿去建沙箱。</p>
+<p><code>closure_is_complete: false</code> 是给调用方的<strong>单点信号</strong>：这份文件清单不完整， 别直接拿去建沙箱。但布尔值本身<strong>分不出原因</strong>，所以配套 <code>closure_incomplete_reasons</code>：</p>
+<div class="table-wrap"><table><thead><tr><th>原因值</th><th>含义</th><th>调用方该做什么</th></tr></thead><tbody><tr><td><code>missing_include</code></td><td>某个 `<code> </code>include `` 找不到或同名歧义</td><td>修 include 路径、补 <code>-I</code> 顺序、或写完整相对路径消歧义</td></tr><tr><td><code>unresolved_instantiation</code></td><td>例化了仓库里没有定义的模块（厂商 IP / 加密 IP / 未克隆子模块）</td><td>生成黑盒 stub、或挂载厂商仿真库</td></tr></tbody></table></div>
+<p>两者可以<strong>同时出现</strong>（列表里两条都在），顺序对应"先修哪个"：header 缺失会让 模块解析本身失真，所以排前面。完整闭包时该列表为空。</p>
+<p>不靠解析诊断码（W101/W102/W118）反推是刻意的：诊断码是给人看的散文，而 "下一步该做什么"是<strong>结构化决策</strong>，两者不该让调用方去拼。</p>
 <p><strong><code>header_files</code> 是传递闭包</strong>：header 之间可以互相 `<code> </code>include `<code>（</code>defs.svh<code> 里 include </code>base.svh<code> 很常见），工具会深度优先展开到最底层，不会只给模块 直接 include 的那一层——否则拿 </code>all_files<code> 去复制沙箱会缺文件，编译报 </code>Cannot find include file`。</p>
 <p><strong><code>rtl_files</code> 只含真正的编译单元</strong>：被 `<code> </code>include "defs.sv" `<code> 引进来的 </code>.sv<code> 文件不会出现在 </code>rtl_files<code>（否则其中定义的 module 会被编译两次， Verilator 默认 warning-as-error 直接失败），但仍保留在 </code>all_files<code> 里供沙箱 复制。</code>index_repo<code> 的 </code>included_files` 字段列出这些文件。</p>
 <p><strong>编译上下文自动推导（不给 filelist 时）</strong>：slang 后端要自己推导 include 路径与同批编译文件。这一步有两个真实盲区，都已修复：</p>

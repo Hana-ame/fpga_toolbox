@@ -1061,6 +1061,21 @@ def tool_resolve_deps(
         # `include "defs.svh" -> W118 + closure_is_complete=True（自相矛盾）。
         "closure_is_complete": (not unresolved_in_closure
                                 and not missing_inc),
+        # **`closure_is_complete=False` 有两种完全不同的原因**，而布尔值本身
+        # 分不出来：缺模块（vendor IP / 加密 IP / 未克隆子模块）与缺口文件
+        # （`include 找不到或同名歧义）。
+        #
+        # 两者对调用方的行动完全不同：
+        #   * 缺模块 -> 生成黑盒 stub、或挂载厂商仿真库；
+        #   * 缺口文件 -> 修 include 路径、补 -I 顺序、或写完整相对路径消歧义。
+        # 只给一个 `False` 会让调用方（尤其 LLM）去猜，而猜错方向的代价是
+        # 折腾一轮才发现"原来不是这个问题"。
+        #
+        # 之前只能靠解析诊断码（W101/W102/W118）反推，这里给出**结构化**原因，
+        # 顺序对应"先修哪个"：header 缺失会让模块解析本身失真，所以排前面。
+        "closure_incomplete_reasons": (
+            (["missing_include"] if missing_inc else [])
+            + (["unresolved_instantiation"] if unresolved_in_closure else [])),
         # 被 include 进来的「源文件型 header」（如 `include "defs.sv"）通常不能
         # 作为独立编译单元，否则重复定义 module。但**例外**：当闭包里某个模块
         # 的定义文件本身就是被 include 的那个文件时（目标是 `dup_mod`，它只

@@ -163,7 +163,18 @@ python3 -m fpga_toolbox resolve_deps --target-module axi_apb_bridge --project-ro
 ```
 
 `closure_is_complete: false` 是给调用方的**单点信号**：这份文件清单不完整，
-别直接拿去建沙箱。
+别直接拿去建沙箱。但布尔值本身**分不出原因**，所以配套 `closure_incomplete_reasons`：
+
+| 原因值 | 含义 | 调用方该做什么 |
+|---|---|---|
+| `missing_include` | 某个 `` `include `` 找不到或同名歧义 | 修 include 路径、补 `-I` 顺序、或写完整相对路径消歧义 |
+| `unresolved_instantiation` | 例化了仓库里没有定义的模块（厂商 IP / 加密 IP / 未克隆子模块） | 生成黑盒 stub、或挂载厂商仿真库 |
+
+两者可以**同时出现**（列表里两条都在），顺序对应"先修哪个"：header 缺失会让
+模块解析本身失真，所以排前面。完整闭包时该列表为空。
+
+不靠解析诊断码（W101/W102/W118）反推是刻意的：诊断码是给人看的散文，而
+"下一步该做什么"是**结构化决策**，两者不该让调用方去拼。
 
 **`header_files` 是传递闭包**：header 之间可以互相 `` `include ``（`defs.svh`
 里 include `base.svh` 很常见），工具会深度优先展开到最底层，不会只给模块
