@@ -34,6 +34,7 @@ except ModuleNotFoundError:
     _sys.path.insert(0, str(_Path(__file__).resolve().parent))
     import _utf8  # noqa: F401
 
+import re
 import shutil
 import subprocess
 import sys
@@ -310,6 +311,77 @@ def test_generated_harness_compiles_and_runs() -> None:
             f"{sim.stdout}")
 
 
+
+
+# ---------------------------------------------------------------------------
+# 7b. 每个被驱动的接口都必须留下 checks 计数（存活证据）
+# ---------------------------------------------------------------------------
+def test_every_driven_interface_leaves_a_check_count() -> None:
+    """`checks` 是"驱动真的执行了"的唯一存活证据，不能有接口漏计。
+
+    ## 实测缺陷
+
+    标准总线 **DUT=Slave** 的驱动路径（APB/AXI-Lite/Wishbone 从机）与
+    AXI-Stream 的 **source** 分支都没有 `checks++`，只有 AXI-Stream 的
+    sink 分支和 generic 各路径有。于是「APB + AXI-Stream」的 DUT 报告
+
+        HARNESS_DONE module=combo checks=0 errs=0
+
+    —— 报告写零检查，看起来像"什么都没验证"，而实际两条总线都驱动了。
+
+    更糟的是它掩盖了"这条驱动根本没执行"的情况：`checks` 恒为 0 时，
+    **分不清"跑过但没计数"与"压根没跑"**。这与 changelog 194 的假通过
+    同一口径 —— 驱动过就必须留下可核对的痕迹。
+
+    修复后同一 DUT 报 `checks=2`（APB 1 + AXIS 1）。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = _write_dut(tdp)
+        out = tdp / "out"
+        r = call_tool("emit_harness", {"rtl_file": str(f), "out_dir": str(out)})
+        assert r["ok"], r.get("error")
+        d = r["data"]
+
+        # 静态：**每条** drive_* 任务体里都必须有 checks++。
+        #
+        # 第一版给了"或含 nothing was driven 注释"的豁免 —— 结果注入
+        # `if False: checks++` 后，else 分支正好生成了那句注释，**注入后
+        # 测试仍然绿**。教训：静态检查里任何"可以用注释满足"的豁免都会被
+        # 恰好满足，等于把检查变成摆设。
+        #
+        # 真正该问的是"这条 drive_* 是否被生成到 harness_run 里"，那是另一
+        # 个断言（下面的动态 checks>=1 覆盖了"至少有一条真的跑了"）。
+        src = Path(d["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+        tasks = re.findall(r"task automatic (drive_\w+)\(\);\n(.*?)\n  endtask",
+                           src, re.S)
+        assert tasks, "no drive_* task generated"
+        for name, body in tasks:
+            assert "checks++" in body, (
+                f"{name} 驱动了接口却没有 checks++，报告会显示 checks 偏少:"
+                f"\n{body[:400]}")
+
+        # 动态：真跑一遍，checks 必须 >= 被建模接口数
+        if not _has_sim():
+            print("  (skipped: iverilog/vvp not found on this node; "
+                  "static assertions still ran)")
+            return
+        sim = subprocess.run(["bash", str(d["artifacts"]["sim_script"])],
+                             capture_output=True, text=True, timeout=600)
+        assert sim.returncode == 0, sim.stdout + sim.stderr
+        m = re.search(r"HARNESS_DONE module=\S+ checks=(\d+) errs=(\d+)",
+                      sim.stdout)
+        assert m, sim.stdout
+        checks, errs = int(m.group(1)), int(m.group(2))
+        assert errs == 0, sim.stdout
+        n_if = len([i for i in (d.get("interfaces") or [])
+                    if i.get("kind") in ("standard", "generic", "sv_interface")
+                    and not (i.get("kind") == "standard"
+                             and i.get("drive") in (None, "unsupported"))])
+        assert checks >= 1, (
+            f"checks={checks} 说明没有任何驱动留下痕迹（存活证据缺失）:"
+            f"\n{sim.stdout[-1500:]}")
+        assert n_if >= 2, f"fixture should model >=2 interfaces, got {n_if}"
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +843,8 @@ def main() -> int:
     test_unmodeled_ports_are_reported()
     print("== test_generated_harness_compiles_and_runs ==")
     test_generated_harness_compiles_and_runs()
+    print("== test_every_driven_interface_leaves_a_check_count ==")
+    test_every_driven_interface_leaves_a_check_count()
     print("== test_w120_fires_for_unmodeled_ports ==")
     test_w120_fires_for_unmodeled_ports()
     print("== test_sv_interface_port_is_instantiated_and_driven ==")

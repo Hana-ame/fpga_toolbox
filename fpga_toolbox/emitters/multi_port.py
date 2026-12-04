@@ -1194,6 +1194,19 @@ def _drive_block(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
         lines.append(f"    {v} <= 1'b0;")
     if en:
         lines.append(f"    {en} <= 1'b0;")
+    # **必须记一次检查**。这条标准总线从机路径早先没有 `checks++`，而
+    # AXI-Stream / generic 各路径都有 —— 于是一个「APB + AXI-Stream」的 DUT
+    # 跑出来是 `HARNESS_DONE checks=0 errs=0`：报告说零检查，看起来像
+    # "什么都没验证"，而实际上总线驱动跑了。
+    #
+    # 更糟的是它掩盖了「这条驱动根本没执行」的情况：`checks` 是唯一的
+    # 存活证据，恒为 0 就分不清「跑过但没计数」与「压根没跑」。
+    # 与 changelog 194 的假通过同一口径：驱动过就必须留下可核对的痕迹。
+    if v or en:
+        lines.append("    checks++;")
+    else:
+        lines.append("    // no address/enable signal resolved: nothing was driven,")
+        lines.append("    // so intentionally no checks++ (the interface is idle).")
     lines.append("  endtask")
     return lines
 
@@ -1242,6 +1255,11 @@ def _axis_drive_block(group: str, safe: str, rm: Dict[str, Any],
             lines.append(f"      h_{td} <= h_{td} + 32'h1;")
         lines.append("    end")
         lines.append(f"    h_{tv} <= 1'b0;")
+    # 与标准总线从机路径同一个缺陷：AXI-Stream **source** 分支（DUT 收流）
+    # 也没有 `checks++`，只有 sink 分支有。于是「APB + AXI-Stream 收流」的
+    # DUT 报告 checks 偏少（APB 修好后是 1，而实际两条接口都驱动了）。
+    # `checks` 是驱动是否执行的唯一存活证据，漏计会让报告失真。
+    lines.append("    checks++;")
     lines.append("  endtask")
     return lines
 
