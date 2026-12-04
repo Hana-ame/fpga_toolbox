@@ -1093,6 +1093,58 @@ def tool_trace_replay(
             "message": ("no INPUT signals matched; the replay driver will not "
                         "drive anything (stimulus is empty). Outputs alone cannot "
                         "reproduce a scenario.")})
+    # **复位端口没被驱动 = 回放必然全程 X**（审计 P2 实测）。
+    #
+    # 调用方显式传 `inputs=['din','vin']` 时，若 RTL 还有 `rst_n` 这类复位
+    # 输入，它不会出现在 `ins` 里 -> driver 不驱它 -> 悬空成 `x` -> DUT 的
+    # 所有寄存器永远是 `x`，回放出的 `dout` **全是 `xxxxxxxx`**（实测：
+    # 一个带复位的累加器，自动识别 inputs 时回放出 `0,3,8,8,8` 正确序列，
+    # 显式传 inputs 漏掉 rst_n 时回放出 8 个 `xxxxxxxx`）。
+    #
+    # 这比"少驱一个输入"严重得多：复放结果看起来是合法波形，实际完全无效，
+    # 使用者会以为是 DUT 行为变了（假差异）或 golden 模型错了。
+    #
+    # 判据用**端口名**（与 classify_captured 同源），不猜方向：只要 RTL 有
+    # 一个 input 端口名字含 rst/reset 且它不在 ins 里，就告警。
+    _rst_like = re.compile(r"(?:^|_)(?:rst|reset)(?:_|$)", re.IGNORECASE)
+    # `ins` 的键是 **VCD 全路径**（`tb.d.rst_n`），而 `dirs` 的键是端口名
+    # （`rst_n`）。用 basename 比较才能对上 —— 直接用 `pt not in ins` 会把
+    # 已被驱动的 rst_n 误判成"未驱动"（实测自动识别路径触发）。
+    _driven_basenames = {str(s).split(".")[-1].lower() for s in ins}
+    _undriven_rsts = [str(pt) for pt in dirs
+                      if dirs[pt] == "input" and _rst_like.search(str(pt))
+                      and str(pt).lower() not in _driven_basenames]
+    # **只在显式 `inputs` 分支才需要补查**：那条路径的 `dirs` 是从 `inputs`
+    # 列表构造的（`rst_n` 不在里面）；自动识别路径的 `dirs` 已含全部 input
+    # 端口（rst_n 在里面且会被驱动），补查会**误报**（实测）。
+    if not _undriven_rsts and rtl_file and (inputs or outputs):
+        # **显式 `inputs` 分支**构造的 `dirs` 只含列出的口（`rst_n` 不在），
+        # 所以上面的检测会漏。这里从**完整模块端口**重新取一次复位名单。
+        try:
+            from .core.sv_parser import parse_sv_file as _psf
+            _mods = _psf(Path(rtl_file))
+            _all_ports = {}
+            for _mm in _mods:
+                if _resolved_module and _mm.name != _resolved_module:
+                    continue
+                for _pt in _mm.ports:
+                    _all_ports[_pt.name] = _pt.direction
+            _undriven_rsts = [
+                str(pt) for pt, _pd in _all_ports.items()
+                if _pd == "input" and _rst_like.search(str(pt))
+                and pt.lower() not in {s.lower() for s in ins}]
+        except Exception:      # noqa: BLE001
+            _undriven_rsts = []
+    if _undriven_rsts:
+        diags.append({
+            "severity": "WARNING", "code": "W118", "path": "trace.inputs",
+            "message": (
+                "reset port(s) " + ", ".join(repr(x) for x in _undriven_rsts) +
+                " exist in the RTL but are NOT in the replay driver's input "
+                "list, so the driver will leave them floating at `x`. The DUT's "
+                "registers will stay `x` and EVERY captured output will replay "
+                "as `x` - the replay is useless but will still exit 0. Pass "
+                "them in `inputs` (or omit `inputs` to auto-detect all inputs).")})
     # **"无输出"与"无输入"同样致命，但此前只告警前者**。
     #
     # 回放的价值 = 把录制到的激励灌进去 + 比对 DUT 的输出是否一致。没有输出

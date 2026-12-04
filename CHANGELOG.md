@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **236** · [回放 driver 漏驱复位 → 全程 X 无告警（审计 P2）](changelog/236-replay-driver-missing-reset.md)
 - **235** · [`index_repo` 的模块限定参数键不被 `extract_interfaces` 接受](changelog/235-module-qualified-param-key.md)
 - **234** · [端口-时钟域映射表 HTML（审计 P1）](changelog/234-port-clock-domain-map-html.md)
 - **233** · [`cfg_seq` 提升到 `harness_run` 顶层：每步配置都能被观测](changelog/233-cfg-seq-promoted-to-harness-run.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **227** · [同组多个 cfg 口只留第一个：`cfg_bypass` 静默消失](changelog/227-multiple-cfg-ports-dropped.md)
 - **226** · [可配置寄存器表要做成 HTML：`<mod>_cfg.html`](changelog/226-cfg-register-html-table.md)
 - **225** · [配置寄存器只能"保活"不能"配置"：`cfg_values` 入参](changelog/225-cfg-values-for-real-register-configuration.md)
-- **224** · [索引性能：`rglob` 扫两遍不剪枝 + filelist 快速路径根本没生效](changelog/224-index-performance-prune-and-filelist-fastpath.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

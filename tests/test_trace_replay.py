@@ -846,6 +846,98 @@ endmodule
             f"{rec.get('module')!r}")
 
 
+def test_w118_fires_when_explicit_inputs_omit_reset(tmp_path: Path) -> None:
+    """显式 `inputs` 漏列复位端口时必须告警 W118 —— 否则回放全程 X。
+
+    ## 实测缺陷（审计 P2「切面录制回放」）
+
+    调用方显式传 `inputs=['din','vin']` 时，RTL 里还有 `rst_n`。它不会进
+    `ins`（因为显式列表没列它），于是生成的 driver **不驱 rst_n** ->
+    悬空成 `x` -> DUT 的所有寄存器永远是 `x` -> 回放出的 `dout`
+    **全是 `xxxxxxxx`**，而整次调用 `ok=True`、只有一条与 rst 无关的 W117。
+
+    这比"少驱一个输入"严重得多：复放结果看起来是合法波形，实际完全无效，
+    使用者会以为是 DUT 行为变了（假差异）或 golden 模型错了。
+
+    修前实测：自动识别 inputs 时回放出 `0,3,8,8,8` 正确序列；
+    显式传 inputs 漏掉 rst_n 时回放出 8 个 `xxxxxxxx`。
+
+    判据（两条互相独立）：
+      1. 显式 inputs 漏 rst_n -> **W118**，且信息点名 `rst_n`；
+      2. 自动识别（不传 inputs，rst_n 会被驱动）-> **无 W118**（防误报）。
+    """
+    from fpga_toolbox.registry import call_tool
+
+    vcd = tmp_path / "trace.vcd"
+    vcd.write_text("""$date now $end
+$timescale 1ps $end
+$scope module tb $end
+$scope module d $end
+$var wire 1 ! clk $end
+$var wire 1 # rst_n $end
+$var wire 8 $ din [7:0] $end
+$var wire 1 & vin $end
+$var wire 8 ' dout [7:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0#
+b00000000 $
+0&
+bx '
+#5000
+1!
+#10000
+1#
+#15000
+b00000011 $
+1&
+#25000
+b00000101 $
+#35000
+0&
+#45000
+#55000
+#65000
+""")
+    rtl = tmp_path / "acc.sv"
+    rtl.write_text("""module acc (input logic clk, input logic rst_n,
+  input  logic [7:0] din, input logic vin,
+  output logic [7:0] dout, output logic vout);
+  logic [7:0] r;
+  always_ff @(posedge clk) if (!rst_n) begin r <= 0; end
+  else if (vin) r <= r + din;
+  assign dout = r; assign vout = vin;
+endmodule
+""")
+
+    # 1. 显式 inputs 漏 rst_n -> W118
+    r = call_tool("trace_replay", {
+        "waveform_path": str(vcd), "scope": "tb.d",
+        "rtl_file": str(rtl), "module_name": "acc",
+        "clock": "clk", "inputs": ["din", "vin"], "clk_port": "clk"})
+    assert r["ok"], r.get("error")
+    codes = [d.get("code") for d in (r.get("diagnostics") or [])]
+    assert "W118" in codes, (
+        f"显式 inputs 漏列复位端口时没有 W118 告警 —— 回放会全程 X 而工具"
+        f"只字未提: {codes}")
+    w118 = [d.get("message") for d in (r.get("diagnostics") or [])
+            if d.get("code") == "W118"]
+    assert any("rst_n" in msg for msg in w118), (
+        f"W118 信息没有点名复位端口: {w118}")
+
+    # 2. 自动识别（不传 inputs）不误报
+    r2 = call_tool("trace_replay", {
+        "waveform_path": str(vcd), "scope": "tb.d",
+        "rtl_file": str(rtl), "module_name": "acc",
+        "clock": "clk", "clk_port": "clk"})
+    codes2 = [d.get("code") for d in (r2.get("diagnostics") or [])]
+    assert "W118" not in codes2, (
+        f"自动识别 inputs 时 rst_n 会被驱动，不该报 W118: {codes2}")
+
+
 def main() -> int:
     test_sv_literal_conversion()
     test_infer_ports_and_module_returns_module_name()
@@ -874,6 +966,8 @@ def main() -> int:
     test_streaming_fscanf_newline_is_escaped()
     print("== test_trace_module_field_is_not_overwritten_to_empty ==")
     test_trace_module_field_is_not_overwritten_to_empty()
+    print("== test_w118_fires_when_explicit_inputs_omit_reset ==")
+    test_w118_fires_when_explicit_inputs_omit_reset()
     print("ALL test_trace_replay.py TESTS PASSED")
     return 0
 
