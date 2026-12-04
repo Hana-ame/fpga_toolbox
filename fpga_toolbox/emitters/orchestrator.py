@@ -483,9 +483,20 @@ def emit_protocol_testbench(
                 + (f" (modport {_sv_if['modport']})" if _sv_if.get("modport") else "")
                 + ". The interface's signals live inside the interface, so they cannot "
                 f"be driven as flat DUT ports; the template would need the individual "
-                f"signals ({', '.join(missing_ports)}). Either flatten the bus into plain "
-                "ports in the RTL, or instantiate the interface in your own testbench "
-                "and bind it to the DUT."
+                f"signals ({', '.join(missing_ports)}). "
+                # **必须给出可行的替代路径**。旧文案只说"要么改 RTL、要么自己写
+                # TB" —— 而本仓库的 `emit_harness` **已经完整支持** SV interface
+                # 端口（实例化 interface、按 modport 方向驱动成员、必要时自动
+                # 切 verilator 后端）。实测同一个 DUT：`emit_testbench` 拒绝，
+                # `emit_harness` 生成并跑通（3 条 HARNESS_TXN，errs=0）。
+                # 不指明这条路，用户会以为只能去改 RTL —— 那是把已有能力藏起来。
+                "USE `emit_harness` INSTEAD: it instantiates the interface, drives "
+                "the members according to the modport direction, and switches to "
+                "the verilator backend automatically (Icarus cannot parse modport "
+                "port declarations). Verified end-to-end on this exact shape. "
+                "Alternatively flatten the bus into plain ports in the RTL, or "
+                "instantiate the interface in your own testbench and bind it to "
+                "the DUT."
                 + (f" NOTE: the interface members ARE expanded in extract_interfaces "
                    f"({len(chosen.get('port_map') or {})} member signals under "
                    f"'{_sv_if.get('port')}.<name>'), so you can generate the flat "

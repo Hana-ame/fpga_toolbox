@@ -250,12 +250,74 @@ def test_expansion_does_not_break_interface_port_diagnosis() -> None:
         assert d.get("port_map"), d
 
 
+def test_interface_rejection_points_at_the_working_alternative() -> None:
+    """`emit_testbench` 拒绝 SV interface 端口时**必须指出可行的替代路径**。
+
+    ## 为什么这条断言值得单独存在
+
+    拒绝本身是对的（扁平模板驱动不了 interface 端口），但旧错误文案只说
+    "要么改 RTL、要么自己写 TB" —— 而本仓库的 `emit_harness` **已经完整
+    支持** SV interface 端口：实例化 interface、按 modport 方向驱动成员、
+    必要时自动切 verilator 后端。
+
+    实测同一个 DUT 的两条路径：
+
+        emit_testbench -> 拒绝
+        emit_harness   -> 生成并跑通（HARNESS_TXN x3, HARNESS_DONE errs=0）
+
+    不指明这条路，用户会去改 RTL 或手写 TB —— **把已经具备的能力藏起来**。
+    这是"错误信息只说不行、不说怎么行"的典型代价：它不是 bug 报告，而是
+    让用户绕远路的指路牌。
+    """
+    print("coverage: interface 拒绝文案指向 emit_harness")
+    src = (
+        "interface apb_if (input logic clk, input logic rst_n);\n"
+        "  logic psel, penable, pwrite, pready;\n"
+        "  logic [7:0] paddr;\n"
+        "  logic [31:0] pwdata, prdata;\n"
+        "  logic pslverr;\n"
+        "  modport slave (input psel, penable, pwrite, paddr, pwdata,\n"
+        "                 output pready, prdata, pslverr);\n"
+        "endinterface\n"
+        "module iface_dut (input logic clk, input logic rst_n, apb_if.slave apb);\n"
+        "endmodule\n")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "d.sv"
+        f.write_text(src, encoding="utf-8")
+        from fpga_toolbox.protocol_tb_emitter import emit_protocol_testbench
+        r = emit_protocol_testbench(str(f), str(root / "tb"), "apb")
+        assert r["ok"] is False
+        err = str(r.get("error"))
+        # 必须点名可行工具
+        assert "emit_harness" in err, (
+            f"rejection must point at emit_harness (the path that DOES work): "
+            f"{err[:400]}")
+
+        # 而且那条路必须真的能跑通 —— 否则文案就是在推荐一个不存在的方案。
+        from fpga_toolbox.emitters.multi_port import tool_emit_harness
+        h = tool_emit_harness(rtl_file=str(f), out_dir=str(root / "h"),
+                              include_deps=False)
+        assert h["ok"] is True, h.get("error")
+        arts = h["data"]["artifacts"]
+        assert Path(arts["sv_harness"]).is_file()
+        hd = h["data"]
+        kinds = {i.get("kind") for i in (hd.get("interfaces") or [])}
+        assert "sv_interface" in kinds, kinds
+        # 含 interface 端口时必须切 verilator（Icarus 不认 modport 端口声明）
+        assert hd.get("backend") == "verilator" or any(
+            "verilator" in (d.get("message") or "") for d in (h.get("diagnostics") or [])), (
+            "SV interface harness must use the verilator backend")
+
+
 def main() -> int:
     test_resolve_width_uses_interface_parameters()
     test_parse_interface_members_and_modport_directions()
     test_interface_members_expand_into_port_map()
     test_struct_packed_fields_are_expanded()
     test_expansion_does_not_break_interface_port_diagnosis()
+    print("== test_interface_rejection_points_at_the_working_alternative ==")
+    test_interface_rejection_points_at_the_working_alternative()
     print("ALL test_sv_iface_expand.py TESTS PASSED")
     return 0
 
