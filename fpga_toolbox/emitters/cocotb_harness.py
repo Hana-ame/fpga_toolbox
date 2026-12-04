@@ -530,6 +530,24 @@ NOT_DRIVEN: list = []
 #: failure - it means the DUT never accepted the stimulus.
 STALLED: list = []
 
+#: Transfers where the DUT asserted the handshake but the payload read back as
+#: `x`/`z`. THIS LIST EXISTS BECAUSE OF A MEASURED FALSE PASS (changelog 219).
+#:
+#: `_get()` tolerates `x`/`z` by returning a default (0) so that one undriven
+#: port cannot crash a whole run - that is the right call for *control* signals,
+#: but it is the WRONG call for *payload*: recording `data=_get(...)` turns
+#: "the DUT drove nothing" into "the DUT drove 0" and the run goes green. The
+#: same scenario on the SV side reports HARNESS_STREAM_UNINIT + unverified and
+#: exits non-zero, so the two layers used to disagree about what counts as a
+#: passing run.
+#:
+#: Semantics are deliberately distinct from STALLED:
+#:   * STALLED    - the handshake never completed (no transfer happened).
+#:   * UNVERIFIED - the handshake DID complete but the payload is undefined, so
+#:                  the transfer was real but its data proves nothing.
+#: Both are failures; separating them tells the user which one happened.
+UNVERIFIED: list = []
+
 
 # ---------------------------------------------------------------------------
 # signal helpers
@@ -571,6 +589,22 @@ def _get(dut, name, default: int = 0) -> int:
         return int(s.value)
     except (TypeError, ValueError):
         return default
+
+
+def _get_opt(dut, name):
+    """读信号，`x`/`z`/缺端口返回 None（而不是 0）。
+
+    与 `_get()` 的区别是**语义**，不是容错程度：`_get()` 的默认值适合控制
+    信号（不可知就当作"没有"），但**载荷不能用默认值** —— 把 `x` 记成 0
+    会让"什么都没驱动"变成"驱动了 0"，那正是 changelog 219 修掉的假通过。
+    """
+    s = _sig(dut, name)
+    if s is None:
+        return None
+    try:
+        return int(s.value)
+    except (TypeError, ValueError):
+        return None
 
 
 async def _settle(ns: int = 1) -> None:
@@ -651,6 +685,38 @@ async def structural_liveness(dut):
             "those interfaces", ", ".join(NOT_DRIVEN))
     # A stalled interface is a FAILURE, not a note: the DUT never accepted the
     # stimulus, so anything "recorded" for it would be fabricated.
+    # **载荷为 x 的 transfer 不算验证**（changelog 219）。旧实现的 `_get()`
+    # 把 x 容错成 0 并照常 `record()`，于是一个 `out_data=xxxxxxxx` 的 DUT
+    # 报出 "4 transfer(s)" 并 PASS —— 什么都没核对到却报绿。
+    #
+    # ## 判据与 SV 层必须一字不差
+    #
+    # SV 层的规则是 `checks == 0 && unverified > 0` 才 `$fatal` —— 也就是
+    # **只有"整轮一个确定值都没核对到"才算失败**；部分接口的载荷未定义只
+    # 追加告警。本层若改成"任何一个 x 都失败"，同一份 DUT 会在 SV 层通过、
+    # 在 cocotb 层失败，使用者不知道信哪个。（实测：`gen_dut` 有四个接口，
+    # 其中 `mem_port` 的存储体确实未初始化 → 载荷真 x，但 `cfg`/`ctrl_status`
+    # 的核对是真的，SV 层判 DONE + unverified=1。）
+    #
+    # 所以这里用 `len(transactions())`（确定值 transfer 数）当分母：
+    #   * 0 个确定值 + 有 x  → 失败（整轮什么都没验证到）；
+    #   * 有确定值 + 有 x    → 告警，继续（部分覆盖，报告里写得清）。
+    #
+    # 这段排在 STALLED 之前：一个"握手到了但载荷是 x"的接口若先撞上
+    # STALLED，错误信息会写成 "handshake never completed" —— **归因错误**，
+    # 排错时会去查 ready 为什么不拉高，而实际该查的是数据通路。
+    _verified_n = len(transactions())
+    if UNVERIFIED and not _verified_n:
+        raise AssertionError(
+            "handshake asserted but the payload read back as x/z on: "
+            + ", ".join(sorted(set(UNVERIFIED)))
+            + ". Nothing was verified: no transfer produced a defined payload, "
+              "so this run proves nothing about the datapath.")
+    if UNVERIFIED:
+        dut._log.warning(
+            "payload read back as x/z on %s - those transfer(s) are NOT "
+            "counted as verification (the handshake did complete, so this is "
+            "not a stall)", ", ".join(sorted(set(UNVERIFIED))))
     assert not STALLED, (
         "handshake never completed on: " + ", ".join(sorted(set(STALLED)))
         + ". The DUT did not accept the stimulus (ready/ack stayed low), so "
@@ -738,9 +804,25 @@ def _driver_lines(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
         L.append("    for _ in range(beats * 64):")
         L.append("        await RisingEdge(_sig(dut, clk))")
         L.append("        if _get(dut, valid, 0):")
-        L.append("            record(" + repr(iface_id) + ", data=_get(dut, data, 0),")
-        L.append("                   side='dut_request')")
-        L.append("            seen += 1")
+        # 控制信号与载荷**分开取**：valid 用 `_get`（不可知当没有），载荷用
+        # `_get_opt`（不可知即"未验证"）。混用会把 `data=x` 记成 `data=0`，
+        # 正是 changelog 219 在 SV 层修掉、而本层仍在犯的假通过。
+        # **没有 data 角色的接口不检查载荷。** `data` 为 `None` 表示
+        # role_map 里根本没有数据信号（例如只暴露 valid/ready 的握手），
+        # 此时 `_get_opt(dut, None)` 返回 None —— 若把它当作"载荷是 x"，
+        # 每一个无数据接口都会被永久判成 UNVERIFIED。这与 SV 层一致：
+        # 那边 `if d:` 分支才做 X 检查，否则只核对 valid。
+        L.append("            _d = _get_opt(dut, data) if data else True")
+        L.append("            if _d is None:")
+        # **不要在这里 `break`**：`seen` 若保持 0，收尾会先撞上 STALLED 并
+        # 报"handshake never completed"—— 归因错误（握手其实完成了，坏的
+        # 是载荷）。继续扫描、只登记 UNVERIFIED。
+        L.append("                UNVERIFIED.append(" + repr(iface_id) + ")")
+        L.append("                seen += 1   # transfer DID occur (valid was high)")
+        L.append("            else:")
+        L.append("                record(" + repr(iface_id) + ", data=_d,")
+        L.append("                       side='dut_request')")
+        L.append("                seen += 1")
         L.append("            if seen >= beats:")
         L.append("                break")
         L.append("    if ready:")
@@ -857,7 +939,14 @@ def _driver_lines(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
     L.append("                break")
     L.append("        else:")
     L.append("            await _tick(dut, clk, 2)   # no flow control on this interface")
-    L.append("        record(" + repr(iface_id) + ", data=_get(dut, sample, 0))")
+    # 同 DUT-as-master 分支：没有 sample 角色就没有载荷可核。
+    L.append("        _d = _get_opt(dut, sample) if sample else True")
+    L.append("        if _d is None:")
+    L.append("            UNVERIFIED.append(" + repr(iface_id) + ")")
+    L.append("            for nm in ctrl:")
+    L.append("                _set(dut, nm, 0)")
+    L.append("            continue")
+    L.append("        record(" + repr(iface_id) + ", data=_d)")
     L.append("        for nm in ctrl:")
     L.append("            _set(dut, nm, 0)")
     L.append("        await _tick(dut, clk)")
@@ -937,7 +1026,20 @@ def render_cocotb_test(plan: HarnessPlan, *, sv_harness: str = "",
         pn = str(r.get("port"))
         alow = bool(r.get("active_low", True))
         out.append(f'    _set(dut, "{pn}", {1 if alow else 0})  # release')
-    if clocks:
+    # **释复位后必须等每一个时钟域，不能只等第一个。**
+    #
+    # 实测反例（`axis_master`，一个 aclk 域 + 一个 pclk 域，两个复位分别属于
+    # 各自域）：旧代码只 `await _tick(clocks[0])`，于是 pclk 域在 presetn
+    # 还没来得及被采到时就开始了第一次采样 —— 读到的是复位值 `x`，而 DUT
+    # 完全正常。症状会被归到"载荷未驱动"（本层新加的 UNVERIFIED），实际
+    # 根因是**复位释放与时钟域不匹配**。
+    #
+    # 顺带说明为什么这里不是"多等一拍"就够：哪个域先跑取决于 cocotb 的
+    # 调度与周期比，只等一个域相当于赌它的周期最短，换一个周期比就复发。
+    if len(clocks) > 1:
+        for ck in clocks:
+            out.append("    await _tick(dut, " + repr(ck) + ", 2)")
+    elif clocks:
         out.append("    await _tick(dut, " + repr(clocks[0]) + ", 2)")
 
     # ---- 未建模端口兜底 ----

@@ -822,6 +822,128 @@ def test_generic_harness_runs_clean_end_to_end():
     return True
 
 
+
+def test_x_payload_is_a_failure_not_a_recorded_transfer():
+    """载荷读成 `x` 的握手必须**失败**，不能被记成一次成功的 transfer。
+
+    ## 实测过的假通过（changelog 219）
+
+    `_get()` 为了让"个别端口缺失"不至于炸掉整轮，把 x/z 容错成默认值 0。这对
+    控制信号是对的（不可知就当没有），对**载荷**是错的：`record(data=_get(...))`
+    把"DUT 什么都没驱动"变成"DUT 驱动了 0"，于是下面这个 DUT
+
+        logic [7:0] mem [0:3];          // 从未初始化
+        always_ff @(posedge clk) q <= mem[0];
+
+    报出 `interface handshake:out: 4 transfer(s)` 并 **PASS**。而同一个 DUT 走
+    SV 层报 `HARNESS_STREAM_UNINIT` + `unverified` 并**非 0 退出** —— 两层对
+    "什么算通过"给了相反答案，这种不一致会让使用者按哪一层都不会对。
+
+    ## 与 STALLED 的分工
+
+    两种失败必须分开报，因为下一步排查方向不同：
+
+      * STALLED    —— 握手从未完成（ready/ack 没拉高）；
+      * UNVERIFIED —— 握手完成了，但载荷未定义。
+
+    若 UNVERIFIED 的情形先撞上 STALLED，错误信息会写成 "handshake never
+    completed"，把人引去查 ready 为什么不拉高 —— 实际该查的是数据通路。
+    """
+    if not (shutil.which("iverilog") and _cocotb_available()):
+        print("skip: requires iverilog + cocotb")
+        return
+    rtl = """module xonly (
+  input  logic       clk,
+  input  logic       rst_n,
+  output logic       out_valid,
+  output logic [7:0] out_data
+);
+  logic [7:0] mem [0:3];
+  logic [7:0] q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) q <= mem[0];
+    else        q <= mem[0];
+  end
+  assign out_valid = 1'b1;
+  assign out_data  = q;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        src = tdp / "xonly.sv"
+        src.write_text(rtl)
+        arts = _art(_emit(tdp, rtl, "xonly"))
+        proc = subprocess.run(
+            [sys.executable, str(arts["cocotb_runner"])],
+            cwd=str(Path(arts["cocotb_runner"]).parent),
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=300,
+        )
+        out = proc.stdout + proc.stderr
+        # 1. 必须失败（否则 CI 是绿的，假通过）
+        assert proc.returncode != 0, (
+            f"载荷为 x 的握手被判成通过（假通过）:\n{out[-3000:]}")
+        # 2. 归因必须是 UNVERIFIED，不能是 STALLED
+        assert "payload read back as x/z" in out, (
+            f"没有识别出载荷未定义:\n{out[-3000:]}")
+        assert "handshake never completed" not in out, (
+            f"把\"握手完成但载荷是 x\"错报成\"握手从未完成\" —— 归因错误，"
+            f"会把人引去查 ready 而不是数据通路:\n{out[-3000:]}")
+        # 3. 不得出现"记了多少次 transfer"式的成功叙述
+        assert "transfer(s)" not in out or "0 transfer(s)" in out, (
+            f"载荷为 x 却报告了成功 transfer 计数:\n{out[-3000:]}")
+
+
+def test_multi_clock_reset_release_waits_every_domain():
+    """复位释放后必须等**每个**时钟域，否则慢域的第一次采样读到复位值 x。
+
+    实测（`axis_master`：aclk 域 + pclk 域，`aresetn`/`presetn` 分属两域）：
+    旧实现释复位后只 `await _tick(clocks[0])`，pclk 域在 presetn 还没被采到
+    时就开始第一次采样，读到 `x` —— 而 DUT 完全正常（单独 iverilog 探针在
+    pclk 第一个沿就读到确定的 `wid=0`）。
+
+    症状会被归到"载荷未驱动"（UNVERIFIED），而根因是**释复位与时钟域不匹配**。
+    只多等一拍不够：谁先跑取决于周期比，换个 DUT 就复发。
+    """
+    if not (shutil.which("iverilog") and _cocotb_available()):
+        print("skip: requires iverilog + cocotb")
+        return
+    rtl = """module twodom (
+  input  logic        aclk,
+  input  logic        aresetn,
+  input  logic        pclk,
+  input  logic        presetn,
+  output logic        wvalid,
+  output logic [15:0] wid,
+  input  logic        wready
+);
+  logic [15:0] c;
+  always_ff @(posedge pclk or negedge presetn)
+    if (!presetn) c <= 16'd0; else if (wvalid && wready) c <= c + 16'd3;
+  assign wvalid = 1'b1;
+  assign wid    = c;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        arts = _art(_emit(tdp, rtl, "twodom"))
+        test_py = Path(arts["cocotb_test"]).read_text(encoding="utf-8")
+        # 静态：释复位后两个时钟域都出现了 _tick
+        after = test_py.split("release_resets", 1)[-1]
+        assert "await _tick(dut, 'aclk', 2)" in after, (
+            f"释复位后没有等待 aclk 域:\n{after[:800]}")
+        assert "await _tick(dut, 'pclk', 2)" in after, (
+            f"释复位后没有等待 pclk 域 —— pclk 域会读到复位值 x:\n{after[:800]}")
+        proc = subprocess.run(
+            [sys.executable, str(arts["cocotb_runner"])],
+            cwd=str(Path(arts["cocotb_runner"]).parent),
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=300,
+        )
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, (
+            f"双时钟域 DUT 被判失败（很可能是释复位只等了一个域）:\n{out[-3000:]}")
+
 def test_filelist_defines_reach_the_cocotb_runner():
     r"""`.f` filelist 里的 `+define+` 必须进到生成 runner 的 defines 里。
 
@@ -986,6 +1108,10 @@ def main() -> int:
     test_all_four_generic_interface_kinds_get_a_real_driver()
     print("== test_generic_harness_runs_clean_end_to_end ==")
     test_generic_harness_runs_clean_end_to_end()
+    print("== test_x_payload_is_a_failure_not_a_recorded_transfer ==")
+    test_x_payload_is_a_failure_not_a_recorded_transfer()
+    print("== test_multi_clock_reset_release_waits_every_domain ==")
+    test_multi_clock_reset_release_waits_every_domain()
     print("== test_filelist_defines_reach_the_cocotb_runner ==")
     test_filelist_defines_reach_the_cocotb_runner()
     print("== test_cocotb_layer_is_opt_in ==")

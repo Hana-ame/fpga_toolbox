@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **219** · [同一份 DUT 在两个层里得到相反的判定：SV 失败、cocotb 通过](changelog/219-sv-and-cocotb-disagree-on-pass.md)
 - **218** · [全 X 的观测被计成"通过的检查" + 配置口/边带口根本没驱动](changelog/218-x-observation-counted-as-pass.md)
 - **217** · [单向流被判成"无法握手"→ 真实中间段零驱动](changelog/217-unidirectional-stream-was-abandoned.md)
 - **216** · [`closure_is_complete=False` 分不出两种原因](changelog/216-closure-incomplete-reasons.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **210** · [空索引静默成功：路径指错要两步之后才暴露](changelog/210-empty-index-silent-success.md)
 - **209** · [Scoreboard 的退化 keys：一个字段都不比，却回 `ok=True`](changelog/209-scoreboard-degenerate-keys.md)
 - **208** · [`checks` 计数漏计：报告的"存活证据"本身不可靠](changelog/208-checks-counter-liveness-evidence.md)
-- **207** · [代码自查（续）：shell 注入 + verilator `-I` 语法 + `lstrip` 改名](changelog/207-code-review-shell-injection-and-backend-flags.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
