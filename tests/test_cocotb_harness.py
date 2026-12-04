@@ -688,7 +688,60 @@ def test_generated_artifacts_parse_on_windows_paths():
         # `_doc_safe` 本身的行为：反斜杠翻倍、换行压平
         assert ch._doc_safe("a\\b") == "a\\\\b"
         assert ch._doc_safe("a\nb") == "a b"
-    print("coverage: Windows 路径下产物仍可解析（反斜杠已转义）")
+
+        # ---- 引号：这是**代码注入**，不只是格式问题 ----
+        # 文件名/目录名可以合法包含连续三个双引号（Linux 上实测可创建），而
+        # `_doc_safe()` 的结果会被塞进生成文件的三引号 docstring。第一版只
+        # 处理了反斜杠和换行，于是 out_dir 以三个双引号结尾时生成物 docstring
+        # 提前闭合 -> SyntaxError: unterminated triple-quoted string literal。
+        # 更糟的是带换行就能注入任意语句。
+        _tq = '"' * 3
+        _inject = "a" + _tq + "\nimport os\n" + _tq + "\nx = 1\n" + _tq
+        for bad in ("a" + _tq + "b", "a" + ("'" * 3) + "b", 'a"b', _inject):
+            esc = ch._doc_safe(bad)
+            ast.parse('"""harness: ' + esc + '\n"""')
+        # 注入后**不得**出现注入载荷。判据不能只看"有没有 import os" ——
+        # 生成物本身合法地 import os/sys，那样断言永远为真（第一版就写错，
+        # 修好的代码上也报"注入成功"）。正确的判据是注入语句里的**唯一标记**
+        # `x = 1` 不能出现在模块顶层。
+        _marker = "INJECTED_MARKER"
+        _inject2 = "a" + _tq + "\n" + _marker + " = 1\n" + _tq
+        injected_src = ch.render_cocotb_test(
+            plan, sv_harness=_inject2, runner="run_cocotb.py")
+        _tree = ast.parse(injected_src)
+        _assigned = set()
+        for _n in ast.walk(_tree):
+            if isinstance(_n, ast.Assign):
+                for _t in _n.targets:
+                    if isinstance(_t, ast.Name):
+                        _assigned.add(_t.id)
+        assert _marker not in _assigned, (
+            f"docstring injection executed: module-level assigns={sorted(_assigned)[:10]}")
+    print("coverage: Windows 路径 + 引号注入下产物仍可解析")
+    return True
+
+
+def test_module_name_with_quotes_cannot_break_generated_files():
+    """模块名含引号时，test/runner 两份产物都必须仍是合法 Python。
+
+    这是同一类注入的**另一处**：`render_cocotb_runner()` 的模板把模块名插进
+    文件头的 docstring 正文，而第一版只给 `sv_harness`/`runner` 两个参数过
+    `_doc_safe()`，漏了模块名本身。
+
+    SV 模块名在真实 RTL 里是标识符、不会含引号 —— 但 `plan.module_name` 来自
+    解析结果与调用方传参，生成器的安全边界不能建立在"上游一定合法"之上：
+    生成物一旦语法非法，用户看到的是指向生成文件第 1 行的报错，与"我的模块名
+    有问题"之间毫无提示。
+    """
+    from fpga_toolbox.emitters import cocotb_harness as ch
+    from fpga_toolbox.emitters.multi_port import HarnessPlan
+
+    _tq = '"' * 3
+    for nm in ("m" + _tq + "x", "m" + ("'" * 3) + "x", 'a"b', "normal_mod"):
+        plan = HarnessPlan(module_name=nm, top_name="t")
+        ast.parse(ch.render_cocotb_test(plan))
+        ast.parse(ch.render_cocotb_runner(plan, sources=['/a"b/c.sv']))
+    print("coverage: 模块名含引号不破坏生成物")
     return True
 
 
@@ -927,6 +980,8 @@ def main() -> int:
     test_generated_runner_is_importable_without_cocotb()
     print("== test_generated_artifacts_parse_on_windows_paths ==")
     test_generated_artifacts_parse_on_windows_paths()
+    print("== test_module_name_with_quotes_cannot_break_generated_files ==")
+    test_module_name_with_quotes_cannot_break_generated_files()
     print("== test_all_four_generic_interface_kinds_get_a_real_driver ==")
     test_all_four_generic_interface_kinds_get_a_real_driver()
     print("== test_generic_harness_runs_clean_end_to_end ==")

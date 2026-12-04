@@ -120,8 +120,33 @@ def _doc_safe(text: Any) -> str:
     指向生成物的第 1 行 docstring，很难联想到"路径没转义"。
 
     修法：反斜杠翻倍，并把换行压成空格（docstring 第一行不能断）。
+
+    文件名/目录名里可以**合法**出现连续三个双引号（实测 Linux 上
+    mkdir 一个名为 a + 三个双引号 + b 的目录会成功），而本函数的结果会被
+    塞进生成文件的三引号 docstring 里。于是：
+
+        out_dir 以三个双引号结尾 -> 生成物是
+            <三引号>cocotb harness ... /a<三引号>b/tb_x.sv
+        ->  SyntaxError: unterminated triple-quoted string literal
+
+
+    更糟的是**注入可执行语句**：路径里带 ``\"\"\"`` + 换行 + ``import os``
+    就能提前闭合 docstring、写入任意代码。`rtl_file` / `out_dir` 都是调用方
+    可控的外部输入，属于"生成器把用户输入当代码写出去"。
+
+    修法：三引号/单双引号/反斜杠/换行全部转义或压平。只压平反斜杠和换行
+    是不够的 —— 第一版就只做了那两件。
     """
-    return str(text).replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
+    out = str(text)
+    out = out.replace("\\", "\\\\")
+    out = out.replace("\n", " ").replace("\r", " ")
+    # 顺序很重要：先处理三引号，再把剩余的单双引号转义。否则 `"""` 会先被
+    # 拆成 `\"\"\"` 的三个独立引号，虽然结果同样安全，但可读性更差。
+    out = out.replace('"""', '\\"\\"\\"')
+    out = out.replace("'''", "\\'\\'\\'")
+    out = out.replace('"', '\\"')
+    out = out.replace("'", "\\'")
+    return out
 
 
 def _width_of(plan: HarnessPlan, port: Optional[str]) -> int:
@@ -859,7 +884,7 @@ def render_cocotb_test(plan: HarnessPlan, *, sv_harness: str = "",
     """
     out: List[str] = [
         _TEST_PRELUDE.format(
-            module=plan.module_name,
+            module=_doc_safe(plan.module_name),
             # 路径可能含反斜杠（Windows）——必须转义后再嵌进生成的 docstring
             sv_harness=_doc_safe(sv_harness
                                  or f"tb_{plan.module_name}_harness.sv"),
@@ -986,9 +1011,14 @@ def render_cocotb_runner(
     失效模式；并且自带 1.x 回退（`cocotb.runner`）。
     """
     srcs = [str(s) for s in sources if str(s).strip()]
-    text = f'''"""Run the generated cocotb harness for `{plan.module_name}`.
+    # 模板里两处插了 module 名，其中**第一处是 docstring 正文** —— 必须过
+    # `_doc_safe()`，否则模块名含三引号时生成物直接语法非法（实测
+    # `m"""x` 产出 `"""Run ... for \`m"""x\`.` 当场 unterminated）。
+    # 第二处在注释里，但同样过一遍保持一致。
+    _m_safe = _doc_safe(plan.module_name)
+    text = f'''"""Run the generated cocotb harness for `{_m_safe}`.
 
-    python {f"run_{plan.module_name}_cocotb.py"}
+    python run_{_m_safe}_cocotb.py
 
 Requires the `cocotb` package (and a simulator: icarus by default).
 Set SIM=verilator to use Verilator, WAVES=1 to dump a waveform.

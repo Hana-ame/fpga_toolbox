@@ -441,6 +441,12 @@ python3 /tmp/h/run_combo_top_cocotb.py     # 需要 cocotb 本体
 
 关键设计取舍（每条都对应一个实测踩到的坑）：
 
+* **外部输入一律当数据，不当代码**。`sv_harness` / `runner` / `module_name` /
+  `out_dir` 都是调用方可控的，最终会被拼进生成的 Python 源码。目录名可以合法
+  含连续三个双引号（Linux 实测 `mkdir` 成功），直接插进三引号 docstring 会让
+  产物语法非法，**并允许注入任意顶层语句**。所有外部值统一过 `_doc_safe()`
+  （转义反斜杠 / 引号 / 三引号，压平换行）。同类缺陷在本项目已出现三次
+  （Windows `\U` 路径、`re.sub` 替换串反斜杠、引号），已沉淀成固定审查清单。
 * **生成零依赖**。生成器只写文本，不 import cocotb。CI 里没有 cocotb，若
   生成物必须在装了 cocotb 的机器上才验证，"产物可用"就永远不是事实。现在
   零 EDA 的 CI 也能生成并静态校验全部产物（连 `ast.parse` 都跑）。
