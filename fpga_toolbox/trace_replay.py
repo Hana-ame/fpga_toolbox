@@ -156,8 +156,20 @@ def parse_vcd_traces(
         p = _tmp_vcd
     cap = TraceCapture(scope=scope)
     want = {s.lower() for s in (signals or [])}
+    # 定义段里出现的**全部**实例路径（`$scope` 栈的每一层组合）。
+    # 用途见 `_resolve_scope()`：让 `scope='u_leaf'` 这类"只给实例名"的写法
+    # 也能定位，同时对歧义显式报错而不是猜一个。
+    all_paths: Set[str] = set()
 
-    id_meta: Dict[str, Tuple[str, int, str]] = {}     # id -> (full, width, type)
+    # **同一个 id 码可以被多个 scope 复用**（实测 Icarus：`clk`/`rst_n` 在
+    # tb/u_top/u_leaf 三层都是同一个 id `"` / `#`）。旧实现用
+    # `id_meta[idc] = (full, ...)` 只保留**最后一条**声明，于是捕获子 scope
+    # 时（scope='u_leaf'）`clk`/`rst_n` 完全消失 —— 只剩 din/dout，随后
+    # 报 "No rising edges found for clock '(auto)'"。
+    #
+    # 症状（找不到时钟）与根因（id 别名覆盖）几乎无法从错误信息联想。
+    # 改成 id -> 全部声明列表，取值时按 scope 过滤挑属于当前捕获的那条。
+    id_meta: Dict[str, List[Tuple[str, int, str]]] = {}   # id -> [(full, width, type)]
     scope_stack: List[str] = []
     in_defs = True
     cur_time = 0
@@ -181,6 +193,7 @@ def parse_vcd_traces(
                 ms = _SCOPE_RE.match(line)
                 if ms:
                     scope_stack.append(ms.group(2))
+                    all_paths.add(".".join(scope_stack))
                     continue
                 if _UPSCOPE_RE.match(line):
                     if scope_stack:
@@ -188,6 +201,18 @@ def parse_vcd_traces(
                     continue
                 if _ENDDEFS_RE.match(line):
                     in_defs = False
+                    # 定义段结束：所有实例路径已收集，此时才能做后缀解析。
+                    _resolved, _sc_err = _resolve_scope(all_paths, scope)
+                    if _sc_err:
+                        # FST 输入时 p 是转换出来的临时 VCD：这里提前 return
+                        # 必须自己清掉，否则每次歧义报错都在 /tmp 留一份完整
+                        # 波形（大项目数十 MB~GB）。清理路径集中在这一处，
+                        # 与末尾的 unlink 同源。
+                        if _tmp_vcd is not None:
+                            _tmp_vcd.unlink(missing_ok=True)
+                        return None, _sc_err
+                    scope = _resolved
+                    cap.scope = _resolved
                     continue
                 mv = _VAR_RE.match(line)
                 if mv:
@@ -195,7 +220,7 @@ def parse_vcd_traces(
                                                  mv.group(3), mv.group(4))
                     full = (".".join(scope_stack) + "." + name
                             if scope_stack else name)
-                    id_meta[idc] = (full, int(width_s), vtype)
+                    id_meta.setdefault(idc, []).append((full, int(width_s), vtype))
                 continue
 
             # ---- 值变化 ----
@@ -218,11 +243,28 @@ def parse_vcd_traces(
                 idc, val = mscalar.group(2), mscalar.group(1).lower()
             else:
                 continue
-            meta = id_meta.get(idc)
-            if meta is None:
+            decls = id_meta.get(idc)
+            if not decls:
                 continue
-            full, width, vtype = meta
-            if not _in_scope(full, scope, want):
+            # 一个 id 可以对应多个 scope 里的同名信号（同一物理网络在父子层
+            # 都被 dump）。挑**属于当前 scope 且最具体**的那条声明。
+            #
+            # 为什么不是"取第一条"：实测一份多时钟 TB 的 VCD 里 `pclk` 的 id
+            # 同时声明在
+            #     tb_mc_apb_regfile_apb.pclk        （TB 顶层连线）
+            #     tb_mc_apb_regfile_apb.dut.pclk    （DUT 端口）
+            # 取第一条会拿到 TB 那层，于是调用方按 `.dut.pclk` 查找时找不到
+            # —— 而这个测试正是在验证"DUT 的每个时钟域都真的翻转了"，拿到
+            # TB 层连线会掩盖 DUT 端口未接的情况。
+            # 判据：**路径最长**（最深）的那条声明。父子都 dump 时最深的那层
+            # 最接近 DUT 边界，也是最不可能被上层连线"看起来一样"误导的。
+            full = width = vtype = None
+            for cand_full, cand_w, cand_v in decls:
+                if not _in_scope(cand_full, scope, want):
+                    continue
+                if full is None or len(cand_full) > len(full):
+                    full, width, vtype = cand_full, cand_w, cand_v
+            if full is None:
                 continue
             tr = cap.signals.get(full)
             if tr is None:
@@ -233,12 +275,73 @@ def parse_vcd_traces(
     if not cap.signals:
         hint = (f"no signals matched scope={scope!r}"
                 + (f" / signals={sorted(want)}" if want else ""))
+        # 把 VCD 里**真实存在**的实例路径列出来 —— 用户最常犯的错是拿
+        # **模块类型名**（`leaf`）当实例路径，而 VCD 只记录**实例名**
+        # （`u_leaf`）。不给候选的话用户只能自己翻波形树。
+        avail = sorted(all_paths)
+        avail_s = (f" Available instance paths in this waveform: {avail[:10]}"
+                   + (" ..." if len(avail) > 10 else "")) if avail else ""
         return None, (
-            f"{hint}. The scope prefix must match the VCD hierarchy "
-            f"(e.g. 'tb.u_dut'). Pass scope='' to capture everything.")
+            f"{hint}. The scope must match the VCD **hierarchy** "
+            f"(instance names, e.g. 'tb.u_dut' or just 'u_dut'). Note the VCD "
+            f"records INSTANCE names, not module type names - if the instance is "
+            f"`u_leaf`, pass 'u_leaf', not the module name 'leaf'."
+            f"{avail_s}. Pass scope='' to capture everything.")
     if _tmp_vcd is not None:
         _tmp_vcd.unlink(missing_ok=True)
     return cap, None
+
+
+def _resolve_scope(all_scope_paths: Set[str],
+                   scope: str) -> Tuple[str, Optional[str]]:
+    """把用户给的 scope 解析成 VCD 里真实存在的实例路径前缀。
+
+    ## 为什么需要这一层
+
+    真实 VCD 的层级很深：``tb.dut_gen[0].u_subsys.u_leaf``。调用方通常只知道
+    **模块名或实例名**（`u_leaf`），而让用户去树里翻完整路径是把工具的活推给
+    用户 —— 而审计对这条能力的要求原话是「按**模块实例路径**截取边界信号」，
+    前提是路径能定位。
+
+    旧行为：只做**严格前缀**匹配，于是 `scope='leaf'` / `'u_leaf'` 直接报
+    "no signals matched"。实测确认（`tb.u_top.u_leaf` 存在时，传 `'leaf'` 报错、
+    传 `'tb.u_top.u_leaf'` 才成功）。
+
+    ## 解析顺序
+
+    1. **精确/前缀命中**（原有语义，保持向后兼容）：`scope` 是某条路径的前缀；
+    2. **后缀命中**：`scope` 等于某条路径的末尾若干段（`u_leaf` 匹配
+       `tb.u_top.u_leaf`）。
+
+    后缀命中**必须唯一**。多个候选时返回错误并列出候选，**绝不猜**：
+    真实大项目里 `u_leaf` 遍地都是，猜一个会静默截到另一个实例的边界 ——
+    生成的激励与期望输出都"看起来正常"，但对应的是别的模块。这比报错危险
+    得多（同本项目一贯口径：宁可显式失败，不交付验证了别的东西的夹具）。
+
+    返回 `(resolved_scope, error)`；`error` 非空表示有歧义。
+    """
+    s = (scope or "").strip(".")
+    if not s:
+        return "", None
+    # 1) 严格前缀（含全等）
+    for path in all_scope_paths:
+        if path == s or path.startswith(s + "."):
+            return s, None
+    # 2) 后缀匹配
+    cands = sorted(p for p in all_scope_paths
+                   if p == s or p.endswith("." + s))
+    if len(cands) == 1:
+        return cands[0], None
+    if len(cands) > 1:
+        shown = cands[:8]
+        return scope, (
+            f"scope {scope!r} is AMBIGUOUS: it matches {len(cands)} instance "
+            f"path(s) ending with it: {shown}"
+            + (" ..." if len(cands) > len(shown) else "")
+            + f". Pass the full path (one of: {shown[:3]}) - picking one would "
+              f"silently cut a different instance's boundary, and the "
+              f"replay would verify something else than intended.")
+    return scope, None
 
 
 def _in_scope(full: str, scope: str, want: Set[str]) -> bool:

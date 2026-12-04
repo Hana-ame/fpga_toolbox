@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **203** · [切面回放真的能按实例路径截取了：裸实例名 + 共享 id 码](changelog/203-trace-replay-instance-scope.md)
 - **202** · [内置解析器补预处理器：`-D` / `` `ifdef `` 在零 EDA 路径上生效](changelog/202-builtin-preprocessor-ifdef.md)
 - **201** · [cocotb 通用 BFM 补齐：cfg 接口未被驱动 + `done` 被误当流控](changelog/201-cocotb-generic-bfm-coverage.md)
 - **200** · [`emit_harness --cocotb`：Python 协同激励层（审计四.P0 的最后一环）](changelog/200-cocotb-python-harness-layer.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **194** · [修复 `HARNESS_TXN` JSON 引号与完整握手触发条件](changelog/194-harness-txn-json-quoting-and-handshake.md)
 - **193** · [注册 `compare_harness_transactions` MCP 工具（第 32 个原子工具）](changelog/193-mcp-tool-compare-harness-transactions.md)
 - **192** · [修复 `struct packed` 端口位宽退化与 SV `interface` 任务名错配](changelog/192-harness-struct-packed-and-sv-interface.md)
-- **191** · [`multi_port` 标准总线驱动器方向感知（支持 DUT=Master）](changelog/191-harness-master-slave-direction-aware.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

@@ -334,6 +334,132 @@ def test_bad_scope_gives_actionable_error() -> None:
         assert "scope" in msg.lower(), f"必须提到 scope; {msg!r}"
 
 
+def test_scope_accepts_bare_instance_name() -> None:
+    """只给**实例名**（`u_leaf`）也要能定位，不必写全路径。
+
+    真实 VCD 层级很深（``tb.dut_gen[0].u_subsys.u_leaf``），而调用方通常只
+    知道实例名。审计对这条能力的原话是「按**模块实例路径**截取边界信号」——
+    前提是路径能定位。
+
+    旧实现只做严格前缀匹配，传 `'u_leaf'` 直接报 "no signals matched"，
+    即使波形里只有这一个 `u_leaf`（无歧义）。
+    """
+    print("coverage: scope 接受裸实例名（后缀唯一解析）")
+    # 注意 VCD 段序：$scope/$var 全部在前，$enddefinitions 收尾。写反了
+    # 解析器会在定义段之前就结束，第一个测试夹具正是这样错的。
+    vcd_text = (
+        "$scope module tb $end\n"
+        "$scope module u_top $end\n"
+        "$scope module u_leaf $end\n"
+        "$var wire 1 ! clk $end\n"
+        "$var wire 8 \" din $end\n"
+        "$var reg 8 # dout $end\n"
+        "$upscope $end\n"
+        "$upscope $end\n"
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "#0\n0!\nb00000000 \"\nb00000000 #\n"
+        "#5\n1!\n#10\n0!\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        vcd = Path(td) / "h.vcd"
+        vcd.write_text(vcd_text, encoding="utf-8")
+
+        cap, err = parse_vcd_traces(vcd, scope="u_leaf")
+        assert err is None, f"bare instance name must resolve: {err}"
+        assert cap is not None and cap.scope == "tb.u_top.u_leaf", cap.scope
+        assert any(k.endswith(".din") for k in cap.signals), sorted(cap.signals)
+
+        # 全路径仍然可用（向后兼容：严格前缀优先）
+        cap2, err2 = parse_vcd_traces(vcd, scope="tb.u_top.u_leaf")
+        assert err2 is None and cap2 is not None
+        assert cap2.scope == "tb.u_top.u_leaf"
+
+
+def test_ambiguous_scope_is_rejected_not_guessed() -> None:
+    """后缀匹配到多个实例时**必须报错**，绝不猜一个。
+
+    ## 为什么这条是安全关键
+
+    真实大项目里 `u_leaf` 到处都是。猜一个会静默截到**另一个实例**的边界 ——
+    生成的激励与期望输出都"看起来正常"，但对应的是别的模块。这比报错危险
+    得多：回放会通过，而验证的是别的东西。
+
+    与本项目一贯口径一致（零悬空自检、phases 校验、方向权威）：宁可显式
+    失败，也不交付"验证了别的东西"的夹具。
+    """
+    print("coverage: 歧义 scope 被拒绝而非猜测")
+    from fpga_toolbox.trace_replay import _resolve_scope
+
+    paths = {"tb.a.u_leaf", "tb.b.u_leaf", "tb"}
+    resolved, err = _resolve_scope(paths, "u_leaf")
+    assert err, "ambiguous suffix must produce an error, not a silent pick"
+    assert "AMBIGUOUS" in err
+    # 错误里必须列出候选，用户才能改对
+    assert "tb.a.u_leaf" in err and "tb.b.u_leaf" in err, err
+    assert resolved == "u_leaf"      # 不返回任何一个猜测值
+
+    # 唯一后缀仍然正常解析
+    ok_res, ok_err = _resolve_scope({"tb.x.u_leaf", "tb"}, "u_leaf")
+    assert ok_err is None and ok_res == "tb.x.u_leaf"
+
+
+def test_shared_ids_across_scopes_do_not_clobber() -> None:
+    """同一个 VCD id 码被多个 scope 复用时，子 scope 捕获不能丢信号。
+
+    ## 真实缺陷（Icarus 实测）
+
+    Icarus 让 `clk`/`rst_n` 在 tb/u_top/u_leaf 三层**共享同一个 id 码**
+    （`"` / `#`）。旧实现用 `id_meta[idc] = (...)` 只保留**最后一条**声明，
+    于是捕获子 scope 时 `clk`/`rst_n` 完全消失：
+
+        只剩 din/dout -> find_clock_edges() 返回 []
+        -> "No rising edges found for clock '(auto)'"
+
+    症状（找不到时钟）与根因（id 别名覆盖）之间几乎无法联想。
+    """
+    print("coverage: 跨 scope 共享 id 码不覆盖")
+    # **必须是两个兄弟实例**，不是父子嵌套。父子嵌套时子 scope 的声明恰好
+    # 是"最后一条"，clobbering 的实现也能侥幸拿到 clk —— 那样的夹具注入 bug
+    # 后仍然绿（实测踩过，第一版就是嵌套结构）。真实失败形态是两个兄弟实例
+    # 共享 clk/rst_n 的 id：前一个兄弟的声明被后一个覆盖，于是**先声明的那个**
+    # 丢失 clk，捕获时 find_clock_edges() 返回 0。
+    vcd_text = (
+        "$scope module tb $end\n"
+        "$var reg 1 \" clk $end\n"
+        "$scope module u_a $end\n"
+        "$var wire 1 \" clk $end\n"
+        "$var wire 8 # din $end\n"
+        "$var reg 8 $ dout $end\n"
+        "$upscope $end\n"
+        "$scope module u_b $end\n"
+        "$var wire 1 \" clk $end\n"
+        "$var wire 8 % din $end\n"
+        "$var reg 8 & dout $end\n"
+        "$upscope $end\n"
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "#0\n0\"\nb00000000 #\nb00000000 $\n"
+        "#5\n1\"\n#10\n0\"\n1\"\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        vcd = Path(td) / "s.vcd"
+        vcd.write_text(vcd_text, encoding="utf-8")
+
+        # 取**先声明**的那个兄弟：它的 clk 声明会被后一个覆盖（旧实现）
+        cap, err = parse_vcd_traces(vcd, scope="tb.u_a")
+        assert err is None, err
+        assert cap is not None
+        names = sorted(cap.signals)
+        # clk 必须存在（共享 id 时也必须属于当前 scope）
+        assert any(n.endswith(".clk") for n in names), (
+            f"shared id clobbered the child scope's clk: {names}")
+        assert any(n.endswith(".din") for n in names), names
+        # 有了 clk 才能找到边沿（旧实现在这里是 0）
+        assert find_clock_edges(cap), (
+            "clock edges must be found once the shared-id clk is kept")
+
+
 def test_trace_json_schema_validation() -> None:
     """读回时 schema / 边沿 / 值长度不符都要拒绝（防止消费坏文件）。"""
     print("coverage: trace JSON 校验")
@@ -657,7 +783,15 @@ def main() -> int:
     test_capture_export_and_replay_end_to_end()
     test_direction_source_is_required()
     test_bad_scope_gives_actionable_error()
+    print("== test_scope_accepts_bare_instance_name ==")
+    test_scope_accepts_bare_instance_name()
+    print("== test_ambiguous_scope_is_rejected_not_guessed ==")
+    test_ambiguous_scope_is_rejected_not_guessed()
+    print("== test_shared_ids_across_scopes_do_not_clobber ==")
+    test_shared_ids_across_scopes_do_not_clobber()
+    print("== test_trace_json_schema_validation ==")
     test_trace_json_schema_validation()
+    print("== test_w117_fires_when_no_input_signals_match ==")
     test_w117_fires_when_no_input_signals_match()
     print("== test_backpressure_injection_is_generated ==")
     test_backpressure_injection_is_generated()
