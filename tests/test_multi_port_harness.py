@@ -356,10 +356,39 @@ def test_every_driven_interface_leaves_a_check_count() -> None:
         tasks = re.findall(r"task automatic (drive_\w+)\(\);\n(.*?)\n  endtask",
                            src, re.S)
         assert tasks, "no drive_* task generated"
+        # 220 把「动作」与「核对」拆成两个计数器后，存活证据的正名是
+        # `drives++`；`checks++` 只留给真正读到确定值的观测路径。
+        # 所以这里必须接受**两者之一** —— 但先前的教训（"可以用注释满足的
+        # 豁免会恰好被满足"）要求这个豁免也得是**可加1的计数**，不是注释。
         for name, body in tasks:
-            assert "checks++" in body, (
-                f"{name} 驱动了接口却没有 checks++，报告会显示 checks 偏少:"
-                f"\n{body[:400]}")
+            assert ("drives++" in body) or ("checks++" in body), (
+                f"{name} 驱动了接口却既没 drives++ 也没 checks++，"
+                f"报告无从判断这条驱动有没有跑过:\n{body[:400]}")
+
+        # 反过来：**只有观测任务**才可以 `checks++`。若某个纯驱动任务
+        # （AXI-Stream source / 总线从机 / cfg）出现 `checks++`，说明
+        # 220 的拆分被回退了 —— 那会让 `checks == 0 && unverified > 0`
+        # 的收尾判据被绕过（假通过侧门）。
+        # 反向：`checks++` 必须处于**条件块**内（读到的值确定才计数）。
+        # 无条件自增就是 218 修掉的那个假通过形态，这里做静态兜底。
+        #
+        # 注意不能只看"同一行有没有 if" —— 生成物是
+        #     else begin
+        #       ... $display("HARNESS_STREAM_VALID ...")
+        #       checks++;          <- 单独一行，但确实在 else（条件）块里
+        #     end
+        # 这种形态是合法的。所以要看**该行之前最近的块开括号**是不是条件块。
+        for name, body in tasks:
+            lines_b = body.splitlines()
+            for idx, ln in enumerate(lines_b):
+                if "checks++" not in ln:
+                    continue
+                # 向下找不到条件/缩进块时，回溯最近的 `if ...` / `else` 行
+                window = lines_b[max(0, idx - 6):idx + 1]
+                joined = "\n".join(window)
+                assert ("if" in joined) or ("else" in joined), (
+                    f"{name} 无条件 checks++ —— 会把未观测到确定值的运行"
+                    f"算成通过:\n{joined}")
 
         # 动态：真跑一遍，checks 必须 >= 被建模接口数
         if not _has_sim():
@@ -372,11 +401,16 @@ def test_every_driven_interface_leaves_a_check_count() -> None:
         # `unverified` 是新增字段，正则必须容忍它出现在 checks/errs 之间：
         # 只认 `checks=N errs=M` 会让一个新字段把**旧断言全打红**，然后
         # 有人会去改断言而不是改字段语义。（changelog 233 现场。）
-        m = re.search(r"HARNESS_DONE module=\S+ checks=(\d+)(?: unverified=(\d+))? errs=(\d+)",
-                      sim.stdout)
+        # 行格式随字段增加而演进（unverified= 于 218、drives= 于 220 加入）。
+        # 每次都要**放宽正则容忍新字段**，绝不能改写断言去迁就生成物 ——
+        # 否则新增字段这种正常演进会把旧断言全打红，久了就有人删字段。
+        m = re.search(
+            r"HARNESS_DONE module=\S+ checks=(\d+)"
+            r"(?: unverified=(\d+))?(?: drives=(\d+))? errs=(\d+)",
+            sim.stdout)
         assert m, sim.stdout
         checks = int(m.group(1))
-        errs = int(m.group(3))
+        errs = int(m.group(4))
         assert errs == 0, sim.stdout
         n_if = len([i for i in (d.get("interfaces") or [])
                     if i.get("kind") in ("standard", "generic", "sv_interface")
@@ -451,11 +485,89 @@ endmodule
         assert sim.returncode != 0, (
             f"全 X 运行必须失败退出（$fatal），实际 returncode={sim.returncode}:\n{out}")
         # 3. 字段自洽：checks=0 且 unverified>=1
-        m = re.search(r"HARNESS_UNVERIFIED module=\S+ checks=(\d+) unverified=(\d+)", out)
+        m = re.search(r"HARNESS_UNVERIFIED module=\S+ checks=(\d+)"
+                      r"(?: unverified=(\d+))?(?: drives=(\d+))?", out)
         assert m, out
         assert int(m.group(1)) == 0, (
             f"全 X 观测不得计入 checks（应保持 0）:\n{out}")
         assert int(m.group(2)) >= 1, out
+
+
+
+# ---------------------------------------------------------------------------
+# 7b-ter. 「驱动动作」与「核对到确定值」必须是两个计数器
+# ---------------------------------------------------------------------------
+def test_action_counter_is_separate_from_verified_counter() -> None:
+    """配置口/状态位驱动只能算 `drives`，不能算 `checks`。
+
+    `checks` 的语义在 218 收紧为「观测到确定值」。但历史上很多驱动分支为了
+    留「存活证据」也在打 `checks++`（总线从机、AXI-Stream source、cfg、
+    ctrl_status 无状态输出的情形）。两者混用会让收尾判据
+    `checks == 0 && unverified > 0` 被绕过：
+
+      * 一个只有配置口的 DUT 驱动完就 `checks=1`；
+      * 于是「整轮什么都没核对到」也不会触发 UNVERIFIED 失败 —— 假通过侧门。
+
+    （cocotb 层同一缺陷见 changelog 220：分母 `len(transactions())` 把
+    `configured=` / `completed=` 记录也算成了验证。）
+
+    修法：分成 `checks`（核对到的确定值）与 `drives`（执行过的驱动动作）两个
+    计数器，报告里同时给出。判据只认 `checks`。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        # 只有配置口与 ctrl_status、没有任何数据观测路径的 DUT：
+        # 修前它报 checks>=1，从而「看起来验证过了」。
+        # 关键：`done` 必须**不可观测**，否则它就是一个真实的核对点
+        # （实测第一版写 `assign done = cfg_en;` 得到 checks=1，那是**正确
+        # 行为** —— done 被驱动到 1 确实核对到了一个确定值）。
+        # 这里要考察的是「只有动作、没有任何确定观测」的 DUT，所以让 done
+        # 永远来自未初始化存储体（X），这样唯一的观测点是 UNVERIFIED。
+        rtl = """module cfg_only (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic [3:0] cfg_mode,
+  input  logic       cfg_en,
+  input  logic       start,
+  output logic       done
+);
+  logic [3:0] mem [0:1];
+  assign done = mem[0];   // 永远 X：没有任何确定值可核对
+endmodule
+"""
+        f = tdp / "cfg_only.sv"
+        f.write_text(rtl)
+        out = tdp / "out"
+        r = call_tool("emit_harness", {"rtl_file": str(f), "out_dir": str(out)})
+        assert r["ok"], r.get("error")
+        d = r["data"]
+        src = Path(d["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+        # 静态：cfg 分支不得出现无条件 checks++
+        assert "int drives = 0;" in src, (
+            "生成物没有 drives 计数器，动作与核对仍混在一个数里")
+        # 动态：跑一遍，checks 必须是 0（只有动作，没有观测）
+        if not _has_sim():
+            print("  (skipped: iverilog/vvp not found; static assertions ran)")
+            return
+        sim = subprocess.run(["bash", str(d["artifacts"]["sim_script"])],
+                             capture_output=True, text=True, timeout=600)
+        out_s = sim.stdout
+        # 唯一的观测点是 X -> 整轮没有确定值 -> 必须失败（与 SV/cocotb 一致）
+        assert sim.returncode != 0, (
+            f"只有 X 观测的运行被判成通过（假通过）:\n{out_s[-1500:]}")
+        m = re.search(r"HARNESS_UNVERIFIED module=\S+ checks=(\d+)"
+                      r"(?: unverified=(\d+))?(?: drives=(\d+))?", out_s)
+        assert m, out_s
+        checks = int(m.group(1))
+        drives = int(m.group(3) or 0)
+        # **关键断言：驱动动作没有污染 checks。** 若 cfg/ctrl 的驱动也打
+        # checks++，这里会是 1，收尾判据就不再触发，运行变绿（假通过）。
+        assert checks == 0, (
+            f"配置/状态驱动被算进了 checks={checks} —— 收尾的"
+            f"「checks==0 且全 X」判据会被绕过，假通过侧门:\n{out_s[-1500:]}")
+        assert drives >= 1, (
+            f"驱动动作没有留下存活证据（drives={drives}），分不清"
+            f"「跑过但没计数」与「压根没跑」:\n{out_s[-1500:]}")
 
 
 # ---------------------------------------------------------------------------
@@ -1124,6 +1236,7 @@ def main() -> int:
     print("== test_every_driven_interface_leaves_a_check_count ==")
     test_every_driven_interface_leaves_a_check_count()
     test_x_observation_is_not_counted_as_a_passing_check()
+    test_action_counter_is_separate_from_verified_counter()
     print("== test_w120_fires_for_unmodeled_ports ==")
     test_w120_fires_for_unmodeled_ports()
     print("== test_sv_interface_port_is_instantiated_and_driven ==")

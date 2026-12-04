@@ -756,6 +756,23 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     L.append("  // ---- interface drivers ----")
     L.append("  int errs = 0;")
     L.append("  int checks = 0;")
+    # **`checks` 与 `drives` 是两件事，必须分开计数。**
+    #
+    # 这是 changelog 220 在 cocotb 层发现的同一个缺陷在 SV 层的形态：
+    # `checks` 被两种语义共用 ——
+    #
+    #   1. 「动作发生了」（驱动了地址、把数据推出去、配了寄存器）；
+    #   2. 「核对到一个确定值」（sink 读到 valid+data）。
+    #
+    # 收尾判据 `checks == 0 && unverified > 0` 用的是语义 2，而历史上很多
+    # 驱动分支为了"留下存活证据"也在打语义 1 的 `checks++`。两者混在一个
+    # 计数里，一个只有配置口的 DUT 会报 `checks=1` 从而**绕过** UNVERIFIED
+    # 失败 —— 假通过的侧门。
+    #
+    # 拆分后的口径：
+    #   * `checks`  = 真正核对到的确定值数量（只有观测路径可以自增）；
+    #   * `drives`  = 实际执行过的驱动动作数量（存活证据，不是验证证据）。
+    L.append("  int drives = 0;")
     # **`checks` 只数"真的观测到确定值"的次数，`unverified` 数"跑了但结果
     # 是 X/Z"的次数。** 两者必须分开：合成一个数会让全 X 的运行看起来与
     # 全确定值的运行一样绿（实测 `out_valid=1 data=xxxxxxxx` 曾计成 check）。
@@ -846,14 +863,14 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     L.append("    harness_run();")
     L.append("")
     L.append("    if (checks == 0 && unverified > 0) begin")
-    L.append(f'      $display("HARNESS_UNVERIFIED module={mod} checks=%0d unverified=%0d errs=%0d", checks, unverified, errs);')
+    L.append(f'      $display("HARNESS_UNVERIFIED module={mod} checks=%0d unverified=%0d drives=%0d errs=%0d", checks, unverified, drives, errs);')
     L.append("      $fatal(1);")
     L.append("    end")
     L.append("    if (errs == 0) begin")
-    L.append(f'      $display("HARNESS_DONE module={mod} checks=%0d unverified=%0d errs=%0d", checks, unverified, errs);')
+    L.append(f'      $display("HARNESS_DONE module={mod} checks=%0d unverified=%0d drives=%0d errs=%0d", checks, unverified, drives, errs);')
     L.append("      $finish;")
     L.append("    end else begin")
-    L.append(f'      $display("HARNESS_FAIL module={mod} checks=%0d unverified=%0d errs=%0d", checks, unverified, errs);')
+    L.append(f'      $display("HARNESS_FAIL module={mod} checks=%0d unverified=%0d drives=%0d errs=%0d", checks, unverified, drives, errs);')
     L.append("      $fatal(1);")
     L.append("    end")
     L.append("  end")
@@ -1191,7 +1208,9 @@ def _drive_block(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
                     lines.append(f"        {r_vld} <= 1'b1;")
                 if r_dat:
                     lines.append(f"        {r_dat} <= {r_dat} + 32'h1;")
-                lines.append("        checks++;")
+                # 推请求是「动作」，不是「核对」：这里没读 DUT 的任何
+                # 输出（r_dat 由 DUT 驱动，不在此分支验证）。
+                lines.append("        drives++;")
                 lines.append("      end else begin")
                 if b_vld:
                     lines.append(f"        {b_vld} <= 1'b0;")
@@ -1233,8 +1252,10 @@ def _drive_block(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
     # 更糟的是它掩盖了「这条驱动根本没执行」的情况：`checks` 是唯一的
     # 存活证据，恒为 0 就分不清「跑过但没计数」与「压根没跑」。
     # 与 changelog 194 的假通过同一口径：驱动过就必须留下可核对的痕迹。
+    # 但「驱动过」记在 `drives` 而不是 `checks` —— 见上方两个计数器的分工。
+    # `checks` 只留给真正读到确定值的观测路径，否则收尾判据会被绕过。
     if v or en:
-        lines.append("    checks++;")
+        lines.append("    drives++;")
     else:
         lines.append("    // no address/enable signal resolved: nothing was driven,")
         lines.append("    // so intentionally no checks++ (the interface is idle).")
@@ -1289,8 +1310,8 @@ def _axis_drive_block(group: str, safe: str, rm: Dict[str, Any],
     # 与标准总线从机路径同一个缺陷：AXI-Stream **source** 分支（DUT 收流）
     # 也没有 `checks++`，只有 sink 分支有。于是「APB + AXI-Stream 收流」的
     # DUT 报告 checks 偏少（APB 修好后是 1，而实际两条接口都驱动了）。
-    # `checks` 是驱动是否执行的唯一存活证据，漏计会让报告失真。
-    lines.append("    checks++;")
+    # `drives` 是驱动是否执行的唯一存活证据，漏计会让报告失真。
+    lines.append("    drives++;")
     lines.append("  endtask")
     return lines
 
@@ -1422,7 +1443,9 @@ def _generic_drive_block(kind: str, group: str, safe: str,
                         f'      $display("HARNESS_STREAM_IDLE {v}=%0b", h_{v});')
                 lines.append("  endtask")
                 return lines
-        lines.append("    checks++;")
+        # 走到这里说明没有时钟可用（组合 DUT）：驱动只发生了一次"动作"，
+        # 没有任何观测路径能读回确定值。
+        lines.append("    drives++;")
     elif kind == "mem_port":
         # 只驱动 DUT 的 input；output 只能读。
         en = rm.get("wr_en")
@@ -1468,7 +1491,8 @@ def _generic_drive_block(kind: str, group: str, safe: str,
             return lines
         if rd:
             lines.append(f"    $display(\"HARNESS_MEM_READ rdata=%0h\", h_{rd});")
-        lines.append("    checks++;")
+        # 没有时钟或没有可读输出时，写存储体只是「动作」。
+        lines.append("    drives++;")
     elif kind == "ctrl_status":
         st = rm.get("start")
         if _dir_of(plan, st) != "input":
@@ -1515,8 +1539,12 @@ def _generic_drive_block(kind: str, group: str, safe: str,
             lines.append("      unverified++;")
             lines.append("    end")
         else:
-            lines.append("    // no status output to observe")
-            lines.append("    checks++;")
+            # 没有状态输出可读 → 这个接口**什么都没核对**。旧代码无条件
+            # `checks++`，让一个只脉冲 `start` 的接口也算"验证过一次"，
+            # 同样会绕过收尾的 `checks == 0 && unverified > 0` 判据。
+            lines.append("    // no status output to observe: driving start is an")
+            lines.append("    // action, so it counts in drives, not checks.")
+            lines.append("    drives++;")
     elif kind == "cfg":
         # **配置口必须真的驱动**，不能只写一句注释。
         #
@@ -1544,7 +1572,15 @@ def _generic_drive_block(kind: str, group: str, safe: str,
                 lines.append(f"    h_{_cp} <= 1'b1;")
             if clk:
                 lines.append(f"    repeat (2) @(posedge {clk});")
-            lines.append("    checks++;")
+            # **配置驱动是"动作"，不是"核对"** —— 不能计入 `checks`。
+            #
+            # `checks` 的语义已经收紧为"观测到确定值"（见上面三态流观测），
+            # 配置口只驱动不读回任何东西，把它算进去会让
+            # `checks=0 && unverified>0` 这条收尾判据失效：一个只有配置口
+            # 的 DUT 会报 `checks=1` 从而绕过 UNVERIFIED 失败。
+            # （cocotb 层同一问题见 changelog 220：分母把 `configured=`
+            # 记录也算成了验证。）
+            lines.append("    drives++;   // action, not a verified observation")
         else:
             lines.append("    // configuration: no DUT-side input resolved")
             lines.append("    // (values parameterize the datapath; supply them")
@@ -1974,9 +2010,15 @@ def tool_emit_harness(
                 # 此时声称"每次成功传输都被记录"是空话（实测 0 条 HARNESS_TXN）。
                 # 前一句已经说了 NOTHING was driven，这里再补一句会让报告看起来
                 # 像"记录了东西，只是没比对" —— 比不说更误导。
+                # 措辞要跟 218/220 的新口径一致：**记录 ≠ 核对**。全 X 的
+                # 观测也会产生 TXN 行（数据字段是 xx），但它不计入 checks。
+                # 声称"每次成功传输都被记录"而不说"记录可能未验证"，会让
+                # 读者把 TXN 行数当成功次数 —— 那是 218 修掉的那个假通过
+                # 的读法。
                 ("every successful transfer is recorded as a HARNESS_TXN JSON "
-                 "line (parse with parse_harness_transactions, compare with "
-                 "compare_transactions)"
+                 "line; count only lines whose payload is not `x` as verified "
+                 "transfers (parse with parse_harness_transactions, compare "
+                 "with compare_transactions)"
                  if _driven_iface_count else
                  "NO transaction is recorded either (nothing was driven, so no "
                  "handshake can succeed) - do not expect HARNESS_TXN lines"),
@@ -1986,6 +2028,12 @@ def tool_emit_harness(
                 "transactions but has no reference model; compare them "
                 "yourself against your golden model's expectation "
                 "(compare_transactions(txns, expected) does the diff)",
+                # 218/220 的分工：`checks` 只数核对到的确定值，`drives` 数执行
+                # 过的驱动动作。一个 `checks>0` 的运行不覆盖没有观测路径的
+                # 接口（例如只脉冲 start 的 ctrl_status、纯配置口）。
+                "interfaces that were DRIVEN but have no observable output: "
+                "they contribute to `drives`, not to `checks` - a run can be "
+                "green while those interfaces were never checked",
                 "protocol compliance beyond handshake liveness",
                 "coverage closure",
             ],

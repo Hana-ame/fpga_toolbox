@@ -944,6 +944,54 @@ endmodule
         assert proc.returncode == 0, (
             f"双时钟域 DUT 被判失败（很可能是释复位只等了一个域）:\n{out[-3000:]}")
 
+
+def test_x_status_bit_is_unknown_not_negative():
+    """`done=x` 必须报成"是否完成未知"，不能报成"没完成"。
+
+    ctrl_status 的语义与 stream 不同：`done` 是**状态位**，不是流控。等不到
+    它只报告、不判失败（结构 harness 不负责配好所有使能）。但"等不到"有两种：
+    `done=0`（确实没完成）和 `done=x`（根本不知道）。用 `_get()` 会把后者
+    折成前者 —— 报出「done did not assert within 64 cycles」，而事实是它
+    从来没被定义过，排查方向完全不同。
+
+    SV 层已经分开（`HARNESS_CTRL_UNRESOLVED` + `unverified++`），本层要对齐。
+    """
+    if not (shutil.which("iverilog") and _cocotb_available()):
+        print("skip: requires iverilog + cocotb")
+        return
+    rtl = """module cdut (
+  input  logic clk,
+  input  logic rst_n,
+  input  logic start,
+  output logic done,
+  input  logic cfg_mode
+);
+  logic [7:0] mem [0:3];
+  assign done = mem[0];   // 未初始化 -> X
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        arts = _art(_emit(tdp, rtl, "cdut"))
+        proc = subprocess.run(
+            [sys.executable, str(arts["cocotb_runner"])],
+            cwd=str(Path(arts["cocotb_runner"]).parent),
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=300,
+        )
+        out = proc.stdout + proc.stderr
+        # 1. 必须明确说"未知"，而不是"没完成"
+        assert "UNKNOWN" in out, (
+            f"`done=x` 没有被报成\"未知\"（很可能被当成 0 处理）:\n{out[-3000:]}")
+        assert "did not assert within" not in out, (
+            f"`done=x` 被错报成\"没完成\"—— 归因错误，会把排查引向"
+            f"\"使能没配好\"而不是\"状态位没定义\":\n{out[-3000:]}")
+        # 2. 没有其它确定观测时，整轮应判失败（与 SV 层口径一致）
+        #    （本 DUT 只有一个 status 接口，全部未定义 -> 无确定值可核对）
+        assert proc.returncode != 0, (
+            f"整轮没有任何确定观测却 PASS（假通过）:\n{out[-3000:]}")
+
+
 def test_filelist_defines_reach_the_cocotb_runner():
     r"""`.f` filelist 里的 `+define+` 必须进到生成 runner 的 defines 里。
 
@@ -1112,6 +1160,8 @@ def main() -> int:
     test_x_payload_is_a_failure_not_a_recorded_transfer()
     print("== test_multi_clock_reset_release_waits_every_domain ==")
     test_multi_clock_reset_release_waits_every_domain()
+    print("== test_x_status_bit_is_unknown_not_negative ==")
+    test_x_status_bit_is_unknown_not_negative()
     print("== test_filelist_defines_reach_the_cocotb_runner ==")
     test_filelist_defines_reach_the_cocotb_runner()
     print("== test_cocotb_layer_is_opt_in ==")

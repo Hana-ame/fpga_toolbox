@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **220** · [判据的分母错了：`len(transactions())` 把配置记录也算成"验证"](changelog/220-verified-count-denominator.md)
 - **219** · [同一份 DUT 在两个层里得到相反的判定：SV 失败、cocotb 通过](changelog/219-sv-and-cocotb-disagree-on-pass.md)
 - **218** · [全 X 的观测被计成"通过的检查" + 配置口/边带口根本没驱动](changelog/218-x-observation-counted-as-pass.md)
 - **217** · [单向流被判成"无法握手"→ 真实中间段零驱动](changelog/217-unidirectional-stream-was-abandoned.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **211** · ["只驱动不比对"的回放 + 未知算子静默返回空列表](changelog/211-empty-output-replay-and-unknown-ops.md)
 - **210** · [空索引静默成功：路径指错要两步之后才暴露](changelog/210-empty-index-silent-success.md)
 - **209** · [Scoreboard 的退化 keys：一个字段都不比，却回 `ok=True`](changelog/209-scoreboard-degenerate-keys.md)
-- **208** · [`checks` 计数漏计：报告的"存活证据"本身不可靠](changelog/208-checks-counter-liveness-evidence.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

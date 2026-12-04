@@ -705,7 +705,19 @@ async def structural_liveness(dut):
     # 这段排在 STALLED 之前：一个"握手到了但载荷是 x"的接口若先撞上
     # STALLED，错误信息会写成 "handshake never completed" —— **归因错误**，
     # 排错时会去查 ready 为什么不拉高，而实际该查的是数据通路。
-    _verified_n = len(transactions())
+    # **分母必须是"核对了确定值的记录数"，不是"记录总数"。**
+    #
+    # `transactions()` 里除了数据观测，还有 `configured=...`（配置口）和
+    # `completed=...`（状态位）两类记录 —— 它们证明"某个动作执行了"，但
+    # **不含任何被核对的数据**。用总数当分母，`UNVERIFIED` 永远被稀释成
+    # "有确定值"，于是"整轮什么都没核对到"也 PASS（实测：`done=x` 的
+    # DUT 只产生一条 `completed=False` 记录，随即被判通过）。
+    #
+    # 因此只数带 `data` 字段的记录。
+    def _verified_count():
+        return sum(1 for r in transactions()
+                   if "data" in r and r.get("data") is not None)
+    _verified_n = _verified_count()
     if UNVERIFIED and not _verified_n:
         raise AssertionError(
             "handshake asserted but the payload read back as x/z on: "
@@ -713,10 +725,12 @@ async def structural_liveness(dut):
             + ". Nothing was verified: no transfer produced a defined payload, "
               "so this run proves nothing about the datapath.")
     if UNVERIFIED:
+        # 措辞覆盖两种成因：载荷未定义（stream）与状态位未定义（ctrl_status）。
+        # 写死 "payload" 会把 `done=x` 的情形描述错，读者会去找数据信号。
         dut._log.warning(
-            "payload read back as x/z on %s - those transfer(s) are NOT "
-            "counted as verification (the handshake did complete, so this is "
-            "not a stall)", ", ".join(sorted(set(UNVERIFIED))))
+            "read back as x/z on %s - those observations are NOT counted as "
+            "verification (the handshake/status did respond, so this is not a "
+            "stall)", ", ".join(sorted(set(UNVERIFIED))))
     assert not STALLED, (
         "handshake never completed on: " + ", ".join(sorted(set(STALLED)))
         + ". The DUT did not accept the stimulus (ready/ack stayed low), so "
@@ -866,14 +880,26 @@ def _driver_lines(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:
         L.append("    for nm in ctrl:")
         L.append("        _set(dut, nm, 0)")
         L.append("    completed = False")
+        # 状态位同样用 `_get_opt`：`done=x` 不是"done 没完成"，而是"是否完成
+        # 未定义"。用 `_get`（x→0）会把这两种情形合并，SV 层已经分开
+        # （`HARNESS_CTRL_UNRESOLVED` + `unverified++`），本层必须一致。
+        L.append("    status_x = False")
         L.append("    if status:")
         L.append("        for _ in range(64):")
         L.append("            await _tick(dut, clk)")
-        L.append("            if _get(dut, status, 0):")
+        L.append("            _s = _get_opt(dut, status)")
+        L.append("            if _s is None:")
+        L.append("                status_x = True")
+        L.append("                break")
+        L.append("            if _s:")
         L.append("                completed = True")
         L.append("                break")
         L.append("    record(" + repr(iface_id) + ", completed=completed)")
-        L.append("    if status and not completed:")
+        L.append("    if status_x:")
+        L.append(f"        UNVERIFIED.append({iface_id!r} + ' (status)' )")
+        L.append(f"        dut._log.warning('%s: {status} read back as x/z - "
+                 f"whether it completed is UNKNOWN, not \"no\"', {iface_id!r})")
+        L.append("    elif status and not completed:")
         L.append("        # Reported, NOT failed: the status bit may legitimately")
         L.append("        # need a configuration this structural harness does not set.")
         L.append(f"        dut._log.warning('%s: {status} did not assert within 64 "
