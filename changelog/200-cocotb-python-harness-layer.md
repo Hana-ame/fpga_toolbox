@@ -156,6 +156,77 @@ exit 0"，坑 2 与坑 3 会完整穿过 CI。
 两条修复都不是靠读代码发现的，是靠**跑真夹具**发现的。这也解释了为什么本
 条目要花篇幅记录三个夹具的形态 —— 静态检查对这两类缺陷完全无效。
 
+## CI 抓到的两个 bug（本地全绿、push 后 6 个 job 全红/1 个红）
+
+### CI-bug 1：生成的 runner 在模块顶层 import cocotb —— 6 个 job 全红
+
+第一版 `run_<mod>_cocotb.py` 顶层写：
+
+```python
+try:                                    # cocotb >= 2.0
+    from cocotb_tools.runner import get_runner
+except ImportError:                     # cocotb 1.x
+    from cocotb.runner import get_runner
+```
+
+「有 fallback 就安全」是错觉：非 cocotb 机器上**两个分支都失败**，于是
+`ModuleNotFoundError: No module named 'cocotb_tools'` 直接抛出。后果不是
+「运行失败」（那是预期的），而是**这个文件根本无法 import** —— 于是
+`check_results()`（退出码判定）在 CI 上永远测不到，而本仓库 CI 恰恰不装
+cocotb。6 个 job 一起红：
+
+```
+ModuleNotFoundError: No module named 'cocotb_tools'
+ModuleNotFoundError: No module named 'cocotb'
+```
+
+修法：cocotb 改在 `_get_runner()` 里延迟 import。这个顺序很关键 —— 退出码
+逻辑正是阻止"测试失败看起来像通过"的那一环，它必须在没有仿真栈的机器上
+也能被测试。
+
+### CI-bug 2：Windows 路径里的 `\U` 让产物语法非法 —— 只红 windows job
+
+生成的 docstring 里嵌了源文件路径。Windows runner 的临时目录是
+`C:\Users\RUNNER~1\AppData\Local\Temp\...`，其中 `\U` 是 Python 的
+unicode 转义起始：
+
+```
+SyntaxError: (unicode error) 'unicodeescape' codec can't decode bytes
+in position 124-125: truncated \UXXXXXXXX escape
+```
+
+Linux 路径没有反斜杠，5 个 Linux job 全绿，只有 windows job 红。修法：
+嵌入 docstring 的路径统一过 `_doc_safe()`（反斜杠翻倍 + 换行压平）。
+
+**注意这个 bug 的第一次"回归测试"是假的**：我用 `D:\a\fpga_toolbox\...`
+当夹具，而 `\a`/`\f`/`\t` 全是**合法**转义，`ast.parse` 照样通过 ——
+只有把夹具换成 CI 真实形态（含 `\Users`）才复现。这类"恰好合法"的假夹具
+比没有夹具更危险：它让测试看起来在验某件事。
+
+### 顺带发现的第 3 个问题：我的"屏蔽 cocotb"子进程其实没屏蔽
+
+两个测试都用 `sys.meta_path` 钩子屏蔽 cocotb，但实现的是旧式
+`find_module`/`load_module`。**Python 3.12 起 `find_module` 已从 import
+协议里移除**，旧式 hook 是无声 no-op —— 拦截器看起来装着、实际什么都没拦。
+
+这是注入测试抓出来的：我故意把 `import cocotb` 放回模块顶层，测试**仍然
+绿**。换成 `find_spec` 后立即变红。若没有走"注入 → 确认红"这一步，这两条
+回归测试会永远绿着，什么也守不住。
+
+（连带修 `_cocotb_available()`：`importlib.util.find_spec` 会把 find_spec
+钩子抛的 ImportError 往上抛，只判 `is not None` 不够，要吞异常。）
+
+### 新增回归测试（第 12、13 条）
+
+12. `test_generated_runner_is_importable_without_cocotb` —— 静态检查模块顶层
+    无 cocotb import（按**缩进**判，因为 `_get_runner` 函数体里就该有）；
+    动态在屏蔽 cocotb 的子进程里 `exec_module` 产物并跑 `check_results`。
+13. `test_generated_artifacts_parse_on_windows_paths` —— 用 CI 真实路径形态
+    （`C:\Users\...`）渲染测试与 runner，两者都必须 `ast.parse` 通过；并断言
+    `_doc_safe()` 的反斜杠翻倍/换行压平行为。
+
+两条都做了注入验证：把 bug 放回去 → 确认变红 → 复原 → 确认变绿。
+
 ## 死代码删除：`_response_members`
 
 写完方向权威版 `_driven_members()` / `_observed_members()` 之后，早先的

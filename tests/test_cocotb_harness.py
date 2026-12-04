@@ -176,14 +176,15 @@ def test_generation_needs_no_cocotb_and_emits_parseable_python():
     blocker = r'''
 import sys
 
+# 必须实现 find_spec，不能只实现旧式 find_module/load_module：
+# Python 3.12 起 find_module 已从 import 协议里移除，旧式 hook 是**无声的
+# no-op** —— 拦截器看起来装着、实际什么都没拦，测试于是恒绿。实测踩过：
+# 一个真的把 `import cocotb` 放回模块顶层的注入 bug 没能让这条测试变红。
 class _Blocker:
-    def find_module(self, name, path=None):
+    def find_spec(self, name, path=None, target=None):
         if name == "cocotb" or name.startswith("cocotb."):
-            return self
+            raise ImportError(name + " is blocked in this subprocess")
         return None
-
-    def load_module(self, name):
-        raise ImportError("cocotb is blocked in this subprocess")
 
 sys.meta_path.insert(0, _Blocker())
 from fpga_toolbox.emitters.multi_port import tool_emit_harness
@@ -517,9 +518,150 @@ def test_runner_exit_code_reflects_failing_testcase():
     return True
 
 
+def test_generated_runner_is_importable_without_cocotb():
+    """生成的 runner 必须在**没有 cocotb 的机器上可 import**。
+
+    ## 这条是真实 CI 失败（6 个 job 全红）之后补的
+
+    第一版 runner 在模块顶层 `from cocotb_tools.runner import get_runner`。
+    后果不是"运行失败"（那是预期的），而是**根本无法 import** —— 于是
+    `check_results()`（退出码判定逻辑）在没有 cocotb 的机器上永远测不到，
+    而本仓库 CI 恰恰不装 cocotb。6 个 job 同时红：
+
+        ModuleNotFoundError: No module named 'cocotb_tools'
+        ModuleNotFoundError: No module named 'cocotb'
+
+    修法：cocotb 改在 `_get_runner()` 里延迟 import。恰好退出码逻辑是
+    最该被测的部分（它正是阻止"测试失败看起来像通过"的那一环），所以
+    "可 import"本身就是一个必须守住的不变量。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        arts = _art(_emit(tdp, _COMBO, "combo"))
+        runner_path = Path(arts["cocotb_runner"])
+        src = runner_path.read_text(encoding="utf-8")
+
+        # 静态：模块**顶层**（顶格、无缩进）不得 import cocotb。
+        # 不能只看 "import 出现在 def 之前" —— `_get_runner()` 的**函数体**
+        # 里就该有这行 import，那正是"延迟"的含义。判据是缩进：顶格的
+        # import 语句才会在模块加载时执行。
+        for line in src.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith(("from cocotb", "import cocotb")):
+                continue
+            assert line != stripped, (
+                "cocotb is imported at module scope: "
+                f"{stripped!r}. It must live inside _get_runner(), otherwise "
+                "the file cannot even be imported without cocotb (CI).")
+        assert "_get_runner" in src
+
+        # 动态：在**屏蔽 cocotb** 的子进程里 import 并调用 check_results
+        probe = (
+            "import importlib.util\n"
+            "import sys\n"
+            "\n"
+            "\n"
+            "class _Blocker:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'cocotb' or name.startswith('cocotb.'):\n"
+            "            raise ImportError(name + ' blocked')\n"
+            "        return None\n"
+            "\n"
+            "\n"
+            "sys.meta_path.insert(0, _Blocker())\n"
+            "spec = importlib.util.spec_from_file_location('gen_runner',\n"
+            "                                              sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "assert mod.check_results(sys.argv[2]) == 0\n"
+            "assert mod.check_results(sys.argv[3]) == 1\n"
+            "print('LAZY-IMPORT-OK')\n"
+        )
+        ok_xml = tdp / "ok.xml"
+        ok_xml.write_text(
+            '<?xml version="1.0"?><testsuites><testsuite>'
+            '<testcase name="t"/></testsuite></testsuites>', encoding="utf-8")
+        bad_xml = tdp / "bad.xml"
+        bad_xml.write_text(
+            '<?xml version="1.0"?><testsuites><testsuite>'
+            '<testcase name="t"><failure message="x"/></testcase>'
+            '</testsuite></testsuites>', encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-c", probe, str(runner_path),
+             str(ok_xml), str(bad_xml)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "LAZY-IMPORT-OK" in proc.stdout, proc.stdout + proc.stderr
+    print("coverage: runner 在无 cocotb 环境下可 import 且退出码逻辑可测")
+    return True
+
+
+def test_generated_artifacts_parse_on_windows_paths():
+    r"""产物在 **Windows 路径**下必须仍是合法 Python。
+
+    ## 真实 CI 失败：只有 windows job 红，Linux 5 个 job 全绿
+
+    生成的 docstring 里嵌了源文件路径。Windows 路径 `D:\a\fpga_toolbox\...`
+    里的 `\U` 会被 Python 当成 unicode 转义起始：
+
+        SyntaxError: (unicode error) 'unicodeescape' codec can't decode bytes
+        in position 124-125: truncated \UXXXXXXXX escape
+
+    症状指向生成物的第 1 行 docstring，很难联想到"路径没转义"；而 Linux 路径
+    没有反斜杠，这个分支在开发机上永远跑不到。
+
+    修法：嵌入 docstring 的路径统一过 `_doc_safe()`（反斜杠翻倍 + 换行压平）。
+    """
+    from fpga_toolbox.emitters import cocotb_harness as ch
+    from fpga_toolbox.emitters.multi_port import plan_harness
+    from fpga_toolbox.iface_extractor import tool_extract_interfaces
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        rtl = tdp / "combo.sv"
+        rtl.write_text(_COMBO, encoding="utf-8")
+        ex = tool_extract_interfaces(str(rtl))
+        mod = ex["data"]["modules"][0]
+        plan = plan_harness(mod)
+
+        # 真实 CI 的路径形态：Windows runner 的 tempdir 是
+        #   C:\Users\RUNNER~1\AppData\Local\Temp\tmpXXXX\out_combo\...
+        # 其中 `\U`（`\Users`）才是把生成物打红的那一个 —— 用 `D:\a\...`
+        # 复现不出来（`\a`/`\f`/`\t` 都是**合法**转义，ast.parse 照样通过，
+        # 只有一个"恰好合法"的假夹具才会让测试显得在验某件事）。
+        win_sv = ("C:\\Users\\RUNNER~1\\AppData\\Local\\Temp"
+                  "\\tmpabc\\out_combo\\tb_combo_harness.sv")
+        text = ch.render_cocotb_test(plan, sv_harness=win_sv,
+                                     runner="run_combo_cocotb.py")
+        ast.parse(text)          # 反斜杠没转义时这里就抛 SyntaxError
+
+        runner_text = ch.render_cocotb_runner(
+            plan,
+            sources=["C:\\a\\rtl\\dut.sv"],
+            includes=["C:\\a\\rtl\\inc"],
+            defines=["FAST_MODE=1"],
+        )
+        ast.parse(runner_text)
+
+        # `_doc_safe` 本身的行为：反斜杠翻倍、换行压平
+        assert ch._doc_safe("a\\b") == "a\\\\b"
+        assert ch._doc_safe("a\nb") == "a b"
+    print("coverage: Windows 路径下产物仍可解析（反斜杠已转义）")
+    return True
+
+
 def _cocotb_available() -> bool:
-    """cocotb 是否可 import（CI 里没有，动态断言需跳过）。"""
-    return importlib.util.find_spec("cocotb") is not None
+    """cocotb 是否可 import（CI 里没有，动态断言需跳过）。
+
+    异常也要吞：本仓库的"零 cocotb 环境"模拟用一个 `find_spec` 钩子抛
+    `ImportError` 来屏蔽模块，而 `importlib.util.find_spec()` 会把那个
+    异常往上抛 —— 只捕 `None` 不够。
+    """
+    try:
+        return importlib.util.find_spec("cocotb") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +755,10 @@ def main() -> int:
     test_stalled_handshake_is_a_failure_not_a_recorded_transfer()
     print("== test_runner_exit_code_reflects_failing_testcase ==")
     test_runner_exit_code_reflects_failing_testcase()
+    print("== test_generated_runner_is_importable_without_cocotb ==")
+    test_generated_runner_is_importable_without_cocotb()
+    print("== test_generated_artifacts_parse_on_windows_paths ==")
+    test_generated_artifacts_parse_on_windows_paths()
     print("== test_cocotb_layer_is_opt_in ==")
     test_cocotb_layer_is_opt_in()
     print("== test_schema_declares_cocotb_and_call_tool_reaches_it ==")

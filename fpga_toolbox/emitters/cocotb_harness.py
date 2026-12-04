@@ -89,6 +89,26 @@ def _san(text: Any) -> str:
     return re.sub(r"\W", "_", str(text))
 
 
+def _doc_safe(text: Any) -> str:
+    """把任意文本变成可安全嵌入**生成文件的 docstring**的形式。
+
+    ## 为什么必须转义反斜杠
+
+    生成的 docstring 里会写源文件路径。Windows 上是
+    `D:\\a\\fpga_toolbox\\...\\tb_combo_harness.sv`，而 `\\U` 在 Python
+    字符串字面量里是 unicode 转义的起始 —— 生成物一**被解析**就报
+
+        SyntaxError: (unicode error) 'unicodeescape' codec can't decode bytes
+        in position 124-125: truncated \\UXXXXXXXX escape
+
+    这条只会在 Windows 的 CI 上红，Linux 全绿（路径里没有反斜杠）。而且症状
+    指向生成物的第 1 行 docstring，很难联想到"路径没转义"。
+
+    修法：反斜杠翻倍，并把换行压成空格（docstring 第一行不能断）。
+    """
+    return str(text).replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
+
+
 def _width_of(plan: HarnessPlan, port: Optional[str]) -> int:
     """查端口位宽（1-bit 控制信号与多 bit 载荷要区别对待）。"""
     if not port:
@@ -704,8 +724,10 @@ def render_cocotb_test(plan: HarnessPlan, *, sv_harness: str = "",
     out: List[str] = [
         _TEST_PRELUDE.format(
             module=plan.module_name,
-            sv_harness=sv_harness or f"tb_{plan.module_name}_harness.sv",
-            runner=runner or f"run_{plan.module_name}_cocotb.py",
+            # 路径可能含反斜杠（Windows）——必须转义后再嵌进生成的 docstring
+            sv_harness=_doc_safe(sv_harness
+                                 or f"tb_{plan.module_name}_harness.sv"),
+            runner=_doc_safe(runner or f"run_{plan.module_name}_cocotb.py"),
         ),
         "",
         "# " + "-" * 73,
@@ -842,10 +864,12 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 
-try:                                    # cocotb >= 2.0
-    from cocotb_tools.runner import get_runner
-except ImportError:                     # cocotb 1.x
-    from cocotb.runner import get_runner
+# NOTE: cocotb is imported INSIDE `_get_runner()` on purpose. A module-level
+# import would make this file impossible to import at all without cocotb, which
+# in turn makes `check_results()` untestable on machines that do not have it -
+# including this project's CI. The exit-code logic is the part most worth
+# testing (it is what stops a failing simulation from looking like a pass), so
+# it must be reachable without the simulator stack.
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = {plan.module_name!r}
@@ -863,10 +887,22 @@ def build_define(macro: str):
     return name, (value if value else "1")
 
 
+def _get_runner(simulator: str):
+    """Import and construct the cocotb runner (cocotb 2.x, else 1.x).
+
+    Deferred on purpose - see the note next to the imports.
+    """
+    try:                                    # cocotb >= 2.0
+        from cocotb_tools.runner import get_runner
+    except ImportError:                     # cocotb 1.x
+        from cocotb.runner import get_runner
+    return get_runner(simulator)
+
+
 def main() -> int:
     sim = os.environ.get("SIM") or {simulator!r}
     waves = bool(os.environ.get("WAVES"))
-    runner = get_runner(sim)
+    runner = _get_runner(sim)
     common = dict(
         includes=INCLUDES,
         defines=dict(build_define(d) for d in DEFINES),
