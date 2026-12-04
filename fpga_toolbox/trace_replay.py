@@ -1255,4 +1255,28 @@ def tool_trace_replay(
         "written_files": written,
         "trace": rec,
     }
+    # **反压开启时必须在报告层说明：观测值会偏离录制值。**
+    #
+    # 237 已在 driver 源码注释里写了，但调用方读的是**这里的 JSON**（尤其
+    # LLM 走 MCP），不一定会打开 driver 源码看注释。反压会改变被压信号的
+    # 时序 -> DUT 状态机走不同路径 -> 观测值不再等于录制值。不说清这点，
+    # 使用者会把预期内的差异当成 DUT 有 bug（假差异），排查方向全错。
+    if backpressure_signal:
+        data["backpressure"] = {
+            "signal": str(backpressure_signal),
+            "probability": float(backpressure_probability),
+            "seed": int(backpressure_seed),
+            "hold_min": int(backpressure_hold_min),
+            "hold_max": int(backpressure_hold_max),
+            # 这条是核心：让调用方分得清"验证了什么/没验证什么"。
+            "value_exact": False,
+            "caveat": (
+                f"random backpressure is injected on "
+                f"{backpressure_signal!r}, so the DUT may take a different "
+                f"path than during recording. observed values will NOT match "
+                f"the captured waveform - compare only final state or "
+                f"protocol invariants (no deadlock, handshake preserved), "
+                f"NOT per-value equality. Disable backpressure for a "
+                f"value-exact replay."),
+        }
     return ok_result("trace_replay", data, diagnostics=diags)

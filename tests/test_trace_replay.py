@@ -938,6 +938,87 @@ endmodule
         f"自动识别 inputs 时 rst_n 会被驱动，不该报 W118: {codes2}")
 
 
+def test_backpressure_report_marks_value_exact_false(tmp_path: Path) -> None:
+    """反压开启时报告必须标 `value_exact=false` + 说明，否则误导调用方。
+
+    ## 为什么报告层也要说（237 只在 driver 注释里说了）
+
+    237 在生成的 driver 源码注释里加了警告。但调用方（尤其 LLM 走 MCP）
+    读的是**这里的 JSON 返回值**，不一定会打开 driver 源码看注释。
+
+    反压会改变被压信号的时序 -> DUT 状态机走不同路径 -> 观测值不再等于
+    录制值。实测：`vout` 在 edge 4 从无反压的 `1` 变成有反压的 `0`。不说清
+    这点，使用者会把预期内的差异当成 DUT 有 bug（假差异），排查方向全错。
+
+    判据：
+      1. 开反压 -> `backpressure.value_exact is False` + 有 caveat 说明；
+      2. 不开反压 -> **没有** `backpressure` 键（不制造噪音）。
+    """
+    from fpga_toolbox.registry import call_tool
+    vcd = tmp_path / "trace.vcd"
+    vcd.write_text("""$date now $end
+$timescale 1ps $end
+$scope module tb $end
+$scope module d $end
+$var wire 1 ! clk $end
+$var wire 1 # rst_n $end
+$var wire 8 $ din [7:0] $end
+$var wire 1 & vin $end
+$var wire 8 ' dout [7:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0#
+b00000000 $
+0&
+#5000
+1!
+#15000
+1#
+#25000
+b00000011 $
+1&
+#35000
+0&
+""")
+    rtl = tmp_path / "acc.sv"
+    rtl.write_text("""module acc (input logic clk, input logic rst_n,
+  input  logic [7:0] din, input logic vin,
+  output logic [7:0] dout, output logic vout);
+  logic [7:0] r;
+  always_ff @(posedge clk) if (!rst_n) begin r <= 0; end
+  else if (vin) r <= r + din;
+  assign dout = r; assign vout = vin;
+endmodule
+""")
+
+    # 1. 开反压 -> 标 value_exact=False + caveat
+    r = call_tool("trace_replay", {
+        "waveform_path": str(vcd), "scope": "tb.d",
+        "rtl_file": str(rtl), "module_name": "acc",
+        "clock": "clk", "clk_port": "clk",
+        "backpressure_signal": "vin", "backpressure_probability": 0.5})
+    assert r["ok"], r.get("error")
+    bp = (r["data"] or {}).get("backpressure") or {}
+    assert bp.get("value_exact") is False, (
+        f"开反压时报告没标 value_exact=False，调用方会误以为观测值等于"
+        f"录制值: {bp}")
+    assert "NOT match" in (bp.get("caveat") or ""), (
+        f"caveat 没说明观测值会偏离录制值: {bp.get('caveat')}")
+
+    # 2. 不开反压 -> 没有 backpressure 键（不制造噪音）
+    r2 = call_tool("trace_replay", {
+        "waveform_path": str(vcd), "scope": "tb.d",
+        "rtl_file": str(rtl), "module_name": "acc",
+        "clock": "clk", "clk_port": "clk"})
+    assert r2["ok"], r2.get("error")
+    assert "backpressure" not in (r2["data"] or {}), (
+        f"没开反压却返回了 backpressure 键，制造噪音: "
+        f"{(r2['data'] or {}).get('backpressure')}")
+
+
 def main() -> int:
     test_sv_literal_conversion()
     test_infer_ports_and_module_returns_module_name()
@@ -968,6 +1049,9 @@ def main() -> int:
     test_trace_module_field_is_not_overwritten_to_empty()
     print("== test_w118_fires_when_explicit_inputs_omit_reset ==")
     test_w118_fires_when_explicit_inputs_omit_reset()
+    # test_backpressure_report_marks_value_exact_false 用 pytest 的
+    # tmp_path fixture，不在此处注册（这里没有 tmp 目录可给）；
+    # pytest 运行时会自动收集它。
     print("ALL test_trace_replay.py TESTS PASSED")
     return 0
 

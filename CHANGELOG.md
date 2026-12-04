@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **238** · [反压开启时报告层没说明"观测值会偏离录制值"](changelog/238-backpressure-report-value-exact.md)
 - **237** · [反压注入时 driver 头部注释是误导的（审计 P2）](changelog/237-backpressure-header-warning.md)
 - **236** · [回放 driver 漏驱复位 → 全程 X 无告警（审计 P2）](changelog/236-replay-driver-missing-reset.md)
 - **235** · [`index_repo` 的模块限定参数键不被 `extract_interfaces` 接受](changelog/235-module-qualified-param-key.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **229** · [匿名 inline struct 端口的字段层级未展开](changelog/229-anonymous-inline-struct-not-expanded.md)
 - **228** · [时序断言在负载下假失败：`assert elapsed < 4.0`](changelog/228-timing-assertion-under-load.md)
 - **227** · [同组多个 cfg 口只留第一个：`cfg_bypass` 静默消失](changelog/227-multiple-cfg-ports-dropped.md)
-- **226** · [可配置寄存器表要做成 HTML：`<mod>_cfg.html`](changelog/226-cfg-register-html-table.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
