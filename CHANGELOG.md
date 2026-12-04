@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **223** · [全量跑 501 个用例时偶发一次失败：测试自己的 TOCTOU 端口竞态](changelog/223-flaky-http-test-port-toctou.md)
 - **222** · [波形诊断层：冻结在 `x` 的信号被称作"常量"](changelog/222-frozen-x-is-not-a-constant.md)
 - **221** · [解析层的第三次"分母"：`x == x` 判相等、无数据记录混进事务流](changelog/221-x-equals-x-and-unobserved-records.md)
 - **220** · [判据的分母错了：`len(transactions())` 把配置记录也算成"验证"](changelog/220-verified-count-denominator.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **214** · [修报告矛盾时要**逐条**核对，别只改被抓到的那一句](changelog/214-all-verifies-claims-must-hold.md)
 - **213** · [`checks=0` 的两义 + 报告自相矛盾](changelog/213-checks-zero-ambiguity-and-verifies-contradiction.md)
 - **212** · [未知参数覆盖被原样写进例化，导致生成的 harness 编译失败](changelog/212-unknown-param-override-breaks-elaboration.md)
-- **211** · ["只驱动不比对"的回放 + 未知算子静默返回空列表](changelog/211-empty-output-replay-and-unknown-ops.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

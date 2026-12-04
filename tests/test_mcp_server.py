@@ -64,6 +64,74 @@ def _run_stdio(lines) -> list:
     return out
 
 
+def _start_http_server():
+    """起一个监听随机端口的 MCP HTTP 服务，**确认真的就绪**再返回。
+
+    ## 为什么不能"取端口 -> close -> 另起线程 bind"
+
+    旧写法是：
+
+        s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+        threading.Thread(target=serve_http, kwargs={... port ...}).start()
+        time.sleep(0.3)
+
+    这是典型的 TOCTOU 竞态：拿到端口号到线程真正 bind 之间有一段窗口，端口
+    可能被别的进程（或**同进程内另一个 MCP 测试**）抢走。全量跑 500 个用例时
+    实测偶发失败一次（`test_mcp_cancellation`），单跑永远不复现。
+
+    另外 `time.sleep(0.3)` 是**按经验猜就绪时间**：机器慢时不够（提前发请求 ->
+    ConnectionRefused），快时白等。
+
+    ## 现在的做法
+
+    1. 每次尝试重新取一个空闲端口，然后**探测**它是否真的在监听；
+    2. 探测成功才返回；失败就换端口重试（最多若干次）；
+    3. 彻底失败时抛出带上下文的异常，而不是让后面的 HTTP 请求报一个莫名其妙的
+       ConnectionRefused。
+
+    返回 `(port, thread)`。
+    """
+    import socket
+    import threading
+    import time
+
+    from fpga_toolbox.mcp_server import serve_http
+
+    last_err = None
+    for _attempt in range(8):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        finally:
+            s.close()
+        t = threading.Thread(target=serve_http,
+                             kwargs={"host": "127.0.0.1", "port": port},
+                             daemon=True)
+        t.start()
+        # 轮询探测而不是 sleep 固定时长：连上就说明 bind+listen 都完成了。
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if not t.is_alive():
+                last_err = RuntimeError(
+                    f"serve_http thread died before listening on port {port}")
+                break
+            probe = socket.socket()
+            probe.settimeout(0.2)
+            try:
+                probe.connect(("127.0.0.1", port))
+                return port, t
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.02)
+            finally:
+                probe.close()
+        else:
+            last_err = RuntimeError(f"server on port {port} never became ready")
+    raise RuntimeError(
+        f"could not start a listening MCP HTTP server after 8 attempts: {last_err}")
+
+
 def test_mcp_initialize_and_capabilities() -> None:
     print("coverage: MCP initialize handshake and capability advertisement")
     srv = McpServer()
@@ -594,23 +662,10 @@ def test_mcp_http_transport() -> None:
     """
     import http.client
 
-    # 端口 0 让内核分配空闲端口，避免固定端口被占/竞争
-    import socket
-    import threading
-
-    from fpga_toolbox.mcp_server import serve_http
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    free_port = s.getsockname()[1]
-    s.close()
-
-    _stop = threading.Event()
-    t = threading.Thread(target=serve_http, kwargs={"host": "127.0.0.1", "port": free_port},
-                         daemon=True)
-    t.start()
-    # 给一点时间绑定；serve_forever 起来后线程不会退出
-    import time
-    time.sleep(0.3)
+    # **必须用探测确认就绪，不能 sleep 固定时长**（旧写法在并行/慢机下会
+    # 提前发请求得到 ConnectionRefused）。helper 内部还会做端口重试，避免
+    # 「取端口 -> close -> 另起线程 bind」的 TOCTOU 竞态。
+    free_port, t = _start_http_server()
     try:
         conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=10)
 
@@ -806,21 +861,14 @@ def test_mcp_cancellation() -> None:
        业务兜底静默吞掉，表现为「点了取消但没用」。
     """
     import http.client
-    import socket
     import tempfile
     import threading
     import time
     from pathlib import Path as _P
 
-    from fpga_toolbox.mcp_server import serve_http
-
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    threading.Thread(target=serve_http, kwargs={"host": "127.0.0.1", "port": port},
-                     daemon=True).start()
-    time.sleep(0.4)
+    # 同 test_mcp_http_transport_*：探测就绪 + 端口重试，避免 TOCTOU 与
+    # 固定 sleep 两种脆弱写法（全量跑时这里偶发过一次失败）。
+    port, _srv_thread = _start_http_server()
 
     def _post(obj, timeout=60):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
