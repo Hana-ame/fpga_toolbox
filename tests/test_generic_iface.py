@@ -187,20 +187,54 @@ def test_control_status_port_is_recognized() -> None:
 # 4. 一侧握手不能编造成完整握手
 # ---------------------------------------------------------------------------
 def test_one_sided_handshake_is_reported_not_invented() -> None:
-    """只有 valid 没有 ready 时必须告警，**不能**编造成完整握手。
+    """只有 valid 没有 ready 时**不能编造 ready**，但单向流是可驱动的。
 
-    真实成因有两种：对端信号用了完全不同的名字，或这个设计用的是固定延迟
-    协议（根本没 ready）。两种情况都不能假装有握手 —— LLM 会去等一个永不
-    到来的 ready，仿真挂死。
+    ## 这个断言改过一次，原因值得记
+
+    原断言是"必须报 partial_handshake 且不得出现 handshake" —— 用意是
+    "不能假装有握手让 LLM 去等一个永不到来的 ready"，这层意思完全正确。
+
+    但实测发现它把**真实可测的分段**也毙掉了。最常见的中间段形态：
+
+        input  req_vld,  input  [7:0] req_data     // DUT 收流，无反压
+        output resp_vld, output [7:0] resp_data    // DUT 发流，无反压
+
+    旧实现把两组都判成 `partial_handshake`，于是 `emit_harness` **一个接口
+    都不驱动**（`driven_iface_count=0`）—— 这个分段其实完全可测：按拍给
+    vld+data 即可，根本不需要 ready。
+
+    所以判据细化为**单向流**（valid 存在、ready 缺失、valid 与同组 data
+    方向一致、且有 payload）时归为可驱动的 `handshake`，同时：
+
+    * `ready` 显式留空字符串（**没有编造信号**）；
+    * 保留一条 warning 说明"按固定吞吐处理"（若 DUT 其实有反压只是名字不同，
+      调用方应当知道）。
+
+    真正无法处理的情形（孤立 valid 无 payload、valid/data 方向矛盾）仍报
+    `partial_handshake` 并告警。
     """
+    # 情形 1：单向流（valid + 同向 data）-> 可驱动，但 ready 必须为空
     ports = _ports(("s_valid", "input", 1), ("s_data", "input", 32))
     ifaces = classify_generic(ports)
-    kinds = {g.kind for g in ifaces}
-    assert "partial_handshake" in kinds, f"应报 partial_handshake: {kinds}"
-    assert "handshake" not in kinds, f"不能编造完整握手: {kinds}"
-    p = next(g for g in ifaces if g.kind == "partial_handshake")
-    assert p.warnings, "一侧握手必须有告警"
-    assert "cannot be handshaked" in " ".join(p.warnings), p.warnings
+    hs = [g for g in ifaces if g.kind == "handshake"]
+    assert hs, f"单向流必须可驱动（否则中间段一个接口都驱不了）: {[g.kind for g in ifaces]}"
+    assert not hs[0].ports.get("ready"), (
+        f"不得编造 ready 信号名: {hs[0].ports}")
+    assert hs[0].ports.get("valid") == "s_valid", hs[0].ports
+    assert hs[0].warnings, "单向流必须有告警说明按固定吞吐处理"
+
+    # 情形 2：孤立 valid 没有 payload -> 仍无法驱动
+    orphan_v = classify_generic(_ports(("go_valid", "input", 1)))
+    k2 = {g.kind for g in orphan_v}
+    assert "partial_handshake" in k2, f"孤立 valid 应报 partial: {k2}"
+    assert "handshake" not in k2, k2
+
+    # 情形 3：valid 与 data 方向矛盾 -> 不当作单向流
+    mixed = classify_generic(_ports(("m_valid", "input", 1),
+                                    ("m_data", "output", 8)))
+    k3 = {g.kind for g in mixed}
+    assert "partial_handshake" in k3, f"方向矛盾应报 partial: {k3}"
+    assert "handshake" not in k3, k3
 
 
 # ---------------------------------------------------------------------------

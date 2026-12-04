@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **217** · [单向流被判成"无法握手"→ 真实中间段零驱动](changelog/217-unidirectional-stream-was-abandoned.md)
 - **216** · [`closure_is_complete=False` 分不出两种原因](changelog/216-closure-incomplete-reasons.md)
 - **215** · [`interfaces_expandable` 一词两义：无接口时也回 `True`](changelog/215-interface-expandable-is-two-valued.md)
 - **214** · [修报告矛盾时要**逐条**核对，别只改被抓到的那一句](changelog/214-all-verifies-claims-must-hold.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **208** · [`checks` 计数漏计：报告的"存活证据"本身不可靠](changelog/208-checks-counter-liveness-evidence.md)
 - **207** · [代码自查（续）：shell 注入 + verilator `-I` 语法 + `lstrip` 改名](changelog/207-code-review-shell-injection-and-backend-flags.md)
 - **206** · [代码生成器把用户输入当代码写出去（引号注入）](changelog/206-codegen-injection-via-quotes.md)
-- **205** · [代码自查：预处理器两个漏展开 + scope 声明模型错误](changelog/205-code-review-preprocessor-and-scope.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

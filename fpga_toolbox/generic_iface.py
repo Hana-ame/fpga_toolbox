@@ -314,6 +314,59 @@ def classify_generic(
             out.append(iface)
             continue
 
+        # ---- 单向流：只有 valid（没有 ready）但方向一致 -> **可驱动** ----
+        #
+        # 真实分段边界最常见的形态之一：上游按固定吞吐灌数据，DUT 侧没有
+        # 反压信号。实测的中间段：
+        #
+        #     input  req_vld, input [7:0] req_data      // 只进不出
+        #     output resp_vld, output [7:0] resp_data   // 只出不进
+        #
+        # 旧实现把两组都判成 `partial_handshake` => emit_harness **一个接口
+        # 都不驱动**（driven_iface_count=0），于是这个真实可测的分段拿到的
+        # 是一份"零驱动"的 harness。而它其实完全可以驱动：按拍给 vld+data，
+        # 不去等一个不存在的 ready。
+        #
+        # 判据必须同时满足三条，避免把"真的只接了半边握手线"误判成可驱动：
+        #   1. 有 valid、**没有** ready；
+        #   2. valid 与同组 data **方向一致**（都在 DUT 的 input 侧 = DUT 收流；
+        #      都在 output 侧 = DUT 发流）；
+        #   3. 该组存在可识别的 payload（否则只是一个孤立的 valid 标志位）。
+        _vdir = dirs.get(v_names[0]) if v_names else ""
+        _payload = []
+        if v_names and not r_names:
+            for nm in dirs:
+                if nm == v_names[0]:
+                    continue
+                tt = _tokens(nm)
+                if _tail_match(tt, _HANDSHAKE_DATA_TOKENS):
+                    _payload.append(nm)
+        _unidirectional = bool(
+            v_names and not r_names and _payload
+            and all(dirs.get(nm) == _vdir for nm in _payload)
+            and _vdir in ("input", "output"))
+        if _unidirectional:
+            iface = GenericInterface(kind="handshake", group=group,
+                                     directions=dirs, widths=widths,
+                                     members=[str(p["name"]) for p in members])
+            iface.ports["valid"] = v_names[0]
+            iface.ports["ready"] = ""          # 显式空：没有反压信号
+            iface.ports.setdefault("data", _payload[0])
+            iface.evidence.append(
+                f"unidirectional stream in group '{group}': valid="
+                f"{v_names[0]} (+payload {_payload}) all on the DUT {_vdir} "
+                f"side, with NO ready counterpart. Treated as a fixed-throughput "
+                f"stream (drive/observe every cycle) rather than rejected - a "
+                f"missing ready is normal for a cut-point boundary.")
+            # 保留一条**警告**（不是拒绝）：如果 RTL 其实有反压只是名字不同，
+            # 调用方应当知道工具是按"无流控"处理的。
+            iface.warnings.append(
+                f"group '{group}' has valid ({v_names[0]}) but no ready; treating "
+                f"it as a fixed-throughput stream. If the DUT does backpressure "
+                f"under a different name, pass that signal explicitly.")
+            out.append(iface)
+            continue
+
         # 只有 valid 没有 ready（或反之）：如实告警，不编造成握手
         if v_names or r_names:
             orphan = GenericInterface(kind="partial_handshake", group=group,

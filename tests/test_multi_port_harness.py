@@ -512,14 +512,15 @@ endmodule
         assert "W120" in codes, (
             f"未建模端口必须触发 W120（否则调用方不知道夹具不完整）: {codes}")
 
-    # 情形②：partial_handshake（只有 valid 没有 ready）
+    # 情形②：真正无法驱动的半握手 —— 孤立 valid（**没有 payload**）
+    #
+    # 注意：`valid + 同向 data` 现在归为**单向流**（可驱动，按固定吞吐推送），
+    # 不再算 partial —— 那是最常见的中间段形态，判成 partial 会让整个 harness
+    # 零驱动。所以这里换成"孤立 valid"才是真正的 partial 场景。
     src_partial = """module w120_partial (
   input  logic        clk,
-  input  logic        in_valid,
-  input  logic [7:0]  in_data
+  input  logic        go_valid
 );
-  logic [7:0] q;
-  always_ff @(posedge clk) if (in_valid) q <= in_data;
 endmodule
 """
     with tempfile.TemporaryDirectory() as td:
@@ -532,7 +533,64 @@ endmodule
         msgs = " ".join(str(d.get("message") or "")
                         for d in (r.get("diagnostics") or []))
         assert "partial_handshake" in msgs or "cannot handshake" in msgs, (
-            f"一侧握手应产生说明性告警: {msgs[:400]}")
+            f"孤立 valid 应产生说明性告警: {msgs[:400]}")
+
+
+def test_unidirectional_stream_is_driven_not_abandoned() -> None:
+    """单向流（valid + 同向 data，无 ready）必须**被驱动**，不能整体放弃。
+
+    ## 实测缺陷
+
+    最常见的中间段形态：
+
+        input  req_vld,  input  [7:0] req_data     // DUT 收流，无反压
+        output resp_vld, output [7:0] resp_data    // DUT 发流，无反压
+
+    旧实现把两组都判成 `partial_handshake` => `emit_harness` **一个接口都不
+    驱动**（`driven_iface_count=0`），于是这个完全可测的分段拿到的是一份
+    "零驱动"的 harness。
+
+    修法见 `generic_iface.classify_generic`：valid 存在 + ready 缺失 +
+    valid 与同组 payload 方向一致 => 归为可驱动的 `handshake`（`ready` 留空，
+    **不编造信号名**），并保留一条"按固定吞吐处理"的告警。
+    """
+    src = """module mid (
+  input  logic       pclk,
+  input  logic       presetn,
+  input  logic       req_vld,
+  input  logic [7:0] req_data,
+  output logic       resp_vld,
+  output logic [7:0] resp_data
+);
+  assign resp_vld  = req_vld;
+  assign resp_data = req_data + 8'd1;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        f = tdp / "mid.sv"
+        f.write_text(src, encoding="utf-8")
+        r = call_tool("emit_harness", {"rtl_file": str(f),
+                                       "out_dir": str(tdp / "out"),
+                                       "include_deps": False})
+        assert r["ok"], r.get("error")
+        d = r["data"]
+
+        # 核心：必须真的驱动了接口
+        assert (d.get("driven_iface_count") or 0) >= 1, (
+            f"单向流被整体放弃了（driven=0），真实中间段将无法测试: "
+            f"{[(i['iface_id'], i['kind']) for i in d.get('interfaces') or []]}")
+
+        # 两条流都应被识别为可驱动，且**没有编造的 ready**
+        hs = [i for i in (d.get("interfaces") or [])
+              if i.get("kind") == "generic" and i.get("protocol") == "handshake"]
+        assert len(hs) >= 2, [(i["iface_id"], i["kind"]) for i in d.get("interfaces") or []]
+        for i in hs:
+            assert not (i.get("role_map") or {}).get("ready"), (
+                f"不得编造 ready 信号名: {i['iface_id']} {i.get('role_map')}")
+
+        # verifies 也不能再说"什么都没驱动"
+        assert "NOTHING was driven" not in " ".join(d.get("verifies") or [])
 
 
 
@@ -985,6 +1043,8 @@ def main() -> int:
     test_unmodeled_ports_are_reported()
     print("== test_generated_harness_compiles_and_runs ==")
     test_generated_harness_compiles_and_runs()
+    print("== test_unidirectional_stream_is_driven_not_abandoned ==")
+    test_unidirectional_stream_is_driven_not_abandoned()
     print("== test_undrivable_dut_reports_zero_drivers_explicitly ==")
     test_undrivable_dut_reports_zero_drivers_explicitly()
     print("== test_every_driven_interface_leaves_a_check_count ==")
