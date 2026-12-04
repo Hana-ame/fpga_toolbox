@@ -125,6 +125,11 @@ class HarnessPlan:
     #: 每个 phase 实际绑定到的驱动 task 名（供回传，让调用方看到"这条 phase
     #: 到底跑了什么"，而不是只有一个名字）。
     phase_bindings: List[Dict[str, Any]] = field(default_factory=list)
+    #: 实际生成了多少个驱动 task（`drive_*`）。**0 表示没有任何接口被驱动** ——
+    #: 此时 `checks` 必然是 0，而"每个接口都收到激励"这句话就不成立。
+    #: 报告里的话术必须据此切换，否则会出现"verifies 说都驱动了 / checks=0"
+    #: 的自相矛盾（实测过：只有 partial_handshake 的 DUT 就是这样）。
+    driven_iface_count: int = 0
 
 
 def plan_harness(
@@ -997,6 +1002,23 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     if _tail_endmodule is not None:
         L.append(_tail_endmodule)
     src = "\n".join(L) + "\n"
+    # **注意顺序**：`plan.warnings` 里后续还会追加内容（下面的"没有任何驱动"），
+    # 所以 `extend` 必须在**所有** append 之后。第一版把 extend 写在前面，
+    # 新追加的告警静默丢失 —— 而这条告警恰恰是用来解释 `checks=0` 的。
+    plan.driven_iface_count = len(_emitted_tasks)
+    # 一个驱动都没有时，**必须显式说出来**。否则 `checks=0` 会被读成
+    # "工具漏计数"或"DUT 有问题"，而真相是"这个 DUT 的接口全都握不了手
+    # （只有 partial_handshake）或没有可识别的驱动"。
+    # 这类 DUT 在真实分段里并不罕见：切出来的边界可能只暴露单向 valid。
+    if not _emitted_tasks and plan.interfaces:
+        plan.warnings.append(
+            f"NO interface driver was generated: none of the "
+            f"{len(plan.interfaces)} modelled interface(s) is drivable "
+            f"({[str(i.get('iface_id')) + ':' + str(i.get('kind')) for i in plan.interfaces]}). "
+            f"The harness will elaborate and run, but it drives NOTHING - "
+            f"checks=0 is expected here and does NOT indicate a tool bug. "
+            f"Provide the missing handshake side (valid+ready) or drive the DUT "
+            f"from a cocotb layer instead.")
     notes.extend(plan.warnings)
     return src, notes
 
@@ -1744,6 +1766,7 @@ def tool_emit_harness(
                 "Requires the `cocotb` package at RUN time only - generation "
                 "itself has no cocotb dependency.")
 
+    _driven_iface_count = int(plan.driven_iface_count)
     diags = []
     for w in notes:
         diags.append({"severity": "WARNING", "code": "W120", "path": mname,
@@ -1771,11 +1794,26 @@ def tool_emit_harness(
             "stubbed_modules": stubbed_modules,
             "vhdl_deps": vhdl_deps,
             "param_overrides": plan.param_overrides,
+            # **本次到底驱动了几个接口**。0 表示"一个都没驱动"，此时
+            # `checks` 必然为 0 —— 让调用方分得清"漏计"与"确实没驱动"。
+            "driven_iface_count": int(plan.driven_iface_count),
             # 报告必须如实说明边界，否则 PASS 会被误读成功能正确
             "verifies": [
                 "every DUT port is connected (zero dangling)",
                 "all clock domains toggle (never tied off)",
-                "each bus/generic interface receives structural stimulus",
+                # **不能无条件声称"每个接口都收到激励"**。当没有接口被驱动
+                # （只有 partial_handshake、或全部 drive=None）时，这句话与
+                # `checks=0` 直接矛盾 —— 实测一个只含 partial_handshake 的 DUT
+                # 跑出 `HARNESS_DONE checks=0 errs=0`，而 verifies 仍宣称
+                # "each ... interface receives structural stimulus"。
+                #
+                # 报告自相矛盾比少写一句更糟：调用方会挑其中一句相信。所以按
+                # 实际情况给出**条件化**的表述。
+                ("each bus/generic interface receives structural stimulus"
+                 if _driven_iface_count else
+                 "NOTHING was driven: no interface had a usable driver "
+                 "(all partial/unsupported), so checks=0 and no stimulus "
+                 "reached the DUT"),
                 "no multi-driver conflict (DUT outputs are read, not driven)",
                 "every successful transfer is recorded as a HARNESS_TXN JSON "
                 "line (parse with parse_harness_transactions, compare with "

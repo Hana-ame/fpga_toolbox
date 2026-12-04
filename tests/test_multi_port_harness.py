@@ -385,6 +385,81 @@ def test_every_driven_interface_leaves_a_check_count() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 7c. checks=0 的两义必须可区分（漏计 vs 确实没驱动）
+# ---------------------------------------------------------------------------
+def test_undrivable_dut_reports_zero_drivers_explicitly() -> None:
+    """一个接口都没驱动时，报告必须显式说明，`checks=0` 才不会被误读。
+
+    ## 208 的修复引入了新的阅读负担
+
+    changelog 208 修好了 `checks` 漏计之后，`checks=0` 变成**两义**：
+
+    1. 又漏计了（回归）；
+    2. 这个 DUT **本来就没有可驱动接口**。
+
+    实测场景：封面上只暴露单向 `valid`（或只有 `ready`）的 DUT —— 分类器给出
+    `partial_handshake`，`_drive_block` 对它返回空（握不了手不能装作能驱动）。
+    这种 DUT 在真实分段里并不罕见（切面边界只留了单向握手）。
+
+    修前两个问题叠加：
+    * `verifies` 无条件写着 "each bus/generic interface receives structural
+      stimulus"，与 `checks=0` **自相矛盾** —— 报告自相矛盾比少写一句更糟，
+      调用方会挑其中一句相信；
+    * 没有任何字段能区分上面两种 `checks=0`。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        # 只有单向 valid/ready：无法握手
+        f = tdp / "half.sv"
+        f.write_text(
+            "module half (input logic clk, input logic rst_n,\n"
+            "             input logic vld, output logic [7:0] dout);\n"
+            "  assign dout = 8'd0;\n"
+            "endmodule\n", encoding="utf-8")
+        r = call_tool("emit_harness",
+                      {"rtl_file": str(f), "out_dir": str(tdp / "out"),
+                       "include_deps": False})
+        assert r["ok"], r.get("error")
+        d = r["data"]
+
+        # 1) 显式字段：本次驱动了 0 个接口
+        assert d.get("driven_iface_count") == 0, (
+            f"driven_iface_count must expose 'nothing driven': "
+            f"{d.get('driven_iface_count')}")
+
+        # 2) verifies 不得再声称"每个接口都收到激励"
+        joined = " ".join(d.get("verifies") or [])
+        assert "receives structural stimulus" not in joined, (
+            f"verifies contradicts checks=0 (nothing was driven): {d.get('verifies')}")
+        assert "NOTHING was driven" in joined, (
+            f"verifies must state explicitly that nothing was driven: "
+            f"{d.get('verifies')}")
+
+        # 3) 必须有一条告警解释这件事（否则 checks=0 看起来像工具 bug）
+        msgs = " ".join(x.get("message", "") for x in (r.get("diagnostics") or []))
+        assert "NO interface driver" in msgs, (
+            f"a zero-driver harness must say so explicitly: {msgs[:300]}")
+
+        # 4) 相反：有可驱动接口的 DUT 不得出现上面任何一条
+        f2 = tdp / "full.sv"
+        f2.write_text(
+            "module full (input logic clk, input logic rst_n,\n"
+            "             input logic vld, output logic rdy,\n"
+            "             input logic [7:0] din, output logic [7:0] dout);\n"
+            "  assign rdy = 1'b1; assign dout = din;\n"
+            "endmodule\n", encoding="utf-8")
+        r2 = call_tool("emit_harness",
+                       {"rtl_file": str(f2), "out_dir": str(tdp / "out2"),
+                        "include_deps": False})
+        assert r2["ok"], r2.get("error")
+        d2 = r2["data"]
+        assert (d2.get("driven_iface_count") or 0) >= 1, d2.get("driven_iface_count")
+        assert "NOTHING was driven" not in " ".join(d2.get("verifies") or [])
+        assert "NO interface driver" not in " ".join(
+            x.get("message", "") for x in (r2.get("diagnostics") or []))
+
+
+# ---------------------------------------------------------------------------
 # 8. W120 必须真的会触发（诊断码可达性）
 # ---------------------------------------------------------------------------
 def test_w120_fires_for_unmodeled_ports() -> None:
@@ -895,6 +970,8 @@ def main() -> int:
     test_unmodeled_ports_are_reported()
     print("== test_generated_harness_compiles_and_runs ==")
     test_generated_harness_compiles_and_runs()
+    print("== test_undrivable_dut_reports_zero_drivers_explicitly ==")
+    test_undrivable_dut_reports_zero_drivers_explicitly()
     print("== test_every_driven_interface_leaves_a_check_count ==")
     test_every_driven_interface_leaves_a_check_count()
     print("== test_w120_fires_for_unmodeled_ports ==")
