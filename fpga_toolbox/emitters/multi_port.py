@@ -756,6 +756,13 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     L.append("  // ---- interface drivers ----")
     L.append("  int errs = 0;")
     L.append("  int checks = 0;")
+    # **`checks` 只数"真的观测到确定值"的次数，`unverified` 数"跑了但结果
+    # 是 X/Z"的次数。** 两者必须分开：合成一个数会让全 X 的运行看起来与
+    # 全确定值的运行一样绿（实测 `out_valid=1 data=xxxxxxxx` 曾计成 check）。
+    #
+    # 报告口径：`checks=0 && unverified>0` 表示"激励跑了，但没有任何一个
+    # 观测点是确定值" —— 这既不是通过也不是闲着，必须让调用方看见。
+    L.append("  int unverified = 0;")
     # 若同一协议已有 SV interface 版本，跳过标准总线版本：否则两个接口都
     # 用 `{protocol}_{group}` 拼 task 名，生成两个同名 task -> 编译报
     #   'drive_apb_apb' has already been declared in this scope
@@ -838,13 +845,15 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     L.append("")
     L.append("    harness_run();")
     L.append("")
+    L.append("    if (checks == 0 && unverified > 0) begin")
+    L.append(f'      $display("HARNESS_UNVERIFIED module={mod} checks=%0d unverified=%0d errs=%0d", checks, unverified, errs);')
+    L.append("      $fatal(1);")
+    L.append("    end")
     L.append("    if (errs == 0) begin")
-    L.append(f'      $display("HARNESS_DONE module={mod} checks=%0d errs=%0d", '
-             f'checks, errs);')
+    L.append(f'      $display("HARNESS_DONE module={mod} checks=%0d unverified=%0d errs=%0d", checks, unverified, errs);')
     L.append("      $finish;")
     L.append("    end else begin")
-    L.append(f'      $display("HARNESS_FAIL module={mod} checks=%0d errs=%0d", '
-             f'checks, errs);')
+    L.append(f'      $display("HARNESS_FAIL module={mod} checks=%0d unverified=%0d errs=%0d", checks, unverified, errs);')
     L.append("      $fatal(1);")
     L.append("    end")
     L.append("  end")
@@ -1316,6 +1325,27 @@ def _generic_drive_block(kind: str, group: str, safe: str,
             if clk and r_:
                 lines.append(f"    wait (h_{r_} === 1'b1) @(posedge {clk});")
                 lines.append(f"    repeat (2) @(posedge {clk});")
+            elif clk:
+                # **没有 ready（单向流）时必须自己给节拍**。
+                #
+                # 实测缺陷：`valid` 拉高与拉低之间没有等待任何时钟沿，于是
+                # 同一个时间步里就完成了置位-清零 —— 在零延迟仿真语义下
+                # `valid` 的**有效宽度为 0**，DUT 侧（以及并发的 sink 驱动）
+                # 永远看不到它：
+                #
+                #     h_req_vld <= 1'b1;
+                #     h_req_vld <= 1'b0;      <- 中间没有 @(posedge clk)
+                #
+                # 症状是 sink 侧报 `HARNESS_STREAM_VALID resp_vld=x`（采样时
+                # DUT 输出还没被驱动过），看起来像 DUT 坏了，实际是激励没有
+                # 被时钟采到。
+                #
+                # 单向流没有 ready 可等，正确的做法是**保持 valid 若干拍**
+                # （固定吞吐），让对端至少能在一个时钟沿看到它。
+                lines.append(f"    repeat (2) @(posedge {clk});")
+                if d:
+                    lines.append(f"    h_{d} <= h_{d} + 1'b1;")
+                lines.append(f"    repeat (2) @(posedge {clk});")
             if v:
                 lines.append(f"    h_{v} <= 1'b0;")
         else:
@@ -1328,20 +1358,70 @@ def _generic_drive_block(kind: str, group: str, safe: str,
             # 那时 h_valid 还是 X，`!X` 为真、循环可能立刻退出并打印 X。
             # 等一个时钟沿让所有驱动完成首轮赋值，再开始采样。
             if clk:
-                lines.append(f"    @(posedge {clk});")
+                # **预热两拍而不是一拍**。实测：只等一拍时 DUT 的寄存器输出
+                # 仍是 `x`（复位释放后 DUT 还没跑过完整的时钟沿），而下面的
+                # `!h_valid` 对 `x` 求值为真 —— 循环**立刻退出**，于是打印
+                # `vld=x`、什么都没观测到。
+                #
+                # 两拍的理由：第一拍让所有并发驱动完成首轮赋值，第二拍让 DUT
+                # 的时序逻辑离开 `x` 状态。单向流场景下这尤其关键（源侧没有
+                # ready 可等，只能靠拍数推进）。
+                lines.append(f"    repeat (2) @(posedge {clk});")
             if clk and v:
-                lines.append(f"    for (int i = 0; i < 64 && !h_{v}; i++)")
+                lines.append(f"    for (int i = 0; i < 64 && (h_{v} !== 1'b1); i++)")
                 lines.append(f"      @(posedge {clk});")
                 # 注意三元表达式要在**拼接完成之后**选，否则 else 分支拿到
                 # 的是一个缺分号的串（实测生成 `... h_out_data)` 然后
                 # `syntax error / Malformed statement`）。
                 if d:
+                    # **不要先无条件打印一行 VALID**。旧代码在这里先打
+                    # `HARNESS_STREAM_VALID resp_vld=1 data=xxxxxxxx`，然后
+                    # 才判断这是不是 X —— 两个 log 行自相矛盾（上一行说
+                    # VALID、下一行说 UNINIT），读日志的人会先看到那句
+                    # "VALID"。三态分支各自打印**自己那一种**结论。
+                    # **三态报告，不能只有"通过/没通过"两态。**
+                    #
+                    #   1. `valid=0`  → 没有事务发生。此时 data 是什么都
+                    #      无所谓（DUT 没有承诺它的值），**既不算 check
+                    #      也不算 unverified** —— 把这算成"未验证"会让
+                    #      一个正常的空闲接口永远挂着一个黄色告警。
+                    #   2. `valid=1` 且 data 全 X → 事务发生了但数据没被
+                    #      驱动。这才是 `unverified++`（真问题）。
+                    #   3. `valid=1` 且 data 确定 → `checks++`（真验证）。
+                    #
+                    # 旧实现对 **2 和 3 都** `checks++`，于是
+                    # `out_valid=1 data=xxxxxxxx` 报成 `checks=4 errs=0`
+                    # —— 什么都没验证到却被报告成通过，比不检查更糟。
+                    #
+                    # X 判据用 XOR 归约（`^h_data`）：任一比特为 X/Z 即
+                    # 结果为 X。不用 `!==` 逐位比较，因为位宽不定。
+                    lines.append(f'    if (h_{v} !== 1\'b1)')
+                    lines.append(f'      $display("HARNESS_STREAM_IDLE {v}=%0b", h_{v});')
+                    lines.append(f'    else if ((^h_{d}) === 1\'bx) begin')
+                    lines.append(f'      $display("HARNESS_STREAM_UNINIT {v}=%0b data=%0h", h_{v}, h_{d});')
+                    lines.append("      unverified++;")
+                    lines.append("    end")
+                    lines.append("    else begin")
                     lines.append(
-                        f'    $display("HARNESS_STREAM_VALID {v}=%0b data=%0h", '
+                        f'      $display("HARNESS_STREAM_VALID {v}=%0b data=%0h", '
                         f"h_{v}, h_{d});")
+                    lines.append("      checks++;")
+                    lines.append("    end")
                 else:
+                    # 无 data 的流同样三态：valid 不是 1（含 0 和 X）就是
+                    # "本次没有事务"，不能印成 VALID。旧代码无条件印
+                    # `HARNESS_STREAM_VALID pcpi_valid=0` —— 一行自称
+                    # VALID 的日志里写着 0，自相矛盾。
+                    lines.append(f"    if (h_{v} === 1'b1) begin")
                     lines.append(
-                        f'    $display("HARNESS_STREAM_VALID {v}=%0b", h_{v});')
+                        f'      $display("HARNESS_STREAM_VALID {v}=%0b", h_{v});')
+                    lines.append("      checks++;")
+                    lines.append("    end")
+                    lines.append("    else")
+                    lines.append(
+                        f'      $display("HARNESS_STREAM_IDLE {v}=%0b", h_{v});')
+                lines.append("  endtask")
+                return lines
         lines.append("    checks++;")
     elif kind == "mem_port":
         # 只驱动 DUT 的 input；output 只能读。
@@ -1368,6 +1448,24 @@ def _generic_drive_block(kind: str, group: str, safe: str,
             lines.append(f"    repeat (2) @(posedge {clk});")
         if en:
             lines.append(f"    h_{en} <= 1'b0;")
+        # **读完必须再等一拍再打印**。`h_en <= 1'b0` 只是把赋值排进 NBA
+        # 区域，同一时间步内 `rd_q` 还没更新 —— 此刻打印会把**上一拍之前**
+        # 的 `x` 当成"读到的数据"报出去。
+        #
+        # 注意这里**不伪造数据**：如果等了一拍仍是 `x`（例如 DUT 的存储体
+        # 从未初始化，或地址本来就无数据），如实打印 `x` 是正确行为 —— 那
+        # 正是使用者需要知道的"读到了未初始化存储"。把 `x` 改写成 0 会让
+        # 一个真实的 check 变得永远通过，那才是假通过。
+        if rd and clk:
+            lines.append(f"    repeat (2) @(posedge {clk});")
+            lines.append(f"    if ((^h_{rd}) === 1'bx)")
+            lines.append(f'      $display("HARNESS_MEM_READ_UNINIT rdata=%0h", h_{rd});')
+            lines.append("    else")
+            lines.append(f'      $display("HARNESS_MEM_READ rdata=%0h", h_{rd});')
+            lines.append(f"    if ((^h_{rd}) !== 1'bx) checks++;")
+            lines.append("    else unverified++;")
+            lines.append("  endtask")
+            return lines
         if rd:
             lines.append(f"    $display(\"HARNESS_MEM_READ rdata=%0h\", h_{rd});")
         lines.append("    checks++;")
@@ -1379,6 +1477,27 @@ def _generic_drive_block(kind: str, group: str, safe: str,
         busy = rm.get("busy")
         lines.append("    // control/status: pulse start for one cycle, then wait")
         lines.append("    // for done (bounded wait - a missing done must not hang).")
+        # **非动作类的 DUT input（配置字/边带）也必须驱动**。这条在 cocotb 层
+        # （changelog 232 的 `_held_members`）已经修过，但 SV 层漏了同一逻辑 ——
+        # 实测反例：`ctrl_status` 的 role_map 是
+        #
+        #     {start: start, done: done, cfg: cfg_mode}
+        #
+        # `cfg_mode` 既不是动作也不是状态，只驱 `start` 时它悬空成 `x`，于是
+        # `assign out_valid = cfg_en && (cfg_mode != 0)` 恒为 `x` —— 症状出现
+        # 在**别的接口**（handshake:out 打印 `out_valid=x`），根因在这里。
+        #
+        # 一般原则（与 cocotb 层同一句）：**被建模接口的每一个 DUT input 都
+        # 必须被驱动**。协议角色表只决定"按哪种节拍驱动"，不决定"要不要驱动"。
+        _held = [str(pn) for pn in rm.values()
+                 if pn and pn not in (st, done, busy)
+                 and _dir_of(plan, str(pn)) == "input"]
+        if _held:
+            lines.append("    // non-action DUT inputs carried by this interface")
+            lines.append("    // (configuration/sideband): drive and HOLD - leaving")
+            lines.append("    // them at `x` poisons outputs on OTHER interfaces.")
+            for _hp in _held:
+                lines.append(f"    h_{_hp} <= 1'b1;")
         if st:
             lines.append(f"    h_{st} <= 1'b1;")
             if clk:
@@ -1386,14 +1505,50 @@ def _generic_drive_block(kind: str, group: str, safe: str,
             lines.append(f"    h_{st} <= 1'b0;")
         obs = done or busy
         if clk and obs:
-            lines.append(f"    for (int i = 0; i < 64 && !h_{obs}; i++)")
+            lines.append(f"    for (int i = 0; i < 64 && (h_{obs} !== 1'b1); i++)")
             lines.append(f"      @(posedge {clk});")
             lines.append(f"    $display(\"HARNESS_CTRL_DONE {obs}=%0b\", h_{obs});")
-        lines.append("    checks++;")
+            # 同 stream sink：`done=x` 不是"done 完成了"，不计入 checks。
+            lines.append(f"    if (h_{obs} === 1'b1) checks++;")
+            lines.append("    else begin")
+            lines.append(f'      $display("HARNESS_CTRL_UNRESOLVED {obs}=%0b", h_{obs});')
+            lines.append("      unverified++;")
+            lines.append("    end")
+        else:
+            lines.append("    // no status output to observe")
+            lines.append("    checks++;")
     elif kind == "cfg":
-        lines.append("    // configuration: nothing to drive structurally")
-        lines.append("    // (values parameterize the datapath; supply them from")
-        lines.append("    // your golden model's assumptions).")
+        # **配置口必须真的驱动**，不能只写一句注释。
+        #
+        # 旧实现认为"配置字只影响参数、结构激励无需触碰"。实测反例：
+        #
+        #     assign done      = cfg_en;
+        #     assign out_valid = cfg_en && (cfg_mode != 0);
+        #
+        # `cfg_en` 不驱动就是 `x`，而 `x` 会顺着组合逻辑污染所有依赖配置的
+        # 输出 —— 于是**其它接口**报 `done=x` / `out_valid=x`，症状指向那些
+        # 接口，根因在这条被"注释处理"掉的配置口上。（changelog 232 在
+        # cocotb 层修过同一形态；这里是 SV 层。）
+        #
+        # 驱动策略：所有 cfg 输入拉常量 1，并**保持**（配置在数据面运行期间
+        # 必须持续有效，清掉会让下游看到"未使能"）。不去猜具体配置值 ——
+        # 那属于 golden model 的职责，工具只保证"不是 x"。
+        _cfg_ports = [str(pn) for pn in rm.values()
+                      if pn and _dir_of(plan, str(pn)) == "input"]
+        if _cfg_ports:
+            lines.append("    // configuration: drive all cfg inputs to 1 and HOLD.")
+            lines.append("    // Not cosmetic: an undriven cfg_* reads as `x` and")
+            lines.append("    // poisons every output that depends on it, making")
+            lines.append("    // OTHER interfaces look broken.")
+            for _cp in _cfg_ports:
+                lines.append(f"    h_{_cp} <= 1'b1;")
+            if clk:
+                lines.append(f"    repeat (2) @(posedge {clk});")
+            lines.append("    checks++;")
+        else:
+            lines.append("    // configuration: no DUT-side input resolved")
+            lines.append("    // (values parameterize the datapath; supply them")
+            lines.append("    // from your golden model's assumptions).")
     else:
         lines.append("    // (no structural driver for this interface kind)")
     lines.append("  endtask")

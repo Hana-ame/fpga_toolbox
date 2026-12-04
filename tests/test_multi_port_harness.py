@@ -369,10 +369,14 @@ def test_every_driven_interface_leaves_a_check_count() -> None:
         sim = subprocess.run(["bash", str(d["artifacts"]["sim_script"])],
                              capture_output=True, text=True, timeout=600)
         assert sim.returncode == 0, sim.stdout + sim.stderr
-        m = re.search(r"HARNESS_DONE module=\S+ checks=(\d+) errs=(\d+)",
+        # `unverified` 是新增字段，正则必须容忍它出现在 checks/errs 之间：
+        # 只认 `checks=N errs=M` 会让一个新字段把**旧断言全打红**，然后
+        # 有人会去改断言而不是改字段语义。（changelog 233 现场。）
+        m = re.search(r"HARNESS_DONE module=\S+ checks=(\d+)(?: unverified=(\d+))? errs=(\d+)",
                       sim.stdout)
         assert m, sim.stdout
-        checks, errs = int(m.group(1)), int(m.group(2))
+        checks = int(m.group(1))
+        errs = int(m.group(3))
         assert errs == 0, sim.stdout
         n_if = len([i for i in (d.get("interfaces") or [])
                     if i.get("kind") in ("standard", "generic", "sv_interface")
@@ -382,6 +386,76 @@ def test_every_driven_interface_leaves_a_check_count() -> None:
             f"checks={checks} 说明没有任何驱动留下痕迹（存活证据缺失）:"
             f"\n{sim.stdout[-1500:]}")
         assert n_if >= 2, f"fixture should model >=2 interfaces, got {n_if}"
+
+
+
+# ---------------------------------------------------------------------------
+# 7b-bis. 全 X 观测不得计成"通过"的 check
+# ---------------------------------------------------------------------------
+def test_x_observation_is_not_counted_as_a_passing_check() -> None:
+    """全 X 的观测不得计入 `checks`，否则"什么都没验证到"会被报成通过。
+
+    ## 为什么要构造一个"只有 X"的 DUT
+
+    如果 fixture 里还有别的接口能产出确定值，`checks` 就从 0 变成正数，
+    而"X 观测被计成 check"只会让 `checks` **偏大** —— 任何 `checks >= 1`
+    的断言都照样通过。这样的测试抓不住缺陷（实测：注入"X 也算 check"后
+    teal 依旧全绿，比没有测试更糟）。
+
+    所以 fixture 必须**只有一个接口、且它的输出必然是 X**：
+
+        logic [7:0] mem [0:3];              // 未初始化的存储体
+        always_ff @(posedge clk) q <= mem[0];  // 复位后立刻读成 X
+
+    此时正确的实现给出 `checks=0 unverified=1`，并且因为
+    `checks == 0 && unverified > 0` 触发 `HARNESS_UNVERIFIED` + `$fatal(1)`
+    → 进程退出码非 0。若把 X 也 `checks++`，则 `checks=1`、`errs=0`，
+    退出码变 0 —— 测试立刻变红。
+    """
+    if not _has_sim():
+        print("  (skipped: iverilog/vvp not found)")
+        return
+    rtl_src = """module xonly (
+  input  logic       clk,
+  input  logic       rst_n,
+  output logic       out_valid,
+  output logic [7:0] out_data
+);
+  logic [7:0] mem [0:3];
+  logic [7:0] q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) q <= mem[0];   // 未初始化 -> X（这正是要观测的）
+    else        q <= mem[0];
+  end
+  assign out_valid = 1'b1;
+  assign out_data  = q;
+endmodule
+"""
+    with tempfile.TemporaryDirectory() as td:
+        rtl = Path(td) / "xonly.sv"
+        rtl.write_text(rtl_src)
+        d = call_tool("emit_harness", {"rtl_file": str(rtl),
+                                       "out_dir": str(Path(td) / "out"),
+                                       "include_deps": False})["data"]
+        sim = subprocess.run(["bash", str(d["artifacts"]["sim_script"])],
+                             capture_output=True, text=True, timeout=600)
+        out = sim.stdout
+        # 1. 必须识别出这是"未验证"而不是"通过"
+        assert "HARNESS_STREAM_UNINIT" in out, (
+            f"全 X 的 stream 观测没有被标成 UNINIT（可能被当成确定值）:\n{out}")
+        assert "HARNESS_UNVERIFIED" in out, (
+            f"checks=0 且全是 X 时必须报 HARNESS_UNVERIFIED，不能报 DONE:\n{out}")
+        assert "HARNESS_DONE" not in out, (
+            f"全 X 的运行被报告成完成/通过，这是假通过:\n{out}")
+        # 2. 退出码必须非 0（$fatal），否则 CI 不会红
+        assert sim.returncode != 0, (
+            f"全 X 运行必须失败退出（$fatal），实际 returncode={sim.returncode}:\n{out}")
+        # 3. 字段自洽：checks=0 且 unverified>=1
+        m = re.search(r"HARNESS_UNVERIFIED module=\S+ checks=(\d+) unverified=(\d+)", out)
+        assert m, out
+        assert int(m.group(1)) == 0, (
+            f"全 X 观测不得计入 checks（应保持 0）:\n{out}")
+        assert int(m.group(2)) >= 1, out
 
 
 # ---------------------------------------------------------------------------
@@ -1049,6 +1123,7 @@ def main() -> int:
     test_undrivable_dut_reports_zero_drivers_explicitly()
     print("== test_every_driven_interface_leaves_a_check_count ==")
     test_every_driven_interface_leaves_a_check_count()
+    test_x_observation_is_not_counted_as_a_passing_check()
     print("== test_w120_fires_for_unmodeled_ports ==")
     test_w120_fires_for_unmodeled_ports()
     print("== test_sv_interface_port_is_instantiated_and_driven ==")
