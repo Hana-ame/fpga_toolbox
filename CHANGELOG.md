@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **210** · [空索引静默成功：路径指错要两步之后才暴露](changelog/210-empty-index-silent-success.md)
 - **209** · [Scoreboard 的退化 keys：一个字段都不比，却回 `ok=True`](changelog/209-scoreboard-degenerate-keys.md)
 - **208** · [`checks` 计数漏计：报告的"存活证据"本身不可靠](changelog/208-checks-counter-liveness-evidence.md)
 - **207** · [代码自查（续）：shell 注入 + verilator `-I` 语法 + `lstrip` 改名](changelog/207-code-review-shell-injection-and-backend-flags.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **201** · [cocotb 通用 BFM 补齐：cfg 接口未被驱动 + `done` 被误当流控](changelog/201-cocotb-generic-bfm-coverage.md)
 - **200** · [`emit_harness --cocotb`：Python 协同激励层（审计四.P0 的最后一环）](changelog/200-cocotb-python-harness-layer.md)
 - **199** · [`emit_harness` 的 `phases` 语义校验](changelog/199-phases-semantic-validation.md)
-- **198** · [切面回放的两个修复：`fscanf` 换行转义 + `module` 字段被覆盖成空](changelog/198-replay-boundary-and-module-field.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

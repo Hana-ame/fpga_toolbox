@@ -1206,7 +1206,7 @@ python3 -m fpga_toolbox audit_harness
 | `E082` | `aggregate_seed_medians`：`runs` 为空列表。对 0 个 run 求种子中位数不构成结论，返回 ok=False（避免把「没有运行数据」当成「聚合成功」） |
 | `E060` | `parse_vivado_qor` | 时序门禁失败：`min_fmax_ghz` 给定但 Fmax 低于下限，或无 clock period 无法推导 Fmax；fail-closed |
 | `E061` | `parse_vivado_qor` | 时序门禁失败：`require_timing_clean=true` 但 WNS<0 或有 failing endpoints；fail-closed |
-| `W101` | `copy_sandbox` | 被 include 的文件未进沙箱 |
+| `W101` | `copy_sandbox` / `index_repo` | `copy_sandbox`：被 include 的文件未进沙箱。`index_repo`：索引结果为空 —— 一个 RTL 文件都没找到（极可能 `project_root` 指错），或扫到 RTL 却解析出 0 个模块（纯宏/注释/加密 IP，或模块全在 `ifdef 里需要 `-D`）。旧行为这两种都返回 `ok=True` + 零诊断，调用方会把「路径指错」当成「仓库确实没模块」，错误在两步之后才以 `Module 'x' not found. Available: []` 暴露 |
 | `W102` | `index_repo` | 例化了仓库内无定义的模块 |
 
 ### `eda_campaign` 专用（Synopsys 论文复跑）

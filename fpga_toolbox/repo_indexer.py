@@ -610,6 +610,38 @@ def tool_index_repo(
     for _cw in _ctx_warnings:
         diags.append({"severity": "WARNING", "code": "W101", "path": str(filelist or project_root), "message": _cw})
 
+    # ---- 空索引必须可见（不能"看起来成功"）----
+    # 目录存在、但不是 RTL 工程（例如把 `src/` 写成了 `src/hdl/`、或指到了
+    # 一个只有脚本的目录）时，旧行为返回 `ok=True` + `modules={}` + **零诊断**。
+    # 调用方（尤其 LLM）看到 ok 就会继续往下走，把"路径指错"当成"这个仓库
+    # 确实没有模块"，随后 resolve_deps 报 "Module 'x' not found. Available: []"
+    # —— 错误暴露在**两步之后**，且指向的是模块名而不是路径。
+    #
+    # 分两种情形给不同提示，因为排查方向完全不同：
+    #   * 一个 RTL 文件都没找到 -> 极可能是路径指错；
+    #   * 找到 RTL 却解析出 0 个模块 -> 文件可能是纯宏/注释/加密 IP，
+    #     或全部被 `ifdef 挡掉（缺 -D）。
+    if not rtl_files:
+        diags.append({
+            "severity": "WARNING", "code": "W101",
+            "path": str(root.resolve()),
+            "message": (
+                f"No RTL/SystemVerilog files found under {root}. The index is "
+                f"empty, so every later lookup (resolve_deps / extract_interfaces) "
+                f"will fail with 'module not found'. Check that project_root points "
+                f"at the actual HDL root."),
+        })
+    elif not modules and not vhdl_entities:
+        diags.append({
+            "severity": "WARNING", "code": "W101",
+            "path": str(root.resolve()),
+            "message": (
+                f"{len(rtl_files)} RTL file(s) were scanned but 0 modules were "
+                f"parsed. Typical causes: the files contain only macros/comments, "
+                f"the modules are inside `ifdef blocks that need -D defines "
+                f"(pass a filelist or defines), or they are encrypted/vendor IP."),
+        })
+
     _result_data: Dict[str, Any] = {
         "project_root": str(root.resolve()),
         "total_rtl_files": len(rtl_files),

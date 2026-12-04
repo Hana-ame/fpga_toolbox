@@ -452,6 +452,59 @@ def test_unknown_instantiations_reported(tmp: Path) -> None:
           str([d.get("message") for d in w102b]))
 
 
+def test_empty_index_is_reported_not_silent(tmp: Path) -> None:
+    """`index_repo` 扫到 0 个模块时必须给出诊断，不能静默 ok。
+
+    ## 为什么这算缺陷而不算"空目录本来就该成功"
+
+    目录存在但不是 RTL 工程（把 `src/` 写成 `src/hdl/`、指到只有脚本的目录）
+    时，旧行为是 `ok=True` + `modules={}` + **零诊断**。调用方看到 ok 就继续
+    往下走，把"路径指错"当成"这个仓库确实没有模块"；错误在**两步之后**才
+    暴露，而且是 resolve_deps 的 `Module 'x' not found. Available: []` ——
+    指向模块名，不指向路径。
+
+    两种情形给不同提示（排查方向不同）：
+      * 一个 RTL 都没找到 -> 极可能 project_root 指错；
+      * 找到 RTL 但 0 模块 -> 纯宏/注释/加密 IP，或全被 `ifdef 挡掉（缺 -D）。
+    """
+    # 情形 1：空目录
+    empty = tmp / "empty_proj"
+    empty.mkdir(parents=True, exist_ok=True)
+    r = call_tool("index_repo", {"project_root": str(empty), "use_cache": False})
+    check("empty project still ok", r["ok"] is True, str(r.get("error"))[:120])
+    msgs = " ".join((d.get("message") or "") for d in (r.get("diagnostics") or []))
+    check("empty project warns",
+          "No RTL/SystemVerilog files found" in msgs, msgs[:200])
+    check("empty project points at project_root",
+          "project_root" in msgs, msgs[:200])
+
+    # 情形 2：有 RTL 但没有 module
+    only_macro = tmp / "macro_only"
+    (only_macro / "rtl").mkdir(parents=True, exist_ok=True)
+    (only_macro / "rtl" / "defs.sv").write_text(
+        "// no module here, just macros\n`define A 1\n", encoding="utf-8")
+    r2 = call_tool("index_repo",
+                   {"project_root": str(only_macro), "use_cache": False})
+    check("macro-only ok", r2["ok"] is True, str(r2.get("error"))[:120])
+    msgs2 = " ".join((d.get("message") or "") for d in (r2.get("diagnostics") or []))
+    check("macro-only warns", "0 modules were parsed" in msgs2, msgs2[:200])
+    check("macro-only mentions ifdef defines",
+          "ifdef" in msgs2 or "-D" in msgs2, msgs2[:200])
+
+    # 情形 3：正常工程**不得**出现这两条告警（防误报）
+    good = tmp / "good_proj"
+    (good / "rtl").mkdir(parents=True, exist_ok=True)
+    (good / "rtl" / "m.sv").write_text(
+        "module m(input logic clk, output logic q); assign q = clk; endmodule\n",
+        encoding="utf-8")
+    r3 = call_tool("index_repo", {"project_root": str(good), "use_cache": False})
+    check("good project ok", r3["ok"] is True, str(r3.get("error"))[:120])
+    msgs3 = " ".join((d.get("message") or "") for d in (r3.get("diagnostics") or []))
+    check("good project has no empty-index warning",
+          "No RTL/SystemVerilog files found" not in msgs3
+          and "0 modules were parsed" not in msgs3, msgs3[:200])
+
+
 def test_subprocess_encoding_robust(tmp: Path) -> None:
     """外部工具输出含非法 UTF-8 时，解析器不得因解码失败整段崩掉。
 
@@ -2125,6 +2178,7 @@ def main() -> int:
         test_axi4_lite_draft_to_testbench_end_to_end(tmp)
         test_sandbox_symlink_escape(tmp)
         test_unknown_instantiations_reported(tmp)
+        test_empty_index_is_reported_not_silent(tmp)
         test_subprocess_encoding_robust(tmp)
         test_normalizer(tmp)
         test_full_chain(tmp)
