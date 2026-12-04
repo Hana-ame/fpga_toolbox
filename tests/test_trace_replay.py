@@ -472,6 +472,63 @@ def test_shared_ids_across_scopes_do_not_clobber() -> None:
             f"full capture lost the sibling's clk (same id, two declarations): {both}")
 
 
+def test_w117_fires_when_no_output_signals_match() -> None:
+    """W117：没有任何 OUTPUT 信号匹配时必须告警（否则回放**只驱动不比对**）。
+
+    ## 与"无输入"对称，但此前只告警了前者
+
+    回放的价值 = 把录到的激励灌进去 **+ 比对 DUT 输出是否一致**。没有输出就
+    没有比对 —— 生成的 driver 只驱动、不检查，跑完 `errs=0` 也不能说明任何
+    数据变换正确性。
+
+    实测（修前）：`outputs=[]` 时驱动文件里连一个输出信号都不出现，而整次
+    调用 `ok=True` 且**零诊断**。这是一种"看起来成功的回放"。
+
+    本工具的口径一直是让调用方分得清"验证了什么/没验证什么"（`verifies` /
+    `does_not_verify`），所以无输出必须和"无输入"一样报警。
+    """
+    print("coverage: W117 无输出信号时告警")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        vcd = root / "io.vcd"
+        vcd.write_text(
+            "$scope module tb $end\n"
+            "$var wire 1 ! pclk $end\n"
+            "$var wire 8 \" din $end\n"
+            "$var wire 8 # dout $end\n"
+            "$upscope $end\n"
+            "$enddefinitions $end\n"
+            "#0\n0!\nb00000000 \"\nb00000000 #\n"
+            "#5\n1!\n#10\n0!\n#15\n1!\n",
+            encoding="utf-8")
+
+        # 只有输入、没有输出 -> 必须报 W117（trace.outputs）
+        r = call_tool("trace_replay", {
+            "waveform_path": str(vcd),
+            "inputs": ["din"], "outputs": [],
+            "clock": "pclk"})
+        assert r["ok"], r.get("error")
+        hits = [d for d in (r.get("diagnostics") or [])
+                if d["code"] == "W117" and d.get("path") == "trace.outputs"]
+        assert hits, (
+            "没有 OUTPUT 信号时必须报 W117 (trace.outputs) —— 否则回放只驱动"
+            f"不比对，跑完 errs=0 也不能说明任何正确性; got "
+            f"{[(d['code'], d.get('path')) for d in (r.get('diagnostics') or [])]}")
+        msg = hits[0]["message"].lower()
+        assert "no comparison" in msg or "no output" in msg, hits[0]["message"]
+
+        # 有输入也有输出 -> 不得出现这条告警（防误报）
+        r2 = call_tool("trace_replay", {
+            "waveform_path": str(vcd),
+            "inputs": ["din"], "outputs": ["dout"],
+            "clock": "pclk"})
+        assert r2["ok"], r2.get("error")
+        hits2 = [d for d in (r2.get("diagnostics") or [])
+                 if d["code"] == "W117" and d.get("path") == "trace.outputs"]
+        assert not hits2, (
+            f"输入输出都匹配时不该报 trace.outputs 告警: {hits2}")
+
+
 def test_trace_json_schema_validation() -> None:
     """读回时 schema / 边沿 / 值长度不符都要拒绝（防止消费坏文件）。"""
     print("coverage: trace JSON 校验")
@@ -801,6 +858,8 @@ def main() -> int:
     test_ambiguous_scope_is_rejected_not_guessed()
     print("== test_shared_ids_across_scopes_do_not_clobber ==")
     test_shared_ids_across_scopes_do_not_clobber()
+    print("== test_w117_fires_when_no_output_signals_match ==")
+    test_w117_fires_when_no_output_signals_match()
     print("== test_trace_json_schema_validation ==")
     test_trace_json_schema_validation()
     print("== test_w117_fires_when_no_input_signals_match ==")

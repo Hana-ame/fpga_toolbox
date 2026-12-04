@@ -2898,6 +2898,8 @@ def main() -> int:
     test_emit_icarus_script_pcie_params_and_path_quoting()
     test_copy_sandbox_same_dir_include_not_false_positive()
     test_suggest_mutations_skips_comments_and_strings()
+    print("== test_suggest_mutations_rejects_unknown_op_names ==")
+    test_suggest_mutations_rejects_unknown_op_names()
     test_coverage_driven_mutations_never_land_on_uncovered_lines()
     test_cdc_rtlil_helpers_zero_eda()
     test_detect_cdc_comb_before_sync_not_downgraded()
@@ -3201,6 +3203,60 @@ def test_suggest_mutations_skips_comments_and_strings() -> None:
         assert any("(line 32)" in m["desc"] for m in muts2), (
             f"the surviving mutation must be on the COVERED line; got "
             f"{[m['desc'] for m in muts2]}")
+
+
+def test_suggest_mutations_rejects_unknown_op_names() -> None:
+    """`ops` 里出现未知算子名时必须**报错**，不能静默返回 0 条变异。
+
+    ## 与 changelog 210 的 `index_repo` 空索引同一形态
+
+    `allowed = set(ops) if ops else None` 对空列表的处理是对的（空 = 不过滤，
+    与 None 等价），但传入拼错/不存在的算子名时，过滤结果为空 —— 旧行为返回
+    `ok=True` + `mutations=[]` + **零诊断**。
+
+    调用方（尤其 LLM 从文档抄了个近似名，比如把 `eq_neq` 记成 `arith`）会以为
+    "这个 RTL 没有可变异点"，而实际是参数写错了。schema 里已经写明合法算子名，
+    所以这里能提前校验，就不该把错误留到下一步让人猜。
+
+    同时要保住空列表的既有语义：`ops=[]` == `ops=None`（不过滤），不能因为
+    "列表为空"就报错。
+    """
+    import tempfile
+    from pathlib import Path as _P
+
+    rtl = (
+        "module m(input logic a,b, output logic y);\n"
+        "  assign y = (a == b) & a;\n"
+        "endmodule\n")
+    with tempfile.TemporaryDirectory() as td:
+        f = _P(td) / "m.sv"
+        f.write_text(rtl, encoding="utf-8")
+
+        # 未知算子：拒绝，并列出合法值
+        r = call_tool("suggest_mutations", {"rtl_file": str(f), "ops": ["arith"]})
+        assert r["ok"] is False, f"unknown op must be rejected, got ok: {r.get('data')}"
+        err = str(r.get("error"))
+        assert "Unknown mutation op" in err, err[:200]
+        assert "eq_neq" in err, f"error should list known ops: {err[:300]}"
+
+        # 空列表 == 不传（都不过滤），不得报错
+        r_empty = call_tool("suggest_mutations", {"rtl_file": str(f), "ops": []})
+        assert r_empty["ok"] is True, (
+            f"ops=[] means 'no filter' and must stay valid: {r_empty.get('error')}")
+        r_none = call_tool("suggest_mutations", {"rtl_file": str(f)})
+        assert len((r_empty.get("data") or {}).get("mutations") or []) == \
+               len((r_none.get("data") or {}).get("mutations") or []), (
+            "ops=[] must behave exactly like omitting ops")
+
+        # 合法算子名仍可用
+        r_ok = call_tool("suggest_mutations",
+                         {"rtl_file": str(f), "ops": ["eq_neq"]})
+        assert r_ok["ok"] is True, r_ok.get("error")
+        muts = (r_ok.get("data") or {}).get("mutations") or []
+        assert muts, "eq_neq should find the == in the RTL"
+        # 算子名不在独立字段里，而是 `desc` 的 `[op]` 前缀（记录只有
+        # id/file/old/new/desc —— 别按 `m["op"]` 断言，那是想当然）。
+        assert all(str(m.get("desc", "")).startswith("[eq_neq]") for m in muts), muts
 
 
 def test_cdc_rtlil_helpers_zero_eda() -> None:

@@ -317,6 +317,26 @@ def tool_suggest_mutations(
         return err_result("suggest_mutations", f"Cannot read RTL: {exc}")
 
     file_name = p.name
+    # **未知算子名必须报错，不能静默产出 0 条变异**。
+    #
+    # `allowed = set(ops) if ops else None` 对空列表的处理是对的（空 = 不过滤，
+    # 与 None 等价），但传入拼错/不存在的算子名时，过滤结果为空 —— 于是返回
+    # `ok=True` + `mutations=[]` + **零诊断**。调用方（尤其 LLM 从文档抄了
+    # 一个近似名）会以为"这个 RTL 没有可变异点"，而实际是参数写错了。
+    #
+    # 与 changelog 210 的 `index_repo` 空索引是同一形态：**判据退化后仍回成功**。
+    # 这里能提前校验，就不该把错误留给调用方在下一步去猜。
+    _known_ops = {str(o.get("id") or o.get("op") or "") for o in _MUTATION_OPS}
+    _unknown = [str(o) for o in (ops or []) if str(o) not in _known_ops]
+    if _unknown:
+        return err_result(
+            "suggest_mutations",
+            f"Unknown mutation op(s): {_unknown}. Known ops: "
+            f"{sorted(x for x in _known_ops if x)}. Refusing to return an empty "
+            f"mutation list, which would look like 'this RTL has nothing to "
+            f"mutate' instead of 'you passed a wrong op name'.",
+            data={"unknown_ops": _unknown,
+                  "known_ops": sorted(x for x in _known_ops if x)})
     allowed = set(ops) if ops else None
 
     # 覆盖率驱动：解析 covered 行集合。给不出（无文件/解析失败）时退化为

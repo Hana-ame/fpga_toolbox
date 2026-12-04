@@ -1093,6 +1093,22 @@ def tool_trace_replay(
             "message": ("no INPUT signals matched; the replay driver will not "
                         "drive anything (stimulus is empty). Outputs alone cannot "
                         "reproduce a scenario.")})
+    # **"无输出"与"无输入"同样致命，但此前只告警前者**。
+    #
+    # 回放的价值 = 把录制到的激励灌进去 + 比对 DUT 的输出是否一致。没有输出
+    # 就没有比对 —— 生成的 driver 只驱动、不检查，跑完 `errs=0` 也不能说明
+    # 任何数据变换正确性。实测：`outputs=[]` 时驱动文件里连一个输出信号都不
+    # 出现，而整次调用 `ok=True` 且**零诊断**。
+    #
+    # 这与审计反复强调的口径一致：工具必须让调用方分得清"验证了什么/没验证
+    # 什么"。只驱动不比对是一种**看起来成功的回放**。
+    if not outs:
+        diags.append({
+            "severity": "WARNING", "code": "W117", "path": "trace.outputs",
+            "message": ("no OUTPUT signals matched; the replay driver will drive "
+                        "stimulus but perform NO comparison. A passing run then "
+                        "proves nothing about data transformation - pass outputs "
+                        "explicitly or check the scope/rtl_file pairing.")})
 
     # ---- 4) 录制记录 ----
     rec = build_trace_record(cap, edges, ins, outs)
