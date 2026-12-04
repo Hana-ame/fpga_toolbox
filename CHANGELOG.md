@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **212** · [未知参数覆盖被原样写进例化，导致生成的 harness 编译失败](changelog/212-unknown-param-override-breaks-elaboration.md)
 - **211** · ["只驱动不比对"的回放 + 未知算子静默返回空列表](changelog/211-empty-output-replay-and-unknown-ops.md)
 - **210** · [空索引静默成功：路径指错要两步之后才暴露](changelog/210-empty-index-silent-success.md)
 - **209** · [Scoreboard 的退化 keys：一个字段都不比，却回 `ok=True`](changelog/209-scoreboard-degenerate-keys.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **203** · [切面回放真的能按实例路径截取了：裸实例名 + 共享 id 码](changelog/203-trace-replay-instance-scope.md)
 - **202** · [内置解析器补预处理器：`-D` / `` `ifdef `` 在零 EDA 路径上生效](changelog/202-builtin-preprocessor-ifdef.md)
 - **201** · [cocotb 通用 BFM 补齐：cfg 接口未被驱动 + `done` 被误当流控](changelog/201-cocotb-generic-bfm-coverage.md)
-- **200** · [`emit_harness --cocotb`：Python 协同激励层（审计四.P0 的最后一环）](changelog/200-cocotb-python-harness-layer.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

@@ -887,7 +887,28 @@ def _apply_param_overrides(
     if not param_overrides:
         return mod, applied
     merged = dict(mod.parameters or {})
+    # **未知参数名必须剔除**，不能原样进入 `applied`。
+    #
+    # `applied` 会被 `emit_harness` 直接用来生成 DUT 例化的 `#(.NAME(val))`。
+    # 传入一个模块里不存在的参数名时，旧行为照抄进去，于是**生成物编译失败**：
+    #
+    #     tb_dut_harness.sv:37: error: parameter `NOSUCHPARAM` not found in `dut`
+    #     2 error(s) during elaboration.
+    #
+    # 错误指向**生成的文件**，而根因在调用参数 —— 与本项目多次修过的那类
+    # "错误信息指向别处"同型。而且此时 `applied_param_overrides` 回显里还
+    # 写着这个名字，等于工具自己也认为它生效了。
+    #
+    # 只接受模块**声明过**的参数（`mod.parameters`）。真实场景里用户可能把
+    # 父级例化的参数名（`_apply_param_overrides` 的典型来源）误用到子模块上，
+    # 那种情况正是要挡住的。
+    _declared = set(merged)
     for k, v in param_overrides.items():
+        # 未声明的参数：**在写入之前**就跳过（不进 merged、不进 applied，
+        # 也就不进生成物的 #(...)）。判断必须在赋值前 —— 第一版写在赋值
+        # 之后，`continue` 成了空操作，覆盖照样写进去了。
+        if str(k) not in _declared:
+            continue
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             iv = int(v)
             merged[str(k)] = iv
@@ -899,6 +920,14 @@ def _apply_param_overrides(
                 applied[str(k)] = ev
             else:
                 applied[str(k)] = v
+    # 把"哪些名字没被接受"随返回值送出去。用保留键而不是改函数签名：返回值
+    # 已被多处调用（且是 Tuple[mod, applied] 的稳定契约），改签名会波及调用方；
+    # 保留键以 `_` 开头且不会与真实参数名冲突（SV 参数名不能以数字外的下划线
+    # 开头也合法，但 `_unknown_` 这种双下划线形状在真实 RTL 里不会出现）。
+    _unknown = [str(k) for k in param_overrides if str(k) not in _declared]
+    if _unknown:
+        applied["_unknown_param_overrides_"] = _unknown
+
     # **slang 后端会丢失符号位宽表达式**：它把 `[DATA_W-1:0]` 直接求值成
     # `logic[7:0]`，于是 `width_expr` 里只剩字面量 —— 拿它去代入新的
     # `DATA_W=64` 当然无效（实测：`parameters` 更新了但端口宽度仍是 8）。

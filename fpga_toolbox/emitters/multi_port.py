@@ -1497,8 +1497,32 @@ def tool_emit_harness(
     mod = mods[0]
     mname = str(mod.get("module_name") or "dut")
 
-    plan = plan_harness(mod, param_overrides=param_overrides, phases=phases)
+    # **只把"模块真的声明过"的参数写进例化**。
+    #
+    # `extract_interfaces` 已在 `applied_param_overrides` 里剔除了未声明的
+    # 参数名（并保留 `_unknown_param_overrides_` 回执）。这里必须用过滤后的
+    # 结果，而不是调用方原始传入的 `param_overrides` —— 否则 `#(.NOSUCH(8))`
+    # 会照抄进生成物，导致 harness **编译失败**：
+    #
+    #     tb_dut_harness.sv:37: error: parameter `NOSUCH` not found in `dut`
+    #
+    # 错误指向生成的文件，根因却是调用参数。优先用 extract 已算好的结果，
+    # 显式传参只在没有 applied 信息时兜底（保持旧调用路径可用）。
+    _applied = dict(mod.get("applied_param_overrides") or {})
+    _unknown_params = [str(x) for x in (_applied.pop("_unknown_param_overrides_", []) or [])]
+    if _applied or _unknown_params:
+        _effective_overrides: Optional[Dict[str, Any]] = _applied
+    else:
+        _effective_overrides = param_overrides
+    plan = plan_harness(mod, param_overrides=_effective_overrides, phases=phases)
     notes: List[str] = []
+    if _unknown_params:
+        notes.append(
+            f"parameter override(s) {_unknown_params} were NOT applied: the module "
+            f"'{mname}' does not declare them. They are omitted from the DUT "
+            f"instantiation `#(...)` - emitting them would make the generated "
+            f"harness fail to elaborate (`parameter ... not found`). Declared "
+            f"parameters: {sorted((mod.get('parameters') or {}))}.")
 
     # ---- phases 语义错误：显式拒绝，不生成"能跑但验证错东西"的 harness ----
     # 这是本模块一贯的口径（同零悬空自检、同 V120 的后端切换说明）：宁可

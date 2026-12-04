@@ -187,6 +187,77 @@ endmodule
         assert "TYPES_PKG_W" in str(params["DATA_W"]), params
 
 
+def test_unknown_param_override_is_not_emitted_into_the_instantiation() -> None:
+    """未声明的参数名不得写进 DUT 例化 `#(...)`，否则 harness 编译失败。
+
+    ## 实测缺陷
+
+    `emit_harness(param_overrides={'NOSUCHPARAM': 8})` 的旧行为把名字原样
+    抄进生成物：
+
+        .NOSUCHPARAM(8)
+
+    于是 iverilog 报
+
+        tb_dut_harness.sv:37: error: parameter `NOSUCHPARAM` not found in `dut`
+        2 error(s) during elaboration.
+
+    **错误指向生成的文件，根因却是调用参数**（本项目反复修过的"错误信息指向
+    别处"同型）。更糟的是 `applied_param_overrides` 回显里也写着这个名字，
+    等于工具自己也认为它生效了。
+
+    修法：`_apply_param_overrides` 只接受模块**声明过**的参数，未声明的剔除
+    并在 `applied_param_overrides` 里用保留键 `_unknown_param_overrides_`
+    回执；`emit_harness` 用过滤后的结果生成例化，并给出 W120 说明哪些没被
+    应用。
+    """
+    leaf = (
+        "module leaf #(parameter DATA_W = 8, parameter CH = 1) (\n"
+        "  input  logic              clk,\n"
+        "  input  logic [DATA_W-1:0] din,\n"
+        "  output logic [DATA_W-1:0] dout,\n"
+        "  output logic [CH-1:0]     ch_valid\n"
+        ");\n"
+        "  assign dout = din; assign ch_valid = '1;\n"
+        "endmodule\n")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "leaf.sv"
+        f.write_text(leaf, encoding="utf-8")
+
+        # extract 层：未知参数被剔除并回执
+        ex = call_tool("extract_interfaces", {
+            "rtl_file": str(f),
+            "param_overrides": {"DATA_W": 64, "BOGUS": 1}})
+        assert ex["ok"], ex.get("error")
+        m = ex["data"]["modules"][0]
+        applied = m.get("applied_param_overrides") or {}
+        assert "BOGUS" not in applied, (
+            f"unknown param leaked into applied: {applied}")
+        assert applied.get("_unknown_param_overrides_") == ["BOGUS"], applied
+        assert applied.get("DATA_W") == 64, applied
+        widths = {p["name"]: p["width"] for p in m["ports"]}
+        assert widths["din"] == 64, widths
+
+        # emit 层：生成物里不得出现未知参数名，且要有告警
+        from fpga_toolbox.emitters.multi_port import tool_emit_harness
+        r = tool_emit_harness(
+            rtl_file=str(f), out_dir=str(root / "out"), include_deps=False,
+            param_overrides={"DATA_W": 64, "BOGUS": 1})
+        assert r["ok"], r.get("error")
+        sv = Path(r["data"]["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+        assert "BOGUS" not in sv, (
+            f"unknown param name leaked into the instantiation (would fail to "
+            f"elaborate): {[ln for ln in sv.splitlines() if 'BOGUS' in ln]}")
+        # 合法参数仍然生效
+        assert ".DATA_W(64)" in sv, (
+            f"valid override must still be emitted: "
+            f"{[ln for ln in sv.splitlines() if 'DATA_W' in ln][:3]}")
+        # 必须告知调用方哪些没被接受
+        msgs = " ".join(d.get("message", "") for d in (r.get("diagnostics") or []))
+        assert "BOGUS" in msgs and "NOT applied" in msgs, msgs[:300]
+
+
 # ---------------------------------------------------------------------------
 # 4. 时钟域归属来自 always 块（硬证据）
 # ---------------------------------------------------------------------------
@@ -330,6 +401,8 @@ def main() -> int:
     test_multiple_instances_with_different_params()
     print("== test_unresolvable_parameter_keeps_raw_expression ==")
     test_unresolvable_parameter_keeps_raw_expression()
+    print("== test_unknown_param_override_is_not_emitted_into_the_instantiation ==")
+    test_unknown_param_override_is_not_emitted_into_the_instantiation()
     print("== test_clock_domain_from_always_block ==")
     test_clock_domain_from_always_block()
     print("== test_gated_by_exposes_control_dependency ==")
