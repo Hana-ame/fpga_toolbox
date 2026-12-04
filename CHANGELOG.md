@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **244** · [`compare_replay_observed` 没检查任何样本却报 `ok=True`（审计 P2，已确认未修）](changelog/244-compare-replay-checked-zero.md)
 - **243** · [`test_mcp_cancellation` 第三次 flaky：阈值改用理论满额](changelog/243-cancellation-flake-third-time.md)
 - **242** · [`trace.json` 加采样语义说明字段（审计 P2）](changelog/242-trace-json-sampling-semantics.md)
 - **241** · [更正 239/240 的采样语义误判 + trace.json 加采样语义说明](changelog/241-correct-sampling-semantics-misjudgment.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **235** · [`index_repo` 的模块限定参数键不被 `extract_interfaces` 接受](changelog/235-module-qualified-param-key.md)
 - **234** · [端口-时钟域映射表 HTML（审计 P1）](changelog/234-port-clock-domain-map-html.md)
 - **233** · [`cfg_seq` 提升到 `harness_run` 顶层：每步配置都能被观测](changelog/233-cfg-seq-promoted-to-harness-run.md)
-- **232** · [`cfg_seq` 的每步观测对齐：本轮未跑通，已回退](changelog/232-cfg-seq-observation-alignment-not-done.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
