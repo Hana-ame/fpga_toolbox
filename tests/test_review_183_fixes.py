@@ -75,7 +75,12 @@ def test_1_1_emit_harness_dep_closure_incdir_and_vhdl() -> None:
         d = res["data"]
         script = Path(d["artifacts"]["sim_script"]).read_text(encoding="utf-8")
         assert "-I" in script and "inc" in script, script
-        assert "-DSIM_MODE=1" in script, script
+        # 断言**行为**（宏名与值都进命令行），不要钉死拼写。
+        # 早先这里写 `"-DSIM_MODE=1" in script` —— 而我们随后给 define flag
+        # 加了引号（`-D"SIM_MODE=1"`）来堵 shell 注入，于是这条断言把一个
+        # **安全修复**判成了回归。拼写是实现细节，行为才是契约。
+        assert "SIM_MODE=1" in script, script
+        assert "-DSIM_MODE=1" in script or '-D"SIM_MODE=1"' in script, script
         assert "leaf.sv" in script, script
         assert "defs.svh" not in script.split("\n")[-3], "header must not be passed as compile unit"
         assert d["vhdl_deps"], "VHDL dependency should be reported"

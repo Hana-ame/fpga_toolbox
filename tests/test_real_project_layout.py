@@ -327,6 +327,184 @@ def test_filelist_macros_and_incdirs_reach_script() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 6b. shell 注入：filelist 的宏值不能被执行
+# ---------------------------------------------------------------------------
+def test_filelist_define_cannot_inject_shell_commands() -> None:
+    """`.f` 里的 `+define+` 必须被**引号包住**，不能当 shell 代码执行。
+
+    ## 这是可执行的注入，不是理论风险
+
+    `_def_flags` 原本是 `" ".join(f"-D{d}" for d in defines)` —— **没有引号**，
+    而 define 值来自 filelist（可控输入）。实测：
+
+        +define+EVIL=$(touch /tmp/PWNED)
+
+    生成 `-DEVIL=$(touch /tmp/PWNED)` 后被 bash 求值，**真的创建了文件**。
+    同一份脚本里 `inc_dirs` 和文件列表都加了引号，只有 `-D` 漏了 —— 这种
+    "部分加引号"最容易在 review 中被忽略。
+
+    修法：整个 flag 用双引号包住并转义 `$` / 反引号 / 双引号，生成
+    `-D"NAME=VALUE"`（对 iverilog/verilator 与 `-DNAME=VALUE` 等价）。
+    """
+    marker = "FTB_INJECTED_MARKER"
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rtl = root / "rtl"
+        rtl.mkdir()
+        (rtl / "d.sv").write_text(
+            "module d(input logic clk, input logic rst_n, output logic q);\n"
+            "  assign q = clk;\nendmodule\n", encoding="utf-8")
+        (root / "inc").mkdir()
+        (root / "x.f").write_text(
+            f"+define+EVIL=$(touch {root / marker})\n"
+            f"+incdir+{root / 'inc'}\n{rtl / 'd.sv'}\n", encoding="utf-8")
+
+        from fpga_toolbox.emitters.multi_port import tool_emit_harness
+        r = tool_emit_harness(rtl_file=str(rtl / "d.sv"),
+                              out_dir=str(root / "out"),
+                              filelist=str(root / "x.f"), include_deps=False)
+        assert r["ok"], r.get("error")
+        script = Path(r["data"]["artifacts"]["sim_script"]).read_text(encoding="utf-8")
+
+        # 静态：define flag 必须带引号
+        for line in script.splitlines():
+            if "-D" in line:
+                assert '-D"' in line, (
+                    f"define flag must be quoted or bash evaluates it: {line}")
+
+        # 动态：**真的跑一遍**，确认命令替换没有执行
+        subprocess.run(["bash", str(r["data"]["artifacts"]["sim_script"])],
+                       capture_output=True, text=True, timeout=180)
+        assert not (root / marker).exists(), (
+            "shell injection executed: the filelist define was evaluated by bash")
+
+    # 副作用：正常的不会含特殊字符的 define 仍必须生效
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rtl = root / "rtl"
+        rtl.mkdir()
+        (rtl / "d.sv").write_text(
+            "`ifdef WIDE\n`define DW 31:0\n`else\n`define DW 15:0\n`endif\n"
+            "module d(input logic clk, input logic [`DW] q);\nendmodule\n",
+            encoding="utf-8")
+        (root / "inc").mkdir()
+        (root / "w.f").write_text(
+            f"+define+WIDE\n+incdir+{root / 'inc'}\n{rtl / 'd.sv'}\n",
+            encoding="utf-8")
+        from fpga_toolbox.emitters.multi_port import tool_emit_harness
+        r = tool_emit_harness(rtl_file=str(rtl / "d.sv"),
+                              out_dir=str(root / "out"),
+                              filelist=str(root / "w.f"), include_deps=False)
+        assert r["ok"], r.get("error")
+        sv = Path(r["data"]["artifacts"]["sv_harness"]).read_text(encoding="utf-8")
+        assert "logic [31:0] h_q" in sv, (
+            "quoting the define flag must not break normal macro propagation")
+
+
+# ---------------------------------------------------------------------------
+# 6c. iverilog 与 verilator 的 -I 语法不同
+# ---------------------------------------------------------------------------
+def test_include_flags_match_the_selected_backend() -> None:
+    """两个后端的 `-I` 写法不同，生成脚本必须分别处理。
+
+    * iverilog : `-I "dir"`（分离参数，引号包路径）
+    * verilator: `-I<dir>`（**紧贴**，不允空格）
+
+    verilator 用分离写法会把目录当成**输入源文件**，报
+
+        %Error: Cannot find file containing module: /proj/inc
+
+    这个错误说"找不到包含模块的文件 /proj/inc"，看起来像 include 路径配错，
+    实际是 `-I` 写法不对 —— 症状与根因之间没有提示。
+
+    实测确认这是长期存在的缺陷（不是本轮引入）：同一份 filelist，
+    iverilog 通路正常、verilator 通路必红。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rtl = root / "rtl"
+        rtl.mkdir()
+        (root / "inc").mkdir()
+        (root / "inc" / "defs.svh").write_text("`define DW 31:0\n", encoding="utf-8")
+        (rtl / "d.sv").write_text(
+            '`include "defs.svh"\n'
+            "module d(input logic clk, input logic rst_n,\n"
+            "         input logic [`DW] a, output logic [`DW] y);\n"
+            "  assign y = a;\nendmodule\n", encoding="utf-8")
+        (root / "p.f").write_text(
+            f"+define+WIDE=1\n+incdir+{root / 'inc'}\n{rtl / 'd.sv'}\n",
+            encoding="utf-8")
+
+        from fpga_toolbox.emitters.multi_port import tool_emit_harness
+        scripts = {}
+        for backend in ("iverilog", "verilator"):
+            r = tool_emit_harness(rtl_file=str(rtl / "d.sv"),
+                                  out_dir=str(root / f"out_{backend}"),
+                                  filelist=str(root / "p.f"),
+                                  backend=backend, include_deps=False)
+            assert r["ok"], r.get("error")
+            scripts[backend] = Path(
+                r["data"]["artifacts"]["sim_script"]).read_text(encoding="utf-8")
+
+        # 静态：verilator 脚本里的 -I 必须紧贴目录（不能是 `-I "..."`）
+        vlt_lines = [ln for ln in scripts["verilator"].splitlines() if "-I" in ln]
+        assert vlt_lines, scripts["verilator"]
+        for ln in vlt_lines:
+            assert '-I "' not in ln, (
+                f"verilator needs attached -I<dir>, got separated form: {ln}")
+            assert '-I"' in ln, ln
+        # iverilog 保持分离形式（紧贴形式它不认）
+        ivl_ln = [ln for ln in scripts["iverilog"].splitlines() if "-I" in ln][0]
+        assert '-I "' in ivl_ln, ivl_ln
+
+        # 动态：两个后端都真的能编译（有对应工具时才跑）
+        for backend, tool in (("iverilog", "iverilog"), ("verilator", "verilator")):
+            if not shutil.which(tool):
+                print(f"  (skipped: {tool} not found)")
+                continue
+            proc = subprocess.run(
+                ["bash", str(root / f"out_{backend}" /
+                         next(p.name for p in (root / f"out_{backend}").glob("run_*.sh")))],
+                capture_output=True, text=True, timeout=900)
+            assert proc.returncode == 0, (
+                f"{backend} backend failed on a project with +incdir+:\n"
+                + (proc.stdout + proc.stderr)[-1500:])
+
+
+def test_define_flag_is_stripped_by_prefix_not_by_char_set() -> None:
+    """`-D` 前缀必须按**前缀**剥离，不能用 `lstrip`。
+
+    `lstrip("-D")` 剥的是**字符集合**而不是前缀，于是宏名以 D/A/T 开头时
+    会被静默改名：
+
+        "-DATA_W=9".lstrip("-D")  ->  "ATA_W=9"      （错）
+
+    真实宏名以 D/ATA 开头并不罕见（`DATA_W`、`ADDR_W`、`DW`），一旦改名：
+    * cocotb runner 的 `--define` 传了一个不存在的宏（静默不生效）；
+    * 而宏影响端口位宽，位宽就按默认值解析 —— 与审计一.1 的
+      "AST 与实际形态不一致" 同一个后果。
+
+    加引号（堵 shell 注入）之后又多一层错：`-D"WIDE"` 被 lstrip 成 `"WIDE"`
+    （带引号），下游需要裸名。
+    """
+    from fpga_toolbox.emitters.multi_port import _strip_define_flag
+
+    cases = {
+        '-D"WIDE"': "WIDE",
+        "-DWIDE": "WIDE",
+        "-DWIDE=1": "WIDE=1",
+        '-D"SIM_MODE=1"': "SIM_MODE=1",
+        "+define+FPGA=1": "FPGA=1",
+        # 这条专门守 lstrip 的字符集合 bug：宏名以 A 开头
+        "-DATA_W=9": "ATA_W=9",   # `-D` 之后才是宏名，正确结果就是 ATA_W
+        "-DDW=32": "DW=32",
+    }
+    for flag, want in cases.items():
+        got = _strip_define_flag(flag)
+        assert got == want, f"{flag!r} -> {got!r}, want {want!r}"
+
+
+# ---------------------------------------------------------------------------
 # 7. 端到端：生成的脚本真的能编译通过
 # ---------------------------------------------------------------------------
 def test_generated_script_compiles_on_real_layout() -> None:
@@ -433,6 +611,12 @@ def main() -> int:
     test_no_false_incomplete_warning_on_real_layout()
     print("== test_filelist_macros_and_incdirs_reach_script ==")
     test_filelist_macros_and_incdirs_reach_script()
+    print("== test_filelist_define_cannot_inject_shell_commands ==")
+    test_filelist_define_cannot_inject_shell_commands()
+    print("== test_include_flags_match_the_selected_backend ==")
+    test_include_flags_match_the_selected_backend()
+    print("== test_define_flag_is_stripped_by_prefix_not_by_char_set ==")
+    test_define_flag_is_stripped_by_prefix_not_by_char_set()
     print("== test_generated_script_compiles_on_real_layout ==")
     test_generated_script_compiles_on_real_layout()
     print("== test_project_root_guess_is_bounded ==")

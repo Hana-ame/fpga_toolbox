@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **207** · [代码自查（续）：shell 注入 + verilator `-I` 语法 + `lstrip` 改名](changelog/207-code-review-shell-injection-and-backend-flags.md)
 - **206** · [代码生成器把用户输入当代码写出去（引号注入）](changelog/206-codegen-injection-via-quotes.md)
 - **205** · [代码自查：预处理器两个漏展开 + scope 声明模型错误](changelog/205-code-review-preprocessor-and-scope.md)
 - **204** · [`emit_testbench` 拒绝 SV interface 端口时，必须指出真能跑通的那条路](changelog/204-interface-rejection-points-at-harness.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **198** · [切面回放的两个修复：`fscanf` 换行转义 + `module` 字段被覆盖成空](changelog/198-replay-boundary-and-module-field.md)
 - **197** · [大 VCD 扫描热点缓存（2.4 倍加速）](changelog/197-vcd-scan-hotpath-caching.md)
 - **196** · [`emit_harness` 支持声明式多阶段编排 `phases`](changelog/196-harness-declarative-phases-and-responder.md)
-- **195** · [`trace_replay` 全面升级（NBA / 输出比对 / 握手反压 / 流式向量 / 多时钟 / FST）](changelog/195-trace-replay-nba-export-backpressure-streaming-fst.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

@@ -1388,6 +1388,33 @@ def verify_no_dangling(src: str, plan: HarnessPlan) -> List[str]:
     return missing
 
 
+def _strip_define_flag(flag: str) -> str:
+    """把 `-DNAME=VALUE` / `-D"NAME=VALUE"` 还原成裸的 `NAME=VALUE`。
+
+    ## 为什么不用 `lstrip("-D")`
+
+    第一版写的是 `d.lstrip("-D")`，两处都错：
+
+    1. `lstrip` 剥的是**字符集合**而不是前缀 —— `"-DATA_W"` 会变成 `"ATA_W"`
+       （把 `A` 当成 `-`/`D` 之后的又一个待剥字符）。真实宏名以 D/ATA 开头
+       时就静默改名。
+    2. 给 define flag 加引号（堵 shell 注入）之后，`lstrip` 还会留下引号：
+       `-D"WIDE"` -> `"WIDE"`（带引号），而下游 `--define WIDE` 需要裸名。
+
+    这里按**前缀**剥 `-D`，再去掉包裹的双引号。
+    """
+    f = str(flag)
+    # 顺序：先剥 `-D` 前缀（长度 2），**再**剥引号。反过来会先看到引号、
+    # 剥不掉前缀，留下 `-DWIDE`。
+    if f.startswith("+define+"):
+        f = f[len("+define+"):]
+    elif f.startswith("-D"):
+        f = f[2:]
+    if len(f) >= 2 and f.startswith('"') and f.endswith('"'):
+        f = f[1:-1]
+    return f
+
+
 def _guess_project_root(rtl_path: Any) -> Any:
     """从 rtl_file 向上推断工程根目录（优先 .git，否则取父目录）。"""
     cur = rtl_path.resolve().parent
@@ -1526,7 +1553,15 @@ def tool_emit_harness(
                 if str(idir) not in inc_dirs:
                     inc_dirs.append(str(idir))
             for _d in (ctx.defines or []):
-                defines_flags.append(f"-D{_d}")
+                # **必须给 shell 加引号**。filelist 里的 `+define+` 是可控输入，
+                # 而 define 值可以是任意文本。实测可执行的注入：
+                #   +define+EVIL=$(touch /tmp/PWNED)
+                # 生成 `-DEVIL=$(touch /tmp/PWNED)` 后被 bash 求值，真的创建了
+                # 文件（已实测确认）。inc_dirs / 文件列表都加了引号，只有这里漏了。
+                # 用双引号包住整个 flag：`-D"NAME=VALUE"` 对 iverilog/verilator
+                # 等价于 `-DNAME=VALUE`，而 shell 不再解释 $() / 反引号 / 分号。
+                _dv = str(_d).replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+                defines_flags.append(f'-D"{_dv}"')
         except Exception:      # noqa: BLE001 - filelist 坏不该阻断 harness
             pass
 
@@ -1592,9 +1627,21 @@ def tool_emit_harness(
         if _d not in _ordered_deps:
             _ordered_deps.append(_d)
     _all_deps = " ".join(f'"{d}"' for d in _ordered_deps)
+    # **iverilog 与 verilator 的 -I 语法不同，不能共用一份拼接**：
+    #   iverilog : `-I "dir"`（分离参数，引号包住路径）—— 实测可用
+    #   verilator: `-I<dir>`（**紧贴**，不允空格）—— 分离会被当作输入源文件，
+    #              报 `%Error: Cannot find file containing module: .../inc`
+    # 这个分歧造成的症状极具误导性：错误说"找不到包含模块的文件 .../inc"，
+    # 看起来像 include 路径配错，实际是 -I 的写法不对。实测确认（同一份
+    # filelist，iverilog 通路正常、verilator 通路必红）。
     _inc_flags = " ".join(f'-I "{d}"' for d in inc_dirs)
-    _def_flags = " ".join(defines_flags)
+    _inc_flags_vlt = " ".join(f'-I"{d}"' for d in inc_dirs)
+    # 兜底：即便上面的构造漏了，也不允许未加引号的 define 进脚本
+    _def_flags = " ".join(
+        f if f.startswith('-D"') else '-D"' + f[2:].replace('"', '\\"') + '"'
+        for f in defines_flags)
     _extra_flags = " ".join(x for x in (_inc_flags, _def_flags) if x)
+    _extra_flags_vlt = " ".join(x for x in (_inc_flags_vlt, _def_flags) if x)
     if backend == "verilator":
         _body = (
             "#!/usr/bin/env bash\n"
@@ -1605,7 +1652,8 @@ def tool_emit_harness(
             'mkdir -p "$OUT"\n'
             f'VLT_ARGS=(-Wno-fatal -Wno-TIMESCALEMOD --top-module {top} '
             f'-Mdir "$OUT" --binary)\n'
-            f'"$VLT" "${{VLT_ARGS[@]}}" {_extra_flags} {_all_deps} "$HERE/{top}.sv"\n'
+            f'"$VLT" "${{VLT_ARGS[@]}}" {_extra_flags_vlt} {_all_deps} '
+            f'"$HERE/{top}.sv"\n'
             f'"$OUT/V{top}"\n'
         )
     else:
@@ -1638,7 +1686,7 @@ def tool_emit_harness(
                 plan, od,
                 sources=_ordered_deps,
                 includes=inc_dirs,
-                defines=[d.lstrip("-D") for d in defines_flags],
+                defines=[_strip_define_flag(d) for d in defines_flags],
                 # 含 SV interface 端口时必须 verilator（同 SV harness 的硬约束）
                 simulator="verilator" if _has_svif else "icarus",
                 sv_harness=str(tb_path),
