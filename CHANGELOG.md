@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **289** · [核实审计一.3「VHDL 混合工程识别」已修](changelog/289-vhdl-recognition-verified.md)
 - **288** · [核实审计一.3「厂商原语自动 Stub」已修](changelog/288-vendor-primitive-stub-verified.md)
 - **287** · [核实审计一.2「依赖闭包断链」已修](changelog/287-dep-closure-e2e-verified.md)
 - **286** · [审计 P2 基线比对 mismatch=0 落地（round 91-95）](changelog/286-trace-replay-baseline-mismatch-zero.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **275** · [审计 P2 变异回归比对段：本轮收尾（round 87）](changelog/275-compare-gap-confirmed-wrapup-r87.md)
 - **274** · [审计 P2 变异回归比对段：本轮收尾（round 86）](changelog/274-compare-gap-confirmed-wrapup-r86.md)
 - **273** · [按值序列比对（过滤 X）仍失败：多拍错位（审计 P2）](changelog/273-value-sequence-compare-also-fails.md)
-- **272** · [采样语义修复第 N 次尝试：回退到可编译状态，诚实标注未修](changelog/272-revert-to-compilable-state.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
