@@ -1099,6 +1099,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 ### 最近 12 条变更
 
 - **272** · [采样语义修复第 N 次尝试：回退到可编译状态，诚实标注未修](changelog/272-revert-to-compilable-state.md)
+- **271** · [核实审计一.1 核心子项「-D 宏定义影响 AST」已修](changelog/271-ifdef-affects-ast-verified.md)
 - **269** · [核实审计一.3 中间子项「挂载原语仿真库路径」可经 filelist 满足](changelog/269-lib-path-via-filelist-verified.md)
 - **268** · [核实审计一.3 中间子项「挂载原语仿真库路径」](changelog/268-lib-path-alternative-verified.md)
 - **266** · [核实审计一.2「依赖闭包断链」已修](changelog/266-dep-closure-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **261** · [基线（无变异无反压）比对也 `ok=False`：采样语义不匹配（审计 P2，已确认未修）](changelog/261-baseline-compare-also-fails.md)
 - **260** · [核实审计二.3「实例参数传播」已修](changelog/260-instance-param-propagation-verified.md)
 - **259** · [核实审计一.3「VHDL 混合工程」已修](changelog/259-vhdl-mixed-project-verified.md)
-- **254** · [核实审计 P1/二.3「端口 → 时钟/复位域」映射表已修](changelog/254-port-clock-domain-map-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
