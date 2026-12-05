@@ -944,7 +944,7 @@ endmodule
         f"自动识别 inputs 时 rst_n 会被驱动，不该报 W118: {codes2}")
 
 
-def test_backpressure_report_marks_value_exact_false(tmp_path: Path) -> None:
+def test_backpressure_report_marks_value_exact_false(tmp_path: Optional[Path] = None) -> None:
     """反压开启时报告必须标 `value_exact=false` + 说明，否则误导调用方。
 
     ## 为什么报告层也要说（237 只在 driver 注释里说了）
@@ -961,6 +961,12 @@ def test_backpressure_report_marks_value_exact_false(tmp_path: Path) -> None:
       2. 不开反压 -> **没有** `backpressure` 键（不制造噪音）。
     """
     from fpga_toolbox.registry import call_tool
+
+    # pytest 传 tmp_path fixture；直接 `python tests/test_trace_replay.py`
+    # 跑（CI 的 zero-EDA / no-slang 矩阵就是这条路）时无 fixture，自建一个。
+    if tmp_path is None:
+        tmp_path = Path(tempfile.mkdtemp(prefix="ftb_bp_"))
+
     vcd = tmp_path / "trace.vcd"
     vcd.write_text("""$date now $end
 $timescale 1ps $end
@@ -1025,7 +1031,8 @@ endmodule
         f"{(r2['data'] or {}).get('backpressure')}")
 
 
-def test_parameters_are_not_captured_as_signals(tmp_path: Path) -> None:
+def test_parameters_are_not_captured_as_signals(
+        tmp_path: Optional[Path] = None) -> None:
     """模块**参数**（`parameter` 类型）不得被当成信号捕获。
 
     ## 实测缺陷（审计 P2「切面录制回放」）
@@ -1054,6 +1061,17 @@ def test_parameters_are_not_captured_as_signals(tmp_path: Path) -> None:
     from pathlib import Path as _P
 
     from fpga_toolbox.trace_replay import find_clock_edges, parse_vcd_traces, sample_at_edges
+
+    # pytest 传 tmp_path fixture；直接 `python tests/test_trace_replay.py`
+    # 跑（CI 的 zero-EDA / no-slang 矩阵就是这条路）时无 fixture，自建一个。
+    if tmp_path is None:
+        tmp_path = Path(tempfile.mkdtemp(prefix="ftb_params_"))
+
+    # 本测试要用 iverilog 真跑一次仿真生成 VCD；zero-EDA 环境没有 iverilog，
+    # 直接调用会崩 —— 缺工具时跳过（pytest 下同理）。
+    if not shutil.which("iverilog"):
+        print("  (skip: no iverilog)")
+        return
 
     rtl = tmp_path / "acc_p.sv"
     rtl.write_text("""module acc_p #(parameter WIDTH = 8, parameter STEP = 1)(
@@ -1147,11 +1165,10 @@ def main() -> int:
     test_trace_module_field_is_not_overwritten_to_empty()
     print("== test_w118_fires_when_explicit_inputs_omit_reset ==")
     test_w118_fires_when_explicit_inputs_omit_reset()
-    # test_backpressure_report_marks_value_exact_false 用 pytest 的
-    # tmp_path fixture，不在此处注册（这里没有 tmp 目录可给）；
-    # pytest 运行时会自动收集它。
-    # test_trace_json_signals_declare_value_base 用 pytest 的 tmp_path
-    # fixture，不在此处注册（这里没有临时目录可给）；pytest 会自动收集。
+    print("== test_backpressure_report_marks_value_exact_false ==")
+    test_backpressure_report_marks_value_exact_false()
+    print("== test_parameters_are_not_captured_as_signals ==")
+    test_parameters_are_not_captured_as_signals()
     print("ALL test_trace_replay.py TESTS PASSED")
     return 0
 
