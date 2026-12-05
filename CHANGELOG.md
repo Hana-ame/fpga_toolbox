@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **296** · [核实审计四「大波形性能瓶颈」已有 max_time 早停缓解](changelog/296-waveform-maxtime-earlystop-verified.md)
 - **295** · [核实审计 P0-2「可组合多端口夹具底座」已修](changelog/295-composable-multiport-harness-verified.md)
 - **294** · [核实审计二.3 后半「控制依赖视图」已修](changelog/294-control-dependency-gated-by-verified.md)
 - **293** · [核实审计二.3「实例参数传播」已修](changelog/293-instance-param-propagation-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **287** · [核实审计一.2「依赖闭包断链」已修](changelog/287-dep-closure-e2e-verified.md)
 - **286** · [审计 P2 基线比对 mismatch=0 落地（round 91-95）](changelog/286-trace-replay-baseline-mismatch-zero.md)
 - **285** · [审计 P2 变异回归比对段：本轮收尾（round 89）](changelog/285-compare-gap-confirmed-wrapup-r89.md)
-- **284** · [审计 P2 变异回归比对段：本轮收尾（round 88）](changelog/284-compare-gap-confirmed-wrapup-r88.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
