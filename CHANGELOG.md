@@ -1099,6 +1099,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 ### 最近 12 条变更
 
 - **272** · [采样语义修复第 N 次尝试：回退到可编译状态，诚实标注未修](changelog/272-revert-to-compilable-state.md)
+- **266** · [核实审计一.2「依赖闭包断链」已修](changelog/266-dep-closure-verified.md)
 - **265** · [深入澄清 captured 与 observed 的采样点差异（审计 P2）](changelog/265-captured-vs-observed-sampling-point.md)
 - **264** · [审计 P2 变异回归比对段：确认缺口，本轮收尾](changelog/264-compare-gap-confirmed-wrapup.md)
 - **263** · [值序列比对也失败：采样语义不匹配（审计 P2，已确认未修）](changelog/263-value-sequence-compare-also-fails.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **254** · [核实审计 P1/二.3「端口 → 时钟/复位域」映射表已修](changelog/254-port-clock-domain-map-verified.md)
 - **253** · [核实审计一.1「slang_backend 仅向上爬 2 层找 *_pkg.sv/*_if.sv」](changelog/253-slang-search-depth-verified.md)
 - **252** · [核实审计一.3「厂商原语/加密 IP 无法自动桩化」已修](changelog/252-stub-generation-verified.md)
-- **251** · [核实审计二.1「标准协议分类器覆盖不到」已修](changelog/251-canonical-vs-generic-iface-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
