@@ -148,20 +148,33 @@ TAG="{tag}"
 WORK="{work_dir}"
 SCRIPT="{local_script_name}"
 SSH_CMD="ssh -- $HOST"
+# **代码审查 F-05（P1）**：`scp` 必须与 `ssh` 用**同一套**可选 RSA 标志。
+# 旧实现只给 `ssh` 加了 `-oHostKeyAlgorithms=+ssh-rsa ...`，`scp` 没加 —— 于是
+# 在**恰恰需要** `FPGA_TOOLBOX_ALLOW_SSH_RSA=1` 的老服务器上，`scp` 会因算法
+# 协商失败而挂掉（环境变量开了也没用）。这里把 scp 命令与 ssh 并排构建。
+SCP_CMD="scp --"
 
 # **代码审查 F-04（P0）**：
 # * 旧实现硬编码 `-oHostKeyAlgorithms=+ssh-rsa -oPubkeyAcceptedKeyTypes=+ssh-rsa`
 #   —— 无条件把已弃用的 SHA-1 算法重新启用，是**安全降级**。现在默认不带，
-#   需要连老服务器时由用户显式设置 FPFA_TOOLBOX_ALLOW_SSH_RSA=1。
+#   需要连老服务器时由用户显式设置 FPGA_TOOLBOX_ALLOW_SSH_RSA=1。
+#   （注：早期注释把前缀误写成 FPFA_，实际环境变量名是 FPGA_TOOLBOX_*。）
 # * `ssh` / `scp` 都加 `--` 终止符：即使 host 校验被绕过，`--` 也能阻止后续
 #   参数被当成选项（双保险）。
 if [ "${{FPGA_TOOLBOX_ALLOW_SSH_RSA:-0}}" = "1" ]; then
   SSH_CMD="ssh -oHostKeyAlgorithms=+ssh-rsa -oPubkeyAcceptedKeyTypes=+ssh-rsa -- $HOST"
+  SCP_CMD="scp -oHostKeyAlgorithms=+ssh-rsa -oPubkeyAcceptedKeyTypes=+ssh-rsa --"
 fi
 
-scp -- "$SCRIPT" "$HOST:/tmp/$(basename "$SCRIPT")"
+# **代码审查 F-06（P1）**：脚本暂存路径带 `$TAG`。旧实现用
+# `/tmp/$(basename "$SCRIPT")`、**不含 TAG** —— 两个不同 TAG 的 run 若复用同名
+# 脚本、又落在同一台共享 EDA 主机上会互相覆盖 / 竞态（A 刚 scp 上去、B 立刻
+# 覆盖，A 实际跑的是 B 的脚本）。带 TAG 后各 run 隔离。
+REMOTE_SCRIPT="/tmp/${{TAG}}_$(basename "$SCRIPT")"
+
+$SCP_CMD "$SCRIPT" "$HOST:$REMOTE_SCRIPT"
 $SSH_CMD "bash -c '
-{shm_line}  nohup bash /tmp/$(basename "$SCRIPT") > /tmp/${{TAG}}.nohup 2>&1 &
+{shm_line}  nohup bash $REMOTE_SCRIPT > /tmp/${{TAG}}.nohup 2>&1 &
   echo PID=\\$!
 '"
 echo "Launched $TAG on $HOST. Collect reports after completion:"

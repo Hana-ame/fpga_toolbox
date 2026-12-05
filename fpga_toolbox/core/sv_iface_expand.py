@@ -64,7 +64,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .lexer import SVToken, sv_tokenize
+from .lexer import SVToken, eval_int_expr, sv_tokenize
 
 
 @dataclass
@@ -136,10 +136,14 @@ def _safe_arith(expr: str, params: Dict[str, int]) -> Optional[int]:
         resolved = re.sub(r"[A-Za-z_][A-Za-z0-9_]*", _sub, e)
     except ValueError:
         return None
-    try:
-        val = eval(compile(resolved, "<width>", "eval"),   # noqa: S307
-                   {"__builtins__": {}}, {})
-    except Exception:                                      # noqa: BLE001
+    # **用 lexer 的 AST 走查求值器，不再用 eval**。旧实现用带空 builtins 的
+    # `eval`，但白名单 `_SAFE_ARITH_RE` 含 `*`，于是 `**` 也能通过 —— 对抗性
+    # 或畸形的位宽表达式 `9**9**9` 会让 `eval` 挂死进程并耗尽内存（CPU/内存
+    # DoS）。`eval_int_expr` 走 `ast.parse` + 白名单 BinOp（`_SAFE_BINOPS`
+    # **不含 Pow**），`9**9**9` 直接返回 None，零风险；且未知标识符同样是
+    # 返回 None（不猜），与原语义一致。
+    val = eval_int_expr(resolved, params)
+    if val is None:
         return None
     return int(val)
 

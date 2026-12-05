@@ -48,6 +48,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .core.lexer import eval_int_expr
+
 #: 我们会扫描的 VHDL 扩展名。`.vho` 是综合后网表（仍是 VHDL 语法），
 #: `.vht`/`.vhdl` 也常见。全部按小写比较。
 VHDL_EXTS = {".vhd", ".vhdl", ".vho", ".vht"}
@@ -258,12 +260,13 @@ def _eval_vhdl_int(expr: str, generics: Dict[str, Any]) -> Optional[int]:
         py = re.sub(r"[A-Za-z_][A-Za-z0-9_]*|\d+", _sub, e)
     except ValueError:
         return None
-    # 只允许算术与括号（上面白名单已保证字符集，这里再卡一次运算符）
-    if re.search(r"[^0-9+\-*/() \t]", py):
-        return None
-    try:
-        val = eval(py, {"__builtins__": {}}, {})  # noqa: S307 - 白名单后求值
-    except Exception:  # noqa: BLE001 - 任何求值失败都降级为"未知"
+    # **用 lexer 的 AST 走查求值器，不再用 eval**。旧实现白名单字符集含 `*`，
+    # 于是 `**` 能通过 —— 对抗性或畸形的范围表达式 `(9**9**9 downto 0)` 会让
+    # `eval` 挂死进程并耗尽内存（CPU/内存 DoS）。`eval_int_expr` 走 `ast.parse`
+    # + 白名单 BinOp（`_SAFE_BINOPS` **不含 Pow**），`9**9**9` 直接返回 None，
+    # 零风险。标识符已全部替换成 generic 值，故 params 传空 dict。
+    val = eval_int_expr(py, {})
+    if val is None:
         return None
     if isinstance(val, float):
         return int(val) if val == int(val) else None

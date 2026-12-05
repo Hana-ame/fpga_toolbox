@@ -639,7 +639,6 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
                 _s = val.strip()
                 try:
                     params[pname] = int(_s) if ptype == "integer" else float(_s)
-                    continue
                 except (TypeError, ValueError):
                     return err_result(
                         tool_name,
@@ -647,6 +646,28 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
                         f"'{tool_name}': expected a {ptype}, got {val!r} "
                         "which is not a valid number.",
                     )
+                # **字符串转数字后必须同样过有限性门禁**。`float("nan")` /
+                # `float("inf")` / `float("Infinity")` 都能解析成功，若在这里
+                # `continue`，就绕过了上面 L604 的 isfinite 检查 —— 而那条检查
+                # 只拦「本来就是 float」的入参，拦不到「字符串形式」的 NaN/Inf。
+                # 危害与 L598-604 注释一致：`actual < float("nan")` 恒为 False，
+                # 任何 `x < NaN` 形式的门禁比较都恒假 → 静默通过。
+                _v = params[pname]
+                if ptype == "number" and isinstance(_v, float) \
+                        and not math.isfinite(_v):
+                    return err_result(
+                        tool_name,
+                        f"Invalid value for parameter '{pname}' of tool "
+                        f"'{tool_name}': expected a finite number, got "
+                        f"{val!r} (parsed as {_v!r}). NaN/Infinity silently "
+                        f"bypass or invert every numeric gate (comparisons "
+                        f"against NaN are always False).",
+                        diagnostics=[{"severity": "ERROR", "code": "E010",
+                                      "path": f"params.{pname}",
+                                      "message": f"{pname} must be finite, "
+                                                 f"got {val!r}"}],
+                    )
+                continue
             # boolean 同理：MCP/JSON 客户端常把 bool 序列化成字符串。
             # 实测 run_sim(waveform="true") 曾被 Invalid type 拒绝，而
             # timeout_sec="300"（数字字符串）是接受的 —— 同一调用方的两种参数
@@ -710,9 +731,20 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
             # 能**静默绕过所有数值门禁**（实测 parse_quartus_qor 返回 ok=True）。
             # Inf 同理（`actual < inf` 恒真，会让门禁永远失败而非按预期工作）。
             if isinstance(val, float) and not math.isfinite(val):
-                raise ValueError(
-                    f"parameter {pname!r} must be a finite number, got {val!r}. "
-                    "NaN/Infinity silently bypass or invert every numeric gate.")
+                # **必须返回 err_result 而不是 raise**：这段在 `call_tool` 的
+                # 参数校验阶段执行，不在任何 try 块内。抛裸 ValueError 会穿透
+                # call_tool 崩掉整个调用（MCP/CLI 调用方拿到 Python 堆栈而非
+                # 统一信封），而不是走正常响应 + isError:true。与上面字符串
+                # 分支的 err_result 处理保持一致。
+                return err_result(
+                    tool_name,
+                    f"Invalid value {val!r} for parameter '{pname}' of tool "
+                    f"'{tool_name}': must be a finite number. "
+                    "NaN/Infinity silently bypass or invert every numeric gate.",
+                    diagnostics=[{"severity": "ERROR", "code": "E010",
+                                  "path": f"params.{pname}",
+                                  "message": f"{pname} must be finite, got {val!r}"}],
+                )
             num = float(val)
         elif isinstance(val, str):
             try:
