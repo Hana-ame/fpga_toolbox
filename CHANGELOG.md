@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **284** · [审计 P2 变异回归比对段：本轮收尾（round 88）](changelog/284-compare-gap-confirmed-wrapup-r88.md)
 - **283** · [审计 P0-2 跨接口协同序列：本轮收尾（round 83）](changelog/283-p0-2-cross-interface-wrapup-r83.md)
 - **282** · [审计 P0-2 跨接口协同序列：确认缺口，本轮收尾](changelog/282-p0-2-cross-interface-gap-confirmed.md)
 - **281** · [审计二.2 最后一环：register_rules 路径不支持跨接口协同序列（审计 P0-2，已确认未修）](changelog/281-register-rules-cross-interface-gap.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **269** · [核实审计一.3 中间子项「挂载原语仿真库路径」可经 filelist 满足](changelog/269-lib-path-via-filelist-verified.md)
 - **268** · [核实审计一.3 中间子项「挂载原语仿真库路径」](changelog/268-lib-path-alternative-verified.md)
 - **266** · [核实审计一.2「依赖闭包断链」已修](changelog/266-dep-closure-verified.md)
-- **265** · [深入澄清 captured 与 observed 的采样点差异（审计 P2）](changelog/265-captured-vs-observed-sampling-point.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
