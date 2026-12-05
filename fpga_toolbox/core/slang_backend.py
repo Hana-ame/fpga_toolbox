@@ -189,6 +189,15 @@ def _find_slang_context(
                         if project_ctx is not None else [])
     if _ctx_files_raw:
         _tgt = str(rtl_abs)
+        # **目标文件的多种等价写法都要排除**。Windows 上分隔符是 `\`，而
+        # ctx.rtl_files 里可能是 `/`（如测试夹具用 `root / "top.sv"` 经 pathlib
+        # 得到、或 filelist 里手写 `/`）。只用 `str(rtl_abs)` 比较时分隔符不一致
+        # 会导致目标文件没被排除、仍出现在 extra_files（实测 Windows invariant
+        # gate 失败：`目标文件不该出现在 extra_files`）。同时排除 resolve 形式
+        # 覆盖 `..` / 符号链接等词法差异。
+        import os as _os
+        _tgt_resolved = str(rtl_path.resolve())
+        _tgt_norm = _os.path.normpath(_tgt)
         defines: List[str] = []
         for _d in _ctx_defines_raw:
             if _d not in defines:
@@ -199,11 +208,13 @@ def _find_slang_context(
             if _d not in _incs:
                 _incs.append(_d)
         # filelist 里的文件是权威列表；目标文件自身由调用方单独传入，排除
-        _files = [f for f in _ctx_files_raw if f != _tgt]
+        def _is_target(_f: str) -> bool:
+            return _f == _tgt or _f == _tgt_resolved or _os.path.normpath(_f) == _tgt_norm
+        _files = [f for f in _ctx_files_raw if not _is_target(f)]
         # `extra_staged` 是调用方额外暂存的文件（如测试夹具），仍然并入
         for f in (extra_staged or []):
             _fs = str(f)
-            if _fs != _tgt and _fs not in _files:
+            if not _is_target(_fs) and _fs not in _files:
                 _files.append(_fs)
         return _files, _incs, defines
 
