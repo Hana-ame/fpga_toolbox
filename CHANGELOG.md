@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **282** · [审计 P0-2 跨接口协同序列：确认缺口，本轮收尾](changelog/282-p0-2-cross-interface-gap-confirmed.md)
 - **281** · [审计二.2 最后一环：register_rules 路径不支持跨接口协同序列（审计 P0-2，已确认未修）](changelog/281-register-rules-cross-interface-gap.md)
 - **272** · [采样语义修复第 N 次尝试：回退到可编译状态，诚实标注未修](changelog/272-revert-to-compilable-state.md)
 - **271** · [核实审计一.1 核心子项「-D 宏定义影响 AST」已修](changelog/271-ifdef-affects-ast-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **263** · [值序列比对也失败：采样语义不匹配（审计 P2，已确认未修）](changelog/263-value-sequence-compare-also-fails.md)
 - **262** · [采样错位比对：容忍一拍不够，已回退（审计 P2）](changelog/262-sampling-skew-tolerate-one-cycle-insufficient.md)
 - **261** · [基线（无变异无反压）比对也 `ok=False`：采样语义不匹配（审计 P2，已确认未修）](changelog/261-baseline-compare-also-fails.md)
-- **260** · [核实审计二.3「实例参数传播」已修](changelog/260-instance-param-propagation-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
