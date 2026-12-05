@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **262** · [采样错位比对：容忍一拍不够，已回退（审计 P2）](changelog/262-sampling-skew-tolerate-one-cycle-insufficient.md)
 - **261** · [基线（无变异无反压）比对也 `ok=False`：采样语义不匹配（审计 P2，已确认未修）](changelog/261-baseline-compare-also-fails.md)
 - **260** · [核实审计二.3「实例参数传播」已修](changelog/260-instance-param-propagation-verified.md)
 - **259** · [核实审计一.3「VHDL 混合工程」已修](changelog/259-vhdl-mixed-project-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **249** · [审计 P2 变异回归闭环已确认完整（端到端测试未补）](changelog/249-p2-mutation-loop-confirmed-complete.md)
 - **248** · [彻底更正 244/247：`compare_replay_observed` 工作正常](changelog/248-correct-244-247-compare-works.md)
 - **247** · [244 的 `checked=0` 缺口**未被 246 间接解决**（审计 P2）](changelog/247-244-gap-not-resolved-upstream.md)
-- **246** · [`parse_vcd_traces` 把模块参数当成信号捕获（审计 P2，已修）](changelog/246-parse-vcd-params-as-signals.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
