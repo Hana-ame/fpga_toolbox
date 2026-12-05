@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **293** · [核实审计二.3「实例参数传播」已修](changelog/293-instance-param-propagation-verified.md)
 - **292** · [核实审计二.1「非标准接口无抽象被 tie 死」已修](changelog/292-generic-iface-abstraction-verified.md)
 - **291** · [核实审计二.2「SV interface/struct 未展开」已修](changelog/291-sv-interface-struct-expansion-verified.md)
 - **290** · [核实审计一.4「多时钟/多复位锁死多域模块」已修](changelog/290-multi-clock-domains-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **284** · [审计 P2 变异回归比对段：本轮收尾（round 88）](changelog/284-compare-gap-confirmed-wrapup-r88.md)
 - **283** · [审计 P0-2 跨接口协同序列：本轮收尾（round 83）](changelog/283-p0-2-cross-interface-wrapup-r83.md)
 - **282** · [审计 P0-2 跨接口协同序列：确认缺口，本轮收尾](changelog/282-p0-2-cross-interface-gap-confirmed.md)
-- **281** · [审计二.2 最后一环：register_rules 路径不支持跨接口协同序列（审计 P0-2，已确认未修）](changelog/281-register-rules-cross-interface-gap.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
