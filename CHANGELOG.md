@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **309** · [Immediate 三项外部审查修复（nan 绕过 / eval DoS / scp）](changelog/309-immediate-audit-fixes.md)
 - **308** · [README 32 工具表补全 emit_harness / trace_replay 等 5 个](changelog/308-readme-tool-table-completed.md)
 - **307** · [CI 首次全绿：串起三处降级矩阵真实失败](changelog/307-ci-green-first-time.md)
 - **306** · [修复 builtin 解析器匿名 inline struct 端口名解析错误](changelog/306-builtin-parser-anon-struct-fixed.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **300** · [核实审计一.1「大规模索引开销」已有工程缓解](changelog/300-index-scalability-verified.md)
 - **299** · [核实审计一.1「同名 header 按 basename 覆盖」已修](changelog/299-same-basename-header-verified.md)
 - **298** · [核实审计三.1「Master DUT 因方向不符被拒」已修](changelog/298-master-view-dut-verified.md)
-- **297** · [核实审计 P0-2「跨接口协同序列」已打通（emit_harness phases）](changelog/297-phases-cross-interface-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
