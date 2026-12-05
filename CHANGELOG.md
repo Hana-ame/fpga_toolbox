@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **295** · [核实审计 P0-2「可组合多端口夹具底座」已修](changelog/295-composable-multiport-harness-verified.md)
 - **294** · [核实审计二.3 后半「控制依赖视图」已修](changelog/294-control-dependency-gated-by-verified.md)
 - **293** · [核实审计二.3「实例参数传播」已修](changelog/293-instance-param-propagation-verified.md)
 - **292** · [核实审计二.1「非标准接口无抽象被 tie 死」已修](changelog/292-generic-iface-abstraction-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **286** · [审计 P2 基线比对 mismatch=0 落地（round 91-95）](changelog/286-trace-replay-baseline-mismatch-zero.md)
 - **285** · [审计 P2 变异回归比对段：本轮收尾（round 89）](changelog/285-compare-gap-confirmed-wrapup-r89.md)
 - **284** · [审计 P2 变异回归比对段：本轮收尾（round 88）](changelog/284-compare-gap-confirmed-wrapup-r88.md)
-- **283** · [审计 P0-2 跨接口协同序列：本轮收尾（round 83）](changelog/283-p0-2-cross-interface-wrapup-r83.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
