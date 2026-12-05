@@ -58,6 +58,7 @@ python3 -m fpga_toolbox list   # 等价的模块入口
 | 14–17 | `parse_uvm_log` / `parse_dc_pt_qor` / `aggregate_seed_medians` / `generate_remote_run_script` | 商业 EDA 日志解析（VCS/UVM、DC/PT QoR）、多 seed 中位数聚合、远端启动脚本生成 —— 均无需 EDA 许可证 |
 | 18 | `suggest_mutations` | 自动生成变异规格：解析 RTL 按结构产出 `mutation_runner` 可直接消费的变异（比较/边界/逻辑/位运算算子），解决手写 `mutations.yaml` 成本高 |
 | 19–27 | `coverage_gate` / `parse_vivado_qor` / `parse_yosys_stat` / `parse_yosys_lint` / `run_yosys_lint` / `detect_cdc`（含多 bit 总线逐 bit 同步 `E093`、异步复位跨域 `E094`） / `run_formal` / `clean_pt_netlist`（见 12 行）/ **`lint_constraints`** | EDA 控制面：覆盖率门禁、厂商 QoR 解析、综合 lint、CDC 检测、形式验证，以及 **XDC/SDC 约束防静默通过 lint**（拼错端口/无时钟/引用未创建时钟） |
+| 28–32 | **`emit_harness`** / **`trace_replay`** / **`compare_harness_transactions`** / **`diagnose_waveform`** / **`parse_openlane_qor`** | 分段测试夹具底座：`emit_harness` 机械绑定**每一个** DUT 端口（零悬空，区别于 `emit_testbench` 只驱动单一协议、其余端口悬空），按每个接口的协议与角色（Master/Slave）挂 BFM，支持 `phases` 多阶段编排（先配寄存器 → 再并发灌数据流）、多时钟各自翻转；`trace_replay` 切面录制→回放→比对（支持随机反压注入与参数变异，`compare_replay_observed` 跳过 X/Z 并容忍一拍偏移、保留判别真变异的能力）；`compare_harness_transactions` 解析 `HARNESS_TXN` 与 golden model 对账；`diagnose_waveform` 见协议能力表；`parse_openlane_qor` 见 `E106–E108` |
 
 ### 多总线原生测试台（`protocol=`）
 
