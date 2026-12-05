@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **287** · [核实审计一.2「依赖闭包断链」已修](changelog/287-dep-closure-e2e-verified.md)
 - **286** · [审计 P2 基线比对 mismatch=0 落地（round 91-95）](changelog/286-trace-replay-baseline-mismatch-zero.md)
 - **285** · [审计 P2 变异回归比对段：本轮收尾（round 89）](changelog/285-compare-gap-confirmed-wrapup-r89.md)
 - **284** · [审计 P2 变异回归比对段：本轮收尾（round 88）](changelog/284-compare-gap-confirmed-wrapup-r88.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **273** · [按值序列比对（过滤 X）仍失败：多拍错位（审计 P2）](changelog/273-value-sequence-compare-also-fails.md)
 - **272** · [采样语义修复第 N 次尝试：回退到可编译状态，诚实标注未修](changelog/272-revert-to-compilable-state.md)
 - **271** · [核实审计一.1 核心子项「-D 宏定义影响 AST」已修](changelog/271-ifdef-affects-ast-verified.md)
-- **269** · [核实审计一.3 中间子项「挂载原语仿真库路径」可经 filelist 满足](changelog/269-lib-path-via-filelist-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
