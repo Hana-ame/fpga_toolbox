@@ -1019,6 +1019,98 @@ endmodule
         f"{(r2['data'] or {}).get('backpressure')}")
 
 
+def test_parameters_are_not_captured_as_signals(tmp_path: Path) -> None:
+    """模块**参数**（`parameter` 类型）不得被当成信号捕获。
+
+    ## 实测缺陷（审计 P2「切面录制回放」）
+
+    `$dumpvars(0, tb)` 会把模块**参数**也 dump 进 VCD：
+
+        $var parameter 32 ) STEP $end
+        $var parameter 32 * WIDTH $end
+
+    参数是**编译期常量**（整次仿真值不变），旧实现不区分参数与信号，
+    把它们当信号捕获，导致：
+
+      * **污染时钟识别**：`find_clock_edges` 可能在参数里找一个从不翻转的
+        "时钟"，导致 `edges` 数量不对（实测 8 -> **3**，丢掉 5 个时钟沿）；
+      * **污染采样**：`sample_at_edges` 会给参数也采一份值，而
+        `rec["signals"]` 里就混进了 `STEP`/`WIDTH`；
+      * 连锁：`compare_replay_observed` 返回 `checked=0, ok=True`
+        （没检查任何样本却报通过 —— 假通过）。
+
+    判据（缺一条都漏缺陷）：
+      1. 参数（`STEP`/`WIDTH`）**不得**出现在 `cap.signals`；
+      2. 真实信号（`clk`/`din`/`dout`/`r`/...）**一个都不能少**；
+      3. `edges` 数量恢复正常（8 个，不是被污染后的 3 个）。
+    """
+    import subprocess as _sp
+    from pathlib import Path as _P
+
+    from fpga_toolbox.trace_replay import find_clock_edges, parse_vcd_traces, sample_at_edges
+
+    rtl = tmp_path / "acc_p.sv"
+    rtl.write_text("""module acc_p #(parameter WIDTH = 8, parameter STEP = 1)(
+  input logic clk, input logic rst_n,
+  input  logic [WIDTH-1:0] din, input logic vin,
+  output logic [WIDTH-1:0] dout, output logic vout);
+  logic [WIDTH-1:0] r;
+  always_ff @(posedge clk) if (!rst_n) r <= 0;
+  else if (vin) r <= r + din * STEP;
+  assign dout = r; assign vout = vin;
+endmodule
+""")
+    tb = tmp_path / "tb.sv"
+    tb.write_text("""`timescale 1ns/1ps
+module tb;
+  logic clk = 0, rst_n = 0, vin = 0;
+  logic [7:0] din = 0, dout; logic vout;
+  acc_p #(.WIDTH(8), .STEP(1)) d(.clk(clk), .rst_n(rst_n), .din(din),
+                                 .vin(vin), .dout(dout), .vout(vout));
+  always #5 clk = ~clk;
+  initial begin
+    $dumpfile("trace.vcd"); $dumpvars(0, tb);
+    repeat(2) @(posedge clk); rst_n = 1;
+    @(posedge clk); din = 8'd3; vin = 1;
+    @(posedge clk); din = 8'd5; vin = 1;
+    @(posedge clk); vin = 0;
+    repeat(3) @(posedge clk); $finish;
+  end
+endmodule
+""")
+    _sp.run(["iverilog", "-g2012", "-o", str(tmp_path / "sim"),
+             str(tb), str(rtl)], check=True)
+    _sp.run([str(tmp_path / "sim")], cwd=str(tmp_path), check=True)
+    vcd = tmp_path / "trace.vcd"
+    assert vcd.is_file(), "VCD 未生成"
+
+    cap, _ = parse_vcd_traces(_P(str(vcd)), scope="tb.d")
+    sig_names = set(cap.signals.keys())
+
+    # 1. 参数不得混入
+    params_in = [k for k in sig_names if "STEP" in k or "WIDTH" in k]
+    assert not params_in, (
+        f"模块参数被当成信号捕获（会污染时钟识别与采样）: {params_in}")
+
+    # 2. 真实信号一个不能少
+    for want in ("tb.d.clk", "tb.d.din", "tb.d.dout", "tb.d.r",
+                 "tb.d.rst_n", "tb.d.vin", "tb.d.vout"):
+        assert want in sig_names, f"真实信号 {want} 丢失: {sorted(sig_names)}"
+
+    # 3. edges 数量恢复正常（修前被污染成 3 个）
+    edges = find_clock_edges(cap, "clk")
+    assert len(edges) == 8, (
+        f"时钟沿数量不对（应为 8，实际 {len(edges)}）—— 参数被当成信号会"
+        f"污染时钟识别，导致采样与比对全线异常")
+
+    # 4. 采样值正常（不因参数干扰而为空）
+    allv = sample_at_edges(cap, edges, dict(cap.signals))
+    dout_vals = [v for k, v in allv.items() if k.endswith("dout")]
+    assert dout_vals, "dout 采样为空"
+    assert any(v != "x" for v in dout_vals[0]), (
+        f"dout 采样全为 x: {dout_vals}")
+
+
 def main() -> int:
     test_sv_literal_conversion()
     test_infer_ports_and_module_returns_module_name()

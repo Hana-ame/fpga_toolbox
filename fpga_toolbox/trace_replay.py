@@ -264,6 +264,21 @@ def parse_vcd_traces(
             for cand_full, cand_w, cand_v in decls:
                 if not _in_scope(cand_full, scope, want):
                     continue
+                # **跳过 `parameter` 类型**（审计 P2）。
+                #
+                # `$dumpvars(0, tb)` 会把模块**参数**也 dump 进 VCD：
+                #     $var parameter 32 ) STEP $end
+                #     $var parameter 32 * WIDTH $end
+                # 参数是**编译期常量**，整次仿真值不变，把它们当信号捕获会：
+                #   * 污染时钟识别：`find_clock_edges` 可能在参数里找一个
+                #     从不翻转的"时钟"，导致 edges 数量不对（实测 8 -> 3）；
+                #   * 污染采样：`sample_at_edges` 会给参数也采一份值，
+                #     而 `rec["signals"]` 里就混进了 `STEP`/`WIDTH`。
+                # 实测：一个带 `STEP`/`WIDTH` 参数的累加器，
+                # `rec["signals"]` 为空、`compare_replay_observed` 返回
+                # `checked=0, ok=True`（假通过）。
+                if cand_v == "parameter":
+                    continue
                 tr = cap.signals.get(cand_full)
                 if tr is None:
                     tr = SignalTrace(full_name=cand_full, width=cand_w,
