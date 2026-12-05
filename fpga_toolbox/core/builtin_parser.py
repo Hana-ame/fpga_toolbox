@@ -259,6 +259,32 @@ class SVModuleParser:
                     if v in self._TYPE_WIDTH:
                         cur_wexpr, cur_w = str(self._TYPE_WIDTH[v]), self._TYPE_WIDTH[v]
                     idx += 1
+                elif v == "struct":
+                    # **匿名 inline struct 端口**：`input struct packed { ... } cfg`。
+                    # struct body `{...}` 里有 `logic en; logic [2:0] mode;` 等
+                    # 字段声明，若不整段跳过，下面的 tail_idents 循环会把 body
+                    # 里的 `logic`/字段名收进去，端口名就取成 body 里的某个
+                    # IDENT（实测 `input struct packed {logic en; ...} cfg` 被解析
+                    # 成端口名 `logic`，真正的端口名 `cfg` 丢失，struct_ports 为空）。
+                    # 跳过整个 `{...}`（_split_top 已保证本 item 内的 `{}` 配平），
+                    # 跳完后 idx 指向 `}` 之后的端口名 `cfg`。
+                    idx += 1
+                    if idx < len(item) and item[idx].value == "packed":
+                        idx += 1
+                    if idx < len(item) and item[idx].value == "{":
+                        depth = 0
+                        while idx < len(item):
+                            if item[idx].value == "{":
+                                depth += 1
+                            elif item[idx].value == "}":
+                                depth -= 1
+                                if depth == 0:
+                                    idx += 1
+                                    break
+                            idx += 1
+                    # 匿名 struct 的位宽纯文本无法求值（= 各字段之和），与 typedef
+                    # 端口约定一致记 width=0（「未解析」），避免下游按 1-bit 生成错宽度。
+                    cur_wexpr, cur_w = "struct", 0
                 elif v == "[":
                     _before = len(self.unresolved_ranges)
                     cur_wexpr, cur_w, idx = self._parse_range(item, idx, params)

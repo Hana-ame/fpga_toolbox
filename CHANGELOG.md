@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **306** · [修复 builtin 解析器匿名 inline struct 端口名解析错误](changelog/306-builtin-parser-anon-struct-fixed.md)
 - **305** · [修复 CI zero-EDA 矩阵两处真实失败](changelog/305-ci-zero-eda-failures-fixed.md)
 - **304** · [审计清单最终总览：各维度当前实现现状（286-303 实测）](changelog/304-audit-final-summary.md)
 - **303** · [核实审计三.1 后半「多接口 DUT 其余端口悬空」对 emit_testbench 成立](changelog/303-emit-testbench-multi-interface-dangling-confirmed.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **297** · [核实审计 P0-2「跨接口协同序列」已打通（emit_harness phases）](changelog/297-phases-cross-interface-verified.md)
 - **296** · [核实审计四「大波形性能瓶颈」已有 max_time 早停缓解](changelog/296-waveform-maxtime-earlystop-verified.md)
 - **295** · [核实审计 P0-2「可组合多端口夹具底座」已修](changelog/295-composable-multiport-harness-verified.md)
-- **294** · [核实审计二.3 后半「控制依赖视图」已修](changelog/294-control-dependency-gated-by-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
