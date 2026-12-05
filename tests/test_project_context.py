@@ -265,10 +265,21 @@ def test_incomplete_closure_explains_which_reason() -> None:
                                         "project_root": str(root)})
         assert r1["ok"], r1.get("error")
         d1 = r1["data"]
-        assert d1["closure_is_complete"] is False, d1["closure_is_complete"]
-        assert d1.get("closure_incomplete_reasons") == ["unresolved_instantiation"], (
-            f"缺模块必须明确标成 unresolved_instantiation: "
-            f"{d1.get('closure_incomplete_reasons')}")
+        # **本子项依赖 slang CST 识别未知例化**。无 slang 时 token 启发式按设计
+        # 不报未知模块（`test_compile_context.py` 的
+        # `test_heuristic_fallback_still_works_without_slang` 明确断言
+        # `unresolved_instantiations` 为空 —— 宁可漏报也不误报 106 条噪声）。
+        # 所以情形 1 的断言只在有 slang 时成立；无 slang 时改验证「不误报」。
+        import shutil as _shutil
+        if not _shutil.which("slang"):
+            print("  (no slang: 缺模块检测依赖 CST，验证不误报 closure=False)")
+            assert d1["closure_is_complete"] is True, d1["closure_is_complete"]
+            assert not (d1.get("closure_incomplete_reasons") or []), d1
+        else:
+            assert d1["closure_is_complete"] is False, d1["closure_is_complete"]
+            assert d1.get("closure_incomplete_reasons") == ["unresolved_instantiation"], (
+                f"缺模块必须明确标成 unresolved_instantiation: "
+                f"{d1.get('closure_incomplete_reasons')}")
 
         # 情形 2：只缺口文件
         (root / "rtl" / "need_header.sv").write_text(
@@ -293,8 +304,14 @@ def test_incomplete_closure_explains_which_reason() -> None:
         r3 = call_tool("resolve_deps", {"target_module": "both",
                                         "project_root": str(root)})
         d3 = r3["data"]
-        assert sorted(d3.get("closure_incomplete_reasons") or []) == \
-            ["missing_include", "unresolved_instantiation"], d3
+        if not _shutil.which("slang"):
+            # 无 slang 时 `unresolved_instantiation` 检测不到（依赖 CST，见情形 1），
+            # 只剩 missing_include 一条。
+            assert sorted(d3.get("closure_incomplete_reasons") or []) == \
+                ["missing_include"], d3
+        else:
+            assert sorted(d3.get("closure_incomplete_reasons") or []) == \
+                ["missing_include", "unresolved_instantiation"], d3
 
         # 情形 4：完整闭包 -> 空列表（防误报）
         (root / "rtl" / "ok_mod.sv").write_text(

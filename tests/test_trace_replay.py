@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -846,7 +847,7 @@ endmodule
             f"{rec.get('module')!r}")
 
 
-def test_w118_fires_when_explicit_inputs_omit_reset(tmp_path: Path) -> None:
+def test_w118_fires_when_explicit_inputs_omit_reset(tmp_path: Optional[Path] = None) -> None:
     """显式 `inputs` 漏列复位端口时必须告警 W118 —— 否则回放全程 X。
 
     ## 实测缺陷（审计 P2「切面录制回放」）
@@ -867,6 +868,11 @@ def test_w118_fires_when_explicit_inputs_omit_reset(tmp_path: Path) -> None:
       2. 自动识别（不传 inputs，rst_n 会被驱动）-> **无 W118**（防误报）。
     """
     from fpga_toolbox.registry import call_tool
+
+    # pytest 传 tmp_path fixture；直接 `python tests/test_trace_replay.py`
+    # 跑（CI 的 zero-EDA / no-slang 矩阵就是这条路）时无 fixture，自建一个。
+    if tmp_path is None:
+        tmp_path = Path(tempfile.mkdtemp(prefix="ftb_w118_"))
 
     vcd = tmp_path / "trace.vcd"
     vcd.write_text("""$date now $end
