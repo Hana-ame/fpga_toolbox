@@ -1099,6 +1099,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 ### 最近 12 条变更
 
 - **272** · [采样语义修复第 N 次尝试：回退到可编译状态，诚实标注未修](changelog/272-revert-to-compilable-state.md)
+- **269** · [核实审计一.3 中间子项「挂载原语仿真库路径」可经 filelist 满足](changelog/269-lib-path-via-filelist-verified.md)
 - **268** · [核实审计一.3 中间子项「挂载原语仿真库路径」](changelog/268-lib-path-alternative-verified.md)
 - **266** · [核实审计一.2「依赖闭包断链」已修](changelog/266-dep-closure-verified.md)
 - **265** · [深入澄清 captured 与 observed 的采样点差异（审计 P2）](changelog/265-captured-vs-observed-sampling-point.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **260** · [核实审计二.3「实例参数传播」已修](changelog/260-instance-param-propagation-verified.md)
 - **259** · [核实审计一.3「VHDL 混合工程」已修](changelog/259-vhdl-mixed-project-verified.md)
 - **254** · [核实审计 P1/二.3「端口 → 时钟/复位域」映射表已修](changelog/254-port-clock-domain-map-verified.md)
-- **253** · [核实审计一.1「slang_backend 仅向上爬 2 层找 *_pkg.sv/*_if.sv」](changelog/253-slang-search-depth-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
