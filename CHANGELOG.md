@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **290** · [核实审计一.4「多时钟/多复位锁死多域模块」已修](changelog/290-multi-clock-domains-verified.md)
 - **289** · [核实审计一.3「VHDL 混合工程识别」已修](changelog/289-vhdl-recognition-verified.md)
 - **288** · [核实审计一.3「厂商原语自动 Stub」已修](changelog/288-vendor-primitive-stub-verified.md)
 - **287** · [核实审计一.2「依赖闭包断链」已修](changelog/287-dep-closure-e2e-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **281** · [审计二.2 最后一环：register_rules 路径不支持跨接口协同序列（审计 P0-2，已确认未修）](changelog/281-register-rules-cross-interface-gap.md)
 - **275** · [审计 P2 变异回归比对段：本轮收尾（round 87）](changelog/275-compare-gap-confirmed-wrapup-r87.md)
 - **274** · [审计 P2 变异回归比对段：本轮收尾（round 86）](changelog/274-compare-gap-confirmed-wrapup-r86.md)
-- **273** · [按值序列比对（过滤 X）仍失败：多拍错位（审计 P2）](changelog/273-value-sequence-compare-also-fails.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
