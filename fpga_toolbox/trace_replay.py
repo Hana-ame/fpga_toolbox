@@ -861,7 +861,8 @@ def render_replay_driver(
             for nm in _driven_ins:
                 L.append(f"{_ind}{nm} <= _v_{nm};")
         for name in sorted(outs):
-            L.append(f"{_ind}observed_{name}[edge_idx] <= {name}_cur;")
+            L.append(f"{_ind}#1;")
+            L.append(f"{_ind}observed_{name}[edge_idx] = {name}_cur;")
         L.append(f"{_ind}edge_idx <= edge_idx + 1;")
         if _pause_expr:
             L.append("      end")
@@ -888,7 +889,8 @@ def render_replay_driver(
         L.append(f"{_ind}  default: ;")
         L.append(f"{_ind}endcase")
         for name in sorted(outs):
-            L.append(f"{_ind}observed_{name}[edge_idx] <= {name}_cur;")
+            L.append(f"{_ind}#1;")
+            L.append(f"{_ind}observed_{name}[edge_idx] = {name}_cur;")
         L.append(f"{_ind}edge_idx <= edge_idx + 1;")
         if _pause_expr:
             L.append("      end")
