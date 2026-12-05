@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **247** · [244 的 `checked=0` 缺口**未被 246 间接解决**（审计 P2）](changelog/247-244-gap-not-resolved-upstream.md)
 - **246** · [`parse_vcd_traces` 把模块参数当成信号捕获（审计 P2，已修）](changelog/246-parse-vcd-params-as-signals.md)
 - **245** · [`trace_replay` 的 `signals` 为空（`compare_replay_observed` 的 `checked=0` 根因，审计 P2）](changelog/245-trace-signals-empty-params-captured.md)
 - **244** · [`compare_replay_observed` 没检查任何样本却报 `ok=True`（审计 P2，已确认未修）](changelog/244-compare-replay-checked-zero.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **238** · [反压开启时报告层没说明"观测值会偏离录制值"](changelog/238-backpressure-report-value-exact.md)
 - **237** · [反压注入时 driver 头部注释是误导的（审计 P2）](changelog/237-backpressure-header-warning.md)
 - **236** · [回放 driver 漏驱复位 → 全程 X 无告警（审计 P2）](changelog/236-replay-driver-missing-reset.md)
-- **235** · [`index_repo` 的模块限定参数键不被 `extract_interfaces` 接受](changelog/235-module-qualified-param-key.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
