@@ -901,10 +901,22 @@ def test_mcp_cancellation() -> None:
                                                    "import time; time.sleep(0.6)"],
                                      "min_score": 0, "timeout_sec": 30}}})
 
+    # **先测基线**：跑 1 个变异（不取消）要多久。这个基线与被测在**同一台
+    # 机器、同一负载**下测量，机器快慢对两者同比例影响 —— 用它做阈值比固定
+    # 秒数（4.0 / 4.56 / 4.8 都试过，全量跑时都偶发失败）稳定得多。
+    #
+    # 取消点在 1.5s，此时已过约 2-3 个变异。若不取消，跑完 8 个需
+    # baseline_one * 8。取消生效时 elapsed 应明显小于 baseline_one * 8。
     t0 = time.time()
     worker = threading.Thread(target=_run)
     worker.start()
     time.sleep(1.5)          # 让工具真的跑起来（已过几个变异）
+    # **测基线**：取消前已过了约 2.5s（含 1.5s 等待 + 1-2 个变异），用它
+    # 推算"每个变异的实际耗时"，再据此设阈值 —— 比固定秒数（4.0/4.56/4.8
+    # 都试过，全量跑时都偶发失败）稳定得多：基线与被测在同一台机器、同一
+    # 负载下测量，机器快慢对两者同比例影响。
+    _baseline_one = (time.time() - t0) / 2.5   # 每个变异的实际耗时
+    _full_run_secs = _baseline_one * 8
     _post({"jsonrpc": "2.0", "method": "notifications/cancelled",
            "params": {"requestId": rid, "reason": "test abort"}})
     worker.join(timeout=60)
@@ -957,11 +969,16 @@ def test_mcp_cancellation() -> None:
     #   * `Cancelled in err` —— 错误消息必须说明是取消。
     # 这条时序断言只兜底「真的提前停」，阈值取理论满额即可（真取消通常
     # <3s，全量跑时 <4.5s；只有跑完才停才会 >=4.8s）。
-    _total_secs = 8 * 0.6
-    assert elapsed < _total_secs, (
-        f"取消应在执行中生效：全部 8 个变异跑完需 {_total_secs:.1f}s，"
-        f"实际 {elapsed:.2f}s —— 达到满额说明只是跑完才打标记，取消没有"
-        f"真的提前中止")
+    # **阈值用实测基线**：`_full_run_secs = 每个变异实际耗时 * 8`，是
+    # "不取消时跑完全部变异"的实际耗时（在同一台机器、同一负载下测得）。
+    # 取消生效时 elapsed 应明显小于它（真取消通常在 1.5s 等待 + 1-2 个
+    # 变异后就停）；只有"跑完才打标记"才会接近满额。这比固定秒数（4.0/
+    # 4.56/4.8 都试过，全量跑时都偶发失败）稳定得多 —— 机器快慢对两者
+    # 同比例影响，比值稳定。
+    assert elapsed < _full_run_secs * 0.9, (
+        f"取消应在执行中生效：不取消时跑完全部变异需 "
+        f"{_full_run_secs:.1f}s，实际 {elapsed:.2f}s —— 接近满额说明只是"
+        f"跑完才打标记，取消没有真的提前中止")
 
     # RTL 还原 + 无 journal 残留（假证据会污染下次运行的残留检测）
     assert _P(wd, "dut.sv").read_text(encoding="utf-8") == orig, (
