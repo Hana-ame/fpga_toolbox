@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **307** · [CI 首次全绿：串起三处降级矩阵真实失败](changelog/307-ci-green-first-time.md)
 - **306** · [修复 builtin 解析器匿名 inline struct 端口名解析错误](changelog/306-builtin-parser-anon-struct-fixed.md)
 - **305** · [修复 CI zero-EDA 矩阵两处真实失败](changelog/305-ci-zero-eda-failures-fixed.md)
 - **304** · [审计清单最终总览：各维度当前实现现状（286-303 实测）](changelog/304-audit-final-summary.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **298** · [核实审计三.1「Master DUT 因方向不符被拒」已修](changelog/298-master-view-dut-verified.md)
 - **297** · [核实审计 P0-2「跨接口协同序列」已打通（emit_harness phases）](changelog/297-phases-cross-interface-verified.md)
 - **296** · [核实审计四「大波形性能瓶颈」已有 max_time 早停缓解](changelog/296-waveform-maxtime-earlystop-verified.md)
-- **295** · [核实审计 P0-2「可组合多端口夹具底座」已修](changelog/295-composable-multiport-harness-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
