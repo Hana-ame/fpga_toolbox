@@ -198,6 +198,14 @@ def _find_slang_context(
         import os as _os
         _tgt_resolved = str(rtl_path.resolve())
         _tgt_norm = _os.path.normpath(_tgt)
+        # **原始（未 resolve）形式也要比**：Windows 上 `Path.resolve()` 会把
+        # 临时目录展开成 8.3 短名（`C:\Users\RUNNER~1\...`），而 ctx.rtl_files
+        # 里的路径是调用方构造的**原始长名**（`C:\Users\runneradmin\...`）。两者
+        # 字符串和 normpath 都不同，只用 resolve 形式比对就匹配不上，目标文件
+        # 仍漏进 extra_files（实测 Windows invariant gate 失败）。比较基准加入
+        # 原始 rtl_path 的字符串与 normpath 形式。
+        _tgt_raw = str(rtl_path)
+        _tgt_raw_norm = _os.path.normpath(_tgt_raw)
         defines: List[str] = []
         for _d in _ctx_defines_raw:
             if _d not in defines:
@@ -209,7 +217,9 @@ def _find_slang_context(
                 _incs.append(_d)
         # filelist 里的文件是权威列表；目标文件自身由调用方单独传入，排除
         def _is_target(_f: str) -> bool:
-            return _f == _tgt or _f == _tgt_resolved or _os.path.normpath(_f) == _tgt_norm
+            _fn = _os.path.normpath(_f)
+            return (_f in (_tgt, _tgt_resolved, _tgt_raw)
+                    or _fn in (_tgt_norm, _tgt_raw_norm))
         _files = [f for f in _ctx_files_raw if not _is_target(f)]
         # `extra_staged` 是调用方额外暂存的文件（如测试夹具），仍然并入
         for f in (extra_staged or []):
