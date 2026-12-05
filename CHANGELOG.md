@@ -1101,6 +1101,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **283** · [审计 P0-2 跨接口协同序列：本轮收尾（round 83）](changelog/283-p0-2-cross-interface-wrapup-r83.md)
 - **282** · [审计 P0-2 跨接口协同序列：确认缺口，本轮收尾](changelog/282-p0-2-cross-interface-gap-confirmed.md)
 - **281** · [审计二.2 最后一环：register_rules 路径不支持跨接口协同序列（审计 P0-2，已确认未修）](changelog/281-register-rules-cross-interface-gap.md)
+- **274** · [审计 P2 变异回归比对段：本轮收尾（round 86）](changelog/274-compare-gap-confirmed-wrapup-r86.md)
 - **273** · [按值序列比对（过滤 X）仍失败：多拍错位（审计 P2）](changelog/273-value-sequence-compare-also-fails.md)
 - **272** · [采样语义修复第 N 次尝试：回退到可编译状态，诚实标注未修](changelog/272-revert-to-compilable-state.md)
 - **271** · [核实审计一.1 核心子项「-D 宏定义影响 AST」已修](changelog/271-ifdef-affects-ast-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **266** · [核实审计一.2「依赖闭包断链」已修](changelog/266-dep-closure-verified.md)
 - **265** · [深入澄清 captured 与 observed 的采样点差异（审计 P2）](changelog/265-captured-vs-observed-sampling-point.md)
 - **264** · [审计 P2 变异回归比对段：确认缺口，本轮收尾](changelog/264-compare-gap-confirmed-wrapup.md)
-- **263** · [值序列比对也失败：采样语义不匹配（审计 P2，已确认未修）](changelog/263-value-sequence-compare-also-fails.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
