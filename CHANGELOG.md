@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **304** · [审计清单最终总览：各维度当前实现现状（286-303 实测）](changelog/304-audit-final-summary.md)
 - **303** · [核实审计三.1 后半「多接口 DUT 其余端口悬空」对 emit_testbench 成立](changelog/303-emit-testbench-multi-interface-dangling-confirmed.md)
 - **302** · [核实审计三.1「emit_testbench 固定 Slave，Master 被拒」确认成立](changelog/302-emit-testbench-master-rejection-confirmed.md)
 - **301** · [核实审计二.2「slang AST 展开 interface/struct」已修](changelog/301-slang-ast-interface-expansion-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **295** · [核实审计 P0-2「可组合多端口夹具底座」已修](changelog/295-composable-multiport-harness-verified.md)
 - **294** · [核实审计二.3 后半「控制依赖视图」已修](changelog/294-control-dependency-gated-by-verified.md)
 - **293** · [核实审计二.3「实例参数传播」已修](changelog/293-instance-param-propagation-verified.md)
-- **292** · [核实审计二.1「非标准接口无抽象被 tie 死」已修](changelog/292-generic-iface-abstraction-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
