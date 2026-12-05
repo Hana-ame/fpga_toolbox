@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **249** · [审计 P2 变异回归闭环已确认完整（端到端测试未补）](changelog/249-p2-mutation-loop-confirmed-complete.md)
 - **248** · [彻底更正 244/247：`compare_replay_observed` 工作正常](changelog/248-correct-244-247-compare-works.md)
 - **247** · [244 的 `checked=0` 缺口**未被 246 间接解决**（审计 P2）](changelog/247-244-gap-not-resolved-upstream.md)
 - **246** · [`parse_vcd_traces` 把模块参数当成信号捕获（审计 P2，已修）](changelog/246-parse-vcd-params-as-signals.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **240** · [更正 239 的「八进制」误判 + trace.json 加 `value_base` 字段](changelog/240-correct-239-octal-misjudgment.md)
 - **239** · [captured 与 observed 的值格式/对齐不一致（审计 P2，已确认未修）](changelog/239-captured-vs-observed-format-mismatch.md)
 - **238** · [反压开启时报告层没说明"观测值会偏离录制值"](changelog/238-backpressure-report-value-exact.md)
-- **237** · [反压注入时 driver 头部注释是误导的（审计 P2）](changelog/237-backpressure-header-warning.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
