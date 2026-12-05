@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **254** · [核实审计 P1/二.3「端口 → 时钟/复位域」映射表已修](changelog/254-port-clock-domain-map-verified.md)
 - **253** · [核实审计一.1「slang_backend 仅向上爬 2 层找 *_pkg.sv/*_if.sv」](changelog/253-slang-search-depth-verified.md)
 - **252** · [核实审计一.3「厂商原语/加密 IP 无法自动桩化」已修](changelog/252-stub-generation-verified.md)
 - **251** · [核实审计二.1「标准协议分类器覆盖不到」已修](changelog/251-canonical-vs-generic-iface-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **245** · [`trace_replay` 的 `signals` 为空（`compare_replay_observed` 的 `checked=0` 根因，审计 P2）](changelog/245-trace-signals-empty-params-captured.md)
 - **244** · [`compare_replay_observed` 没检查任何样本却报 `ok=True`（审计 P2，已确认未修）](changelog/244-compare-replay-checked-zero.md)
 - **243** · [`test_mcp_cancellation` 第三次 flaky：阈值改用理论满额](changelog/243-cancellation-flake-third-time.md)
-- **242** · [`trace.json` 加采样语义说明字段（审计 P2）](changelog/242-trace-json-sampling-semantics.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
