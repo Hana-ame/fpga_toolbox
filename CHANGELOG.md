@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **301** · [核实审计二.2「slang AST 展开 interface/struct」已修](changelog/301-slang-ast-interface-expansion-verified.md)
 - **300** · [核实审计一.1「大规模索引开销」已有工程缓解](changelog/300-index-scalability-verified.md)
 - **299** · [核实审计一.1「同名 header 按 basename 覆盖」已修](changelog/299-same-basename-header-verified.md)
 - **298** · [核实审计三.1「Master DUT 因方向不符被拒」已修](changelog/298-master-view-dut-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **292** · [核实审计二.1「非标准接口无抽象被 tie 死」已修](changelog/292-generic-iface-abstraction-verified.md)
 - **291** · [核实审计二.2「SV interface/struct 未展开」已修](changelog/291-sv-interface-struct-expansion-verified.md)
 - **290** · [核实审计一.4「多时钟/多复位锁死多域模块」已修](changelog/290-multi-clock-domains-verified.md)
-- **289** · [核实审计一.3「VHDL 混合工程识别」已修](changelog/289-vhdl-recognition-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
