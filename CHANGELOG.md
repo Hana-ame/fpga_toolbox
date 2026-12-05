@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **299** · [核实审计一.1「同名 header 按 basename 覆盖」已修](changelog/299-same-basename-header-verified.md)
 - **298** · [核实审计三.1「Master DUT 因方向不符被拒」已修](changelog/298-master-view-dut-verified.md)
 - **297** · [核实审计 P0-2「跨接口协同序列」已打通（emit_harness phases）](changelog/297-phases-cross-interface-verified.md)
 - **296** · [核实审计四「大波形性能瓶颈」已有 max_time 早停缓解](changelog/296-waveform-maxtime-earlystop-verified.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **290** · [核实审计一.4「多时钟/多复位锁死多域模块」已修](changelog/290-multi-clock-domains-verified.md)
 - **289** · [核实审计一.3「VHDL 混合工程识别」已修](changelog/289-vhdl-recognition-verified.md)
 - **288** · [核实审计一.3「厂商原语自动 Stub」已修](changelog/288-vendor-primitive-stub-verified.md)
-- **287** · [核实审计一.2「依赖闭包断链」已修](changelog/287-dep-closure-e2e-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
