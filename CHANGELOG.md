@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **252** · [核实审计一.3「厂商原语/加密 IP 无法自动桩化」已修](changelog/252-stub-generation-verified.md)
 - **251** · [核实审计二.1「标准协议分类器覆盖不到」已修](changelog/251-canonical-vs-generic-iface-verified.md)
 - **250** · [`test_mcp_cancellation` 第四次 flaky：阈值改用实测基线](changelog/250-cancellation-flake-fourth-time.md)
 - **249** · [审计 P2 变异回归闭环已确认完整（端到端测试未补）](changelog/249-p2-mutation-loop-confirmed-complete.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **243** · [`test_mcp_cancellation` 第三次 flaky：阈值改用理论满额](changelog/243-cancellation-flake-third-time.md)
 - **242** · [`trace.json` 加采样语义说明字段（审计 P2）](changelog/242-trace-json-sampling-semantics.md)
 - **241** · [更正 239/240 的采样语义误判 + trace.json 加采样语义说明](changelog/241-correct-sampling-semantics-misjudgment.md)
-- **240** · [更正 239 的「八进制」误判 + trace.json 加 `value_base` 字段](changelog/240-correct-239-octal-misjudgment.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
