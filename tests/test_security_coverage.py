@@ -1507,7 +1507,20 @@ def test_audit_f04_ssh_option_injection_rejected() -> None:
     script = (ok.get("data") or {}).get("script", "")
     assert "ssh -- $HOST" in script, (
         f"ssh must use a `--` option terminator as defence in depth; got:\n{script[:400]}")
-    assert "scp -- " in script, "scp must use a `--` option terminator"
+    # scp 同样要有 `--` 终止符（防 host 校验被绕过时后续参数被当成选项）。
+    # scp 命令现在通过 `SCP_CMD` 变量构建（与 ssh 并排，见 F-05：scp 必须与
+    # ssh 共用可选 RSA 标志），默认值是 `scp --`、RSA 分支是
+    # `scp -o...=... --`。判据：默认的 `SCP_CMD=` 行必须是 `scp --`（`--` 在
+    # 末尾 = 终止符），且调用处通过 `$SCP_CMD` 展开。
+    _scp_default = [ln for ln in script.splitlines()
+                    if ln.startswith("SCP_CMD=") and "if " not in ln]
+    assert _scp_default, f"no default SCP_CMD line found:\n{script[:500]}"
+    assert all(ln.rstrip().endswith('scp --"') for ln in _scp_default), (
+        f"scp must use a `--` option terminator as defence in depth; got:\n"
+        f"{_scp_default}")
+    assert "$SCP_CMD" in script, (
+        "scp invocation must go through $SCP_CMD so the `--` terminator and "
+        "the optional RSA flags stay in sync with ssh")
     # 不得**无条件**启用已弃用的 SHA-1 算法。`+ssh-rsa` 只允许出现在
     # 「用户显式设置 FPGA_TOOLBOX_ALLOW_SSH_RSA=1」的条件分支里。
     # 判据：默认的 `SSH_CMD="ssh -- $HOST"` 那行不能含 ssh-rsa。
