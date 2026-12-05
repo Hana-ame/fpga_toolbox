@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **264** · [审计 P2 变异回归比对段：确认缺口，本轮收尾](changelog/264-compare-gap-confirmed-wrapup.md)
 - **263** · [值序列比对也失败：采样语义不匹配（审计 P2，已确认未修）](changelog/263-value-sequence-compare-also-fails.md)
 - **262** · [采样错位比对：容忍一拍不够，已回退（审计 P2）](changelog/262-sampling-skew-tolerate-one-cycle-insufficient.md)
 - **261** · [基线（无变异无反压）比对也 `ok=False`：采样语义不匹配（审计 P2，已确认未修）](changelog/261-baseline-compare-also-fails.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **251** · [核实审计二.1「标准协议分类器覆盖不到」已修](changelog/251-canonical-vs-generic-iface-verified.md)
 - **250** · [`test_mcp_cancellation` 第四次 flaky：阈值改用实测基线](changelog/250-cancellation-flake-fourth-time.md)
 - **249** · [审计 P2 变异回归闭环已确认完整（端到端测试未补）](changelog/249-p2-mutation-loop-confirmed-complete.md)
-- **248** · [彻底更正 244/247：`compare_replay_observed` 工作正常](changelog/248-correct-244-247-compare-works.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
