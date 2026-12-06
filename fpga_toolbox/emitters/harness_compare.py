@@ -247,13 +247,17 @@ def compare_transactions(
         result["matched"] = n
         return result
 
-    for i, (e, a) in enumerate(zip(exp, act)):
+    # B905：显式 strict=False。长度不等已在上面单独 return（"transaction count
+    # differs"），走到这里的 exp/act 必然等长；内层 dict(zip(keys, rec)) 的 keys
+    # 与记录字段数也可能不严格对应（记录可含额外字段）。显式写出意图，消除
+    # "zip 静默截断" 的隐患提示。
+    for i, (e, a) in enumerate(zip(exp, act, strict=False)):
         if e != a:
             result["ok"] = False
             result["first_mismatch"] = {
                 "index": i,
-                "expected": dict(zip(keys, e)),
-                "actual": dict(zip(keys, a)),
+                "expected": dict(zip(keys, e, strict=False)),
+                "actual": dict(zip(keys, a, strict=False)),
                 "reason": "transaction payload differs at this position",
             }
             result["matched"] = i
