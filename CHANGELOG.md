@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **310** · [emit_testbench 显式声明验证边界（verifies / does_not_verify）](changelog/310-emit-tb-verification-boundary.md)
 - **309** · [Immediate 三项外部审查修复（nan 绕过 / eval DoS / scp）](changelog/309-immediate-audit-fixes.md)
 - **308** · [README 32 工具表补全 emit_harness / trace_replay 等 5 个](changelog/308-readme-tool-table-completed.md)
 - **307** · [CI 首次全绿：串起三处降级矩阵真实失败](changelog/307-ci-green-first-time.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **301** · [核实审计二.2「slang AST 展开 interface/struct」已修](changelog/301-slang-ast-interface-expansion-verified.md)
 - **300** · [核实审计一.1「大规模索引开销」已有工程缓解](changelog/300-index-scalability-verified.md)
 - **299** · [核实审计一.1「同名 header 按 basename 覆盖」已修](changelog/299-same-basename-header-verified.md)
-- **298** · [核实审计三.1「Master DUT 因方向不符被拒」已修](changelog/298-master-view-dut-verified.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
