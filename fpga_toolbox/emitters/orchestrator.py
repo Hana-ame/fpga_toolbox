@@ -936,6 +936,28 @@ def emit_protocol_testbench(
             "clock_ports": _clocks,
             "reset_ports": _resets,
             "multi_clock_notes": _multi_clock_notes,
+            # **验证边界必须显式声明**。这份单协议 TB 验证的是**协议合规**
+            # （不死锁、握手守恒、拍数守恒、位宽/边界），**不验证数据变换的
+            # 正确性** —— 实测一个 `m_axis_tdata <= s_axis_tdata + 1`（握手
+            # 完全合规、数据错值）的设计，这份 TB 照样报 `PASS: 5 beats
+            # accepted`。不写清这条，调用方拿到那个绿 PASS 会误以为"整个模块
+            # 都对"。数据正确性要靠 golden model 比对（`trace_replay` 录制
+            # 回放 + `compare_harness_transactions`），那份能力不在这里。
+            "verifies": [
+                "protocol compliance: no handshake deadlock (VALID held without "
+                "READY)",
+                "handshake & beat accounting (beats accepted / dropped)",
+                "payload stability (tdata stable while VALID && !READY)",
+                "boundary fields (TKEEP / TLAST where the protocol has them)",
+            ],
+            "does_not_verify": [
+                "data transformation correctness: this TB checks the interface "
+                "handshake, not whether the DUT computes the right output values. "
+                "A design with a correct handshake but wrong datapath (e.g. "
+                "m_axis_tdata = s_axis_tdata + 1) will still report PASS here. "
+                "Use a golden model (trace_replay capture/replay + "
+                "compare_harness_transactions) to check data correctness.",
+            ],
         },
         diagnostics=_diags,
     )
