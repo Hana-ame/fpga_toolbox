@@ -31,27 +31,39 @@ from .tb_linter import tool_lint_tb
 from .visual_renderer import tool_render_visual_report
 
 
+def _check_a1(root: Path) -> Dict[str, Any]:
+    """A1: lint_tb 必须抓到 C1 时钟竞争与 R2 握手丢失。
+
+    故意造一个 `req` 拉高后 `ack` 永远不来的死锁测试台，验证 lint_tb 真的会
+    报 C1 + R2 —— 而不是只打印不判定的假通过。`root` 是本次审计的临时目录，
+    各检查用它建各自的子目录/文件（不跨检查共享内容）。
+    """
+    bad_tb = root / "tb_bad.sv"
+    bad_tb.write_text(
+        "module tb_bad;\n"
+        "  initial begin\n"
+        "    @(posedge ACLK);\n"
+        "    axi.AWVALID = 1'b1;\n"
+        "    if (axi.BVALID) begin axi.BREADY = 1'b0; end\n"
+        "  end\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    r_lint = tool_lint_tb(str(bad_tb))
+    codes = {d.get("code") for d in r_lint.get("diagnostics", [])}
+    a1_ok = (not r_lint["ok"]) and ("C1" in codes) and ("R2" in codes)
+    return {"id": "A1_LINT_FAULT_CATCH", "passed": a1_ok,
+            "detail": f"ok={r_lint['ok']} codes={sorted(codes)}"}
+
+
 def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="fpga_audit_") as td:
         root = Path(td)
 
         # A1: lint_tb must catch C1 clocking race & R2 handshake drop
-        bad_tb = root / "tb_bad.sv"
-        bad_tb.write_text(
-            "module tb_bad;\n"
-            "  initial begin\n"
-            "    @(posedge ACLK);\n"
-            "    axi.AWVALID = 1'b1;\n"
-            "    if (axi.BVALID) begin axi.BREADY = 1'b0; end\n"
-            "  end\n"
-            "endmodule\n",
-            encoding="utf-8",
-        )
-        r_lint = tool_lint_tb(str(bad_tb))
-        codes = {d.get("code") for d in r_lint.get("diagnostics", [])}
-        a1_ok = (not r_lint["ok"]) and ("C1" in codes) and ("R2" in codes)
-        checks.append({"id": "A1_LINT_FAULT_CATCH", "passed": a1_ok, "detail": f"ok={r_lint['ok']} codes={sorted(codes)}"})
+        # （已抽到模块级 _check_a1(root)，见函数文档）
+        checks.append(_check_a1(root))
 
         # A2: run_mutation must refuse residual unrestored mutation (E030)
         mut_dir = root / "mut_proj"
