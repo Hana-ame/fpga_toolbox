@@ -30,6 +30,15 @@ from .tb_emitter import tool_emit_testbench
 from .tb_linter import tool_lint_tb
 from .visual_renderer import tool_render_visual_report
 
+# A5/A6 共用的合成 sim.sh 日志（真实格式：`== sim: <name> (top=<top>) ==`）。
+# 提为模块级常量，两个检查都引用 —— 历史缺陷：正则要求套件名后紧跟 `==`，
+# 而真实日志是带 `(top=...)` 的格式，导致所有套件被误判 missing，反静默通过
+# 护栏形同虚设。此常量锁死真实格式。
+_REAL_LOG = (
+    "== sim: counter (top=tb_counter) ==\nPASS: all 20 checks passed\n"
+    "== sim: sv (top=tb_axi_apb_sv) ==\nPASS: sv testbench\n"
+)
+
 
 def _check_a1(root: Path) -> Dict[str, Any]:
     """A1: lint_tb 必须抓到 C1 时钟竞争与 R2 握手丢失。
@@ -99,6 +108,31 @@ def _check_a4(root: Path) -> Dict[str, Any]:
             "detail": f"ok={r_sb['ok']}"}
 
 
+def _check_a5() -> Dict[str, Any]:
+    """A5: verify_suite_identities 必须解析 sim.sh 真实格式日志，漏跑被精确抓出。
+
+    预期套件含一个「不会被跑到的」gaps，验证 missing 精确识别 + all_verified
+    为 False（不能假报警说全部核对完）。
+    """
+    a5 = verify_suite_identities(_REAL_LOG, ["counter", "sv", "gaps"])
+    a5_ok = (
+        a5["observed"].get("counter") == "PASS"
+        and a5["observed"].get("sv") == "PASS"
+        and a5["missing"] == ["gaps"]
+        and a5["all_verified"] is False
+    )
+    return {"id": "A5_SUITE_IDENTITY_REAL_FORMAT", "passed": a5_ok,
+            "detail": f"observed={a5['observed']} missing={a5['missing']}"}
+
+
+def _check_a6() -> Dict[str, Any]:
+    """A6: 全部预期套件齐且都 PASS 时必须 all_verified=True（不能假报警）。"""
+    a6 = verify_suite_identities(_REAL_LOG, ["counter", "sv"])
+    a6_ok = a6["all_verified"] is True and a6["missing"] == [] and a6["failed"] == []
+    return {"id": "A6_SUITE_IDENTITY_ALL_PASS", "passed": a6_ok,
+            "detail": f"all_verified={a6['all_verified']} missing={a6['missing']}"}
+
+
 def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="fpga_audit_") as td:
@@ -113,35 +147,11 @@ def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
         checks.append(_check_a3(root))
         checks.append(_check_a4(root))
 
-        # A5: verify_suite_identities 必须解析 sim.sh 真实格式日志，且漏跑被精确抓出。
-        # 这是 run_sim / normalize 的守门逻辑。历史缺陷：正则要求套件名后紧跟 `==`，
-        # 而真实日志是 `== sim: <name> (top=<top>) ==`，导致所有套件被误判 missing，
-        # 反静默通过护栏形同虚设。此检查锁死：真实格式能解析、漏跑能识别。
-        real_log = (
-            "== sim: counter (top=tb_counter) ==\nPASS: all 20 checks passed\n"
-            "== sim: sv (top=tb_axi_apb_sv) ==\nPASS: sv testbench\n"
-        )
-        a5 = verify_suite_identities(real_log, ["counter", "sv", "gaps"])
-        a5_ok = (
-            a5["observed"].get("counter") == "PASS"
-            and a5["observed"].get("sv") == "PASS"
-            and a5["missing"] == ["gaps"]
-            and a5["all_verified"] is False
-        )
-        checks.append({
-            "id": "A5_SUITE_IDENTITY_REAL_FORMAT",
-            "passed": a5_ok,
-            "detail": f"observed={a5['observed']} missing={a5['missing']}",
-        })
-
-        # A6: 全部预期套件齐且都 PASS 时必须 all_verified=True（不能假报警）
-        a6 = verify_suite_identities(real_log, ["counter", "sv"])
-        a6_ok = a6["all_verified"] is True and a6["missing"] == [] and a6["failed"] == []
-        checks.append({
-            "id": "A6_SUITE_IDENTITY_ALL_PASS",
-            "passed": a6_ok,
-            "detail": f"all_verified={a6['all_verified']} missing={a6['missing']}",
-        })
+        # A5 / A6: verify_suite_identities 必须解析 sim.sh 真实格式日志，且
+        # 漏跑被精确抓出（A5）、全部齐且都 PASS 时 all_verified=True（A6，
+        # 不能假报警）。已抽到模块级 _check_a5 / _check_a6（共用 _REAL_LOG）。
+        checks.append(_check_a5())
+        checks.append(_check_a6())
 
         # A7: run_sim 必须在 Verilator 版本不达标时显式拒绝（E020），不能静默跑。
         # 伪造一个 meets_min_version=False 的 EDA 环境，确认 E020 守卫生效。
