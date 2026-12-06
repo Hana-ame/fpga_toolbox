@@ -56,6 +56,49 @@ def _check_a1(root: Path) -> Dict[str, Any]:
             "detail": f"ok={r_lint['ok']} codes={sorted(codes)}"}
 
 
+def _check_a2(root: Path) -> Dict[str, Any]:
+    """A2: run_mutation 必须拒绝残留未还原的变异（E030）。
+
+    故意放一个事务日志，模拟「上次运行崩溃、没走完 finally」。残留判定是
+    证据驱动的：没有日志 = 没有未完成的变异 = 不可能是残留（否则干净文件
+    天然同时含 old/new 会被误判，见 check_residual_mutations 注释）。
+    """
+    mut_dir = root / "mut_proj"
+    mut_dir.mkdir()
+    (mut_dir / "dut.sv").write_text("assign y = a + b;\n", encoding="utf-8")
+    from .mutation_runner import _JOURNAL_NAME
+    (mut_dir / _JOURNAL_NAME).write_text("{}", encoding="utf-8")
+    spec = root / "muts.json"
+    spec.write_text('[{"id":"M01","file":"dut.sv","old":"a - b","new":"a + b","desc":"residual"}]',
+                    encoding="utf-8")
+    r_mut = tool_run_mutation(str(mut_dir), str(spec), ["python3", "-c", "pass"])
+    m_codes = {d.get("code") for d in r_mut.get("diagnostics", [])}
+    a2_ok = (not r_mut["ok"]) and ("E030" in m_codes)
+    return {"id": "A2_MUTATION_RESIDUAL_GUARD", "passed": a2_ok,
+            "detail": f"ok={r_mut['ok']} codes={sorted(m_codes)}"}
+
+
+def _check_a3(root: Path) -> Dict[str, Any]:
+    """A3: normalize_sim_result 必须拒绝无法识别的 JSON，而不是静默 PASS。"""
+    junk = root / "junk.json"
+    junk.write_text('{"foo": "bar"}', encoding="utf-8")
+    r_norm = tool_normalize_sim_result("audit_mod", cocotb_results_json=str(junk))
+    a3_ok = not r_norm["ok"]
+    return {"id": "A3_NORMALIZER_REJECT_JUNK", "passed": a3_ok,
+            "detail": f"ok={r_norm['ok']}"}
+
+
+def _check_a4(root: Path) -> Dict[str, Any]:
+    """A4: copy_sandbox 必须拒绝以工程根目录为目标。"""
+    proj = root / "proj"
+    proj.mkdir()
+    (proj / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
+    r_sb = tool_copy_sandbox(str(proj), ["a.sv"], str(proj))
+    a4_ok = not r_sb["ok"]
+    return {"id": "A4_SANDBOX_ROOT_GUARD", "passed": a4_ok,
+            "detail": f"ok={r_sb['ok']}"}
+
+
 def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="fpga_audit_") as td:
@@ -65,36 +108,10 @@ def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
         # （已抽到模块级 _check_a1(root)，见函数文档）
         checks.append(_check_a1(root))
 
-        # A2: run_mutation must refuse residual unrestored mutation (E030)
-        mut_dir = root / "mut_proj"
-        mut_dir.mkdir()
-        (mut_dir / "dut.sv").write_text("assign y = a + b;\n", encoding="utf-8")
-        # 必须放一个事务日志，模拟「上次运行崩溃、没走完 finally」。残留判定是
-        # 证据驱动的：没有日志 = 没有未完成的变异 = 不可能是残留（否则干净文件
-        # 天然同时含 old/new 会被误判，见 check_residual_mutations 注释）。
-        from .mutation_runner import _JOURNAL_NAME
-        (mut_dir / _JOURNAL_NAME).write_text("{}", encoding="utf-8")
-        spec = root / "muts.json"
-        spec.write_text('[{"id":"M01","file":"dut.sv","old":"a - b","new":"a + b","desc":"residual"}]', encoding="utf-8")
-        r_mut = tool_run_mutation(str(mut_dir), str(spec), ["python3", "-c", "pass"])
-        m_codes = {d.get("code") for d in r_mut.get("diagnostics", [])}
-        a2_ok = (not r_mut["ok"]) and ("E030" in m_codes)
-        checks.append({"id": "A2_MUTATION_RESIDUAL_GUARD", "passed": a2_ok, "detail": f"ok={r_mut['ok']} codes={sorted(m_codes)}"})
-
-        # A3: normalize_sim_result must reject unrecognized JSON instead of silent PASS
-        junk = root / "junk.json"
-        junk.write_text('{"foo": "bar"}', encoding="utf-8")
-        r_norm = tool_normalize_sim_result("audit_mod", cocotb_results_json=str(junk))
-        a3_ok = not r_norm["ok"]
-        checks.append({"id": "A3_NORMALIZER_REJECT_JUNK", "passed": a3_ok, "detail": f"ok={r_norm['ok']}"})
-
-        # A4: copy_sandbox must refuse targeting project root
-        proj = root / "proj"
-        proj.mkdir()
-        (proj / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
-        r_sb = tool_copy_sandbox(str(proj), ["a.sv"], str(proj))
-        a4_ok = not r_sb["ok"]
-        checks.append({"id": "A4_SANDBOX_ROOT_GUARD", "passed": a4_ok, "detail": f"ok={r_sb['ok']}"})
+        # A2 / A3 / A4 已抽到模块级 _check_a2/a3/a4(root)
+        checks.append(_check_a2(root))
+        checks.append(_check_a3(root))
+        checks.append(_check_a4(root))
 
         # A5: verify_suite_identities 必须解析 sim.sh 真实格式日志，且漏跑被精确抓出。
         # 这是 run_sim / normalize 的守门逻辑。历史缺陷：正则要求套件名后紧跟 `==`，
