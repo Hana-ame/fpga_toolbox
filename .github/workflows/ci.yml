@@ -184,6 +184,23 @@ jobs:
           python tests/test_waveform_diag.py
           python tests/test_eda_tools.py
 
+      # **以下 9 个测试文件此前在 CI 里被静默漏跑**：磁盘上有、但 ci.yml 的
+      # 分组步骤都没枚举它们。CI 只看退出码，没被枚举 = 永不执行 = 这些回归
+      # 里的断言（多时钟域、通用接口、实例参数传播、VHDL、filelist 上下文……）
+      # 形同虚设 —— 对一个"反静默通过"仓库是最讽刺的一类缺口。已逐个验证可
+      # 独立直跑（含 zero-EDA 环境）。新增测试文件时必须登记到本表。
+      - name: Domain regression suites (compile ctx / generic iface / multi-clk / params)
+        run: |
+          python tests/test_compile_context.py
+          python tests/test_generic_iface.py
+          python tests/test_multi_clock_domains.py
+          python tests/test_multi_port_harness.py
+          python tests/test_param_and_domain.py
+          python tests/test_real_project_layout.py
+          python tests/test_review_183_fixes.py
+          python tests/test_vhdl_support.py
+          python tests/test_vivado_qor_variants.py
+
       # 20 个风格差异很大的 RTL 变体 × 全部结构分析工具的批量 smoke。
       # 自造单个 fixture 与工具一起设计会系统性遗漏真实写法 —— 该规律已在本仓库
       # 生效三次（rst_ni 认不出 / Quartus 表格排版解析不出 / 死寄存器让时钟域消失）。
@@ -323,6 +340,17 @@ jobs:
           python tests/test_sv_iface_expand.py
           python tests/test_trace_replay.py
           python tests/test_cocotb_harness.py
+          # 这 9 个此前被静默漏跑（见主 matrix 同名步骤的说明），zero-EDA
+          # 降级矩阵同样要覆盖 —— 它们都已验证在无 slang/iverilog/verilator
+          # 时能独立直跑（缺工具的分支各自有守卫降级）。
+          python tests/test_generic_iface.py
+          python tests/test_multi_clock_domains.py
+          python tests/test_multi_port_harness.py
+          python tests/test_param_and_domain.py
+          python tests/test_real_project_layout.py
+          python tests/test_review_183_fixes.py
+          python tests/test_vhdl_support.py
+          python tests/test_vivado_qor_variants.py
           python scripts/check_fixtures_tracked.py
 
       # 零 EDA 下 Layer 3 应自动降级为 compileall，Layer 4 应把「必须 fork
