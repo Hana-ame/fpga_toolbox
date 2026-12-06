@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **323** · [changelog 改号导致 CI 校验失败：未跟踪文件的 mv 陷阱](changelog/323-changelog-rename-pitfall.md)
 - **322** · [self_auditor A1 拆为独立函数，验证拆分模式](changelog/322-self-auditor-a1-extraction.md)
 - **321** · [HTML 块拆分会引入循环导入：收益不抵代价，已回退](changelog/321-html-split-circular-import.md)
 - **320** · [拆出 multi_port.py 的悬空端口校验到 harness_verify.py](changelog/320-harness-verify-split.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **314** · [尝试拆出 multi_port 的 HTML 报告块：不是干净边界，已回退](changelog/314-html-split-not-clean.md)
 - **313** · [拆出 multi_port.py 事务比对到 harness_compare.py](changelog/313-multi-port-split-harness-compare.md)
 - **312** · [CI 加测试发现完整性门禁，防新增测试被静默漏跑](changelog/312-ci-test-discovery-gate.md)
-- **311** · [CI 静默漏跑 9 个测试文件](changelog/311-ci-silent-test-omission.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
