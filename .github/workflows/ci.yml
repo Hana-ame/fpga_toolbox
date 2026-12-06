@@ -313,6 +313,13 @@ jobs:
           done
           echo "confirmed: slang/verilator/ruff absent"
 
+      # **测试发现完整性**：磁盘上每个 tests/test_*.py 都必须在 ci.yml 里被
+      # 枚举，否则它永不执行、里面的断言形同虚设（实测漏过 9 个，见
+      # changelog 311）。放在最先跑的 zero-EDA job 里，新增测试文件漏登记
+      # 会被当场报红，而不是等某个矩阵碰巧跑到。
+      - name: Test discovery completeness (no silently-skipped test files)
+        run: python scripts/check_test_discovery.py
+
       - name: Core suites in degraded mode
         run: |
           python tests/test_regression.py
