@@ -1107,6 +1107,10 @@ def tool_resolve_deps(
                                 elif _pt.direction == "output":
                                     _outs.add(_pt.name)
                     except Exception:      # noqa: BLE001
+                        # 尽力补全端口方向/位宽（用于 stub 生成与驱动）。这是
+                        # **辅助信息**：失败时 _widths/_ins/_outs 留空，下游
+                        # 按缺省宽度处理，不影响模块发现与依赖闭包等主结论。
+                        # 单个子模块文件解析失败不该阻断整个闭包构建。
                         pass
                     _widths[_mname] = _wmap
                     _inputs[_mname] = _ins
