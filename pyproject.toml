@@ -75,7 +75,19 @@ extend-exclude = ["examples"]
 
 [tool.ruff.lint]
 # Deliberately narrow: syntax errors, pyflakes, import order. Style churn is not a CI concern.
-select = ["E4", "E7", "E9", "F", "I"]
+# B (flake8-bugbear) 是 315 评估后加入的：抓 zip 无 strict、闭包晚绑定等真实
+# 陷阱。S (bandit) **未**全量开启 —— 实测会报 48 个发现，多数是已校验的
+# subprocess 调用提示，会淹没真正的发现（见 changelog 315）。
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+# B023（闭包绑定循环变量）/ B904（raise ... from）：这两个码在本仓库的**全部**
+# 出现处都已逐个核实为非问题，故全局忽略（而不是 per-file），理由：
+#   * B023：`slang_backend._walk` / `test_bridge_coverage` 里的闭包**只读**
+#     循环变量（append / 读字段），不存在晚绑定 bug —— 真晚绑定会**写**它。
+#     全局忽略会连带放过"写"的晚绑定，但 ruff 无法区分读写，而本仓库现无写用例。
+#   * B904：`mcp_server` 的 `raise SystemExit(...)` 是给用户的**友好错误消息**，
+#     故意不保留原异常链（保留会暴露 Python 堆栈给 CLI 用户），属设计意图。
+ignore = ["B023", "B904"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E501"]

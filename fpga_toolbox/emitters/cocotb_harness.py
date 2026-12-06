@@ -758,7 +758,7 @@ def _clock_lines(plan: HarnessPlan) -> List[str]:
     第 i 个域取 10*(i+1)ns。
     """
     out: List[str] = []
-    for idx, c in enumerate(plan.clocks or []):
+    for _idx, c in enumerate(plan.clocks or []):
         ck = str(c.get("port") or "")
         if not ck:
             continue

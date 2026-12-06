@@ -457,7 +457,7 @@ def infer_stubs(
 
         for parent in parents:
             src = ""
-            for rel, txt in sources.items():
+            for _rel, txt in sources.items():
                 # 找到声明该父模块的文件
                 if re.search(r"\bmodule\s+" + re.escape(parent) + r"\b", txt):
                     src = txt

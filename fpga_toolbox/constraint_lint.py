@@ -413,7 +413,7 @@ def scan_constraint_file(
     # --- E102：引用了从未创建的时钟名 ---
     # create_clock 的 -name 就是时钟名；目标对象名也可作为隐式时钟名。
     valid_clock_names = set(created) | set(created_objects)
-    for ref, _ln, cmd in referenced:
+    for ref, _ln, _cmd in referenced:
         ref_norm = ref.strip("{}").strip()
         if not ref_norm:
             continue
