@@ -45,7 +45,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -2859,7 +2858,9 @@ def tool_emit_harness(
 # multi_port.py 曾长到 3100+ 行（审查 Medium-term 点名）。本模块保留这三个符号
 # 的 re-export，既有测试与 registry 的 `from .emitters.multi_port import ...`
 # 不受影响；新代码建议直接从 emitters.harness_compare 导入。
-from .harness_compare import (  # noqa: F401
+# （import 置于文件末尾是有意的兼容门面，故 noqa E402；三个符号是 re-export，
+#  故 noqa F401。）
+from .harness_compare import (  # noqa: E402,F401
     compare_transactions,
     parse_harness_transactions,
     tool_compare_harness_transactions,

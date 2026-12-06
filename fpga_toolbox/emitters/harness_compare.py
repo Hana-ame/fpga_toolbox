@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..core.types import err_result, ok_result
 
+
 def parse_harness_transactions(log_text: str, *,
                                observed_only: bool = True) -> List[Dict[str, Any]]:
     """从 harness 的 stdout 里解析出事务记录。
@@ -276,7 +277,6 @@ def tool_compare_harness_transactions(
     比对会让数量不符、报"传输数量不符"而根因是记录语义不同
     （changelog 221）。需要看全部握手事件时置 True。
     """
-    from ..core.types import err_result, ok_result
 
     if actual_txns is None and actual_log is None:
         return err_result(
