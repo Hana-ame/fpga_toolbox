@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **321** · [HTML 块拆分会引入循环导入：收益不抵代价，已回退](changelog/321-html-split-circular-import.md)
 - **320** · [拆出 multi_port.py 的悬空端口校验到 harness_verify.py](changelog/320-harness-verify-split.md)
 - **319** · [拆出 multi_port.py 的 HTML 模板常量到 harness_templates.py](changelog/319-html-templates-extracted.md)
 - **318** · [ruff 正式启用 B (bugbear) 规则](changelog/318-ruff-b-rule-enabled.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **312** · [CI 加测试发现完整性门禁，防新增测试被静默漏跑](changelog/312-ci-test-discovery-gate.md)
 - **311** · [CI 静默漏跑 9 个测试文件](changelog/311-ci-silent-test-omission.md)
 - **310** · [emit_testbench 显式声明验证边界（verifies / does_not_verify）](changelog/310-emit-tb-verification-boundary.md)
-- **309** · [Immediate 三项外部审查修复（nan 绕过 / eval DoS / scp）](changelog/309-immediate-audit-fixes.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
