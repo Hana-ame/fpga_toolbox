@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **315** · [harness_compare 的 zip 加显式 strict，消除 B905](changelog/315-zip-strict-b905.md)
 - **314** · [尝试拆出 multi_port 的 HTML 报告块：不是干净边界，已回退](changelog/314-html-split-not-clean.md)
 - **313** · [拆出 multi_port.py 事务比对到 harness_compare.py](changelog/313-multi-port-split-harness-compare.md)
 - **312** · [CI 加测试发现完整性门禁，防新增测试被静默漏跑](changelog/312-ci-test-discovery-gate.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **306** · [修复 builtin 解析器匿名 inline struct 端口名解析错误](changelog/306-builtin-parser-anon-struct-fixed.md)
 - **305** · [修复 CI zero-EDA 矩阵两处真实失败](changelog/305-ci-zero-eda-failures-fixed.md)
 - **304** · [审计清单最终总览：各维度当前实现现状（286-303 实测）](changelog/304-audit-final-summary.md)
-- **303** · [核实审计三.1 后半「多接口 DUT 其余端口悬空」对 emit_testbench 成立](changelog/303-emit-testbench-multi-interface-dangling-confirmed.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
