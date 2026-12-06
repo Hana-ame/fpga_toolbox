@@ -1183,12 +1183,16 @@ def tool_extract_interfaces(
                 try:
                     for _sname, _sdef in parse_struct_typedefs(_txt).items():
                         _struct_defs.setdefault(_sname, _sdef)
-                except Exception:      # noqa: BLE001
+                except Exception as _exc:      # noqa: BLE001
                     # 尽力收集：扫描目录里可能混着非本 DUT 的 struct 定义或
                     # 残缺文件，单个文件解析失败不该阻断整个 interface 抽取。
-                    # struct 字段缺失只会让 struct_ports 少一项（下游可见），
-                    # 不会静默改变其它端口的判定，故此处吞掉并继续。
-                    pass
+                    # struct 字段缺失只会让 struct_ports 少一项，不会静默改变
+                    # 其它端口的判定。**但要让降级可见**：append 进 parse_diags
+                    # （会以 W013 透传到 diagnostics），而不是纯 pass 吞掉 ——
+                    # 否则「struct 字段没展开」无从排查。
+                    parse_diags.append(
+                        f"struct typedef parse failed in "
+                        f"{_cf.name}: {_exc}")
             if "interface" not in _txt:
                 continue
             # 一个文件可能有多个 interface：逐个解析
