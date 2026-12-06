@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **317** · [struct typedef 解析失败从纯 pass 升级为可见降级（W013）](changelog/317-struct-typedef-visible-degrade.md)
 - **316** · [审计 7 处 except-pass：全部有意设计，补全 2 处缺失说明](changelog/316-except-pass-audit.md)
 - **315** · [harness_compare 的 zip 加显式 strict，消除 B905](changelog/315-zip-strict-b905.md)
 - **314** · [尝试拆出 multi_port 的 HTML 报告块：不是干净边界，已回退](changelog/314-html-split-not-clean.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **308** · [README 32 工具表补全 emit_harness / trace_replay 等 5 个](changelog/308-readme-tool-table-completed.md)
 - **307** · [CI 首次全绿：串起三处降级矩阵真实失败](changelog/307-ci-green-first-time.md)
 - **306** · [修复 builtin 解析器匿名 inline struct 端口名解析错误](changelog/306-builtin-parser-anon-struct-fixed.md)
-- **305** · [修复 CI zero-EDA 矩阵两处真实失败](changelog/305-ci-zero-eda-failures-fixed.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
