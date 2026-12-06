@@ -1099,6 +1099,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 ### 最近 12 条变更
 
 - **321** · [HTML 块拆分会引入循环导入：收益不抵代价，已回退](changelog/321-html-split-circular-import.md)
+- **321** · [self_auditor A1 拆为独立函数，验证拆分模式](changelog/321-self-auditor-a1-extraction.md)
 - **320** · [拆出 multi_port.py 的悬空端口校验到 harness_verify.py](changelog/320-harness-verify-split.md)
 - **319** · [拆出 multi_port.py 的 HTML 模板常量到 harness_templates.py](changelog/319-html-templates-extracted.md)
 - **318** · [ruff 正式启用 B (bugbear) 规则](changelog/318-ruff-b-rule-enabled.md)
