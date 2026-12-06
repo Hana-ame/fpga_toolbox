@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **319** · [拆出 multi_port.py 的 HTML 模板常量到 harness_templates.py](changelog/319-html-templates-extracted.md)
 - **318** · [ruff 正式启用 B (bugbear) 规则](changelog/318-ruff-b-rule-enabled.md)
 - **317** · [struct typedef 解析失败从纯 pass 升级为可见降级（W013）](changelog/317-struct-typedef-visible-degrade.md)
 - **316** · [审计 7 处 except-pass：全部有意设计，补全 2 处缺失说明](changelog/316-except-pass-audit.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **310** · [emit_testbench 显式声明验证边界（verifies / does_not_verify）](changelog/310-emit-tb-verification-boundary.md)
 - **309** · [Immediate 三项外部审查修复（nan 绕过 / eval DoS / scp）](changelog/309-immediate-audit-fixes.md)
 - **308** · [README 32 工具表补全 emit_harness / trace_replay 等 5 个](changelog/308-readme-tool-table-completed.md)
-- **307** · [CI 首次全绿：串起三处降级矩阵真实失败](changelog/307-ci-green-first-time.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
