@@ -1098,7 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
-- **326** · [A10-A12 拆分受阻：多行 append 块用行号切片太脆弱，已回退](changelog/326-a10-extraction-blocked.md)
+- **327** · [A10-A12 拆分受阻：多行 append 块用行号切片太脆弱，已回退](changelog/327-a10-extraction-blocked.md)
 - **326** · [self_auditor A7/A8/A9 拆为独立函数（含两个 monkeypatch 检查）](changelog/326-a7-a8-a9-extraction.md)
 - **325** · [self_auditor A5/A6 拆为独立函数（提 _REAL_LOG 模块级常量）](changelog/325-a5-a6-extraction.md)
 - **324** · [self_auditor A2/A3/A4 拆为独立函数（接 A1 模式）](changelog/324-a2-a3-a4-extraction.md)
@@ -1110,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **318** · [ruff 正式启用 B (bugbear) 规则](changelog/318-ruff-b-rule-enabled.md)
 - **317** · [struct typedef 解析失败从纯 pass 升级为可见降级（W013）](changelog/317-struct-typedef-visible-degrade.md)
 - **316** · [审计 7 处 except-pass：全部有意设计，补全 2 处缺失说明](changelog/316-except-pass-audit.md)
-- **315** · [harness_compare 的 zip 加显式 strict，消除 B905](changelog/315-zip-strict-b905.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
