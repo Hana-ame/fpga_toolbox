@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **325** · [self_auditor A5/A6 拆为独立函数（提 _REAL_LOG 模块级常量）](changelog/325-a5-a6-extraction.md)
 - **324** · [self_auditor A2/A3/A4 拆为独立函数（接 A1 模式）](changelog/324-a2-a3-a4-extraction.md)
 - **323** · [changelog 改号导致 CI 校验失败：未跟踪文件的 mv 陷阱](changelog/323-changelog-rename-pitfall.md)
 - **322** · [self_auditor A1 拆为独立函数，验证拆分模式](changelog/322-self-auditor-a1-extraction.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **316** · [审计 7 处 except-pass：全部有意设计，补全 2 处缺失说明](changelog/316-except-pass-audit.md)
 - **315** · [harness_compare 的 zip 加显式 strict，消除 B905](changelog/315-zip-strict-b905.md)
 - **314** · [尝试拆出 multi_port 的 HTML 报告块：不是干净边界，已回退](changelog/314-html-split-not-clean.md)
-- **313** · [拆出 multi_port.py 事务比对到 harness_compare.py](changelog/313-multi-port-split-harness-compare.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
