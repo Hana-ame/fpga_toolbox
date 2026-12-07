@@ -228,6 +228,137 @@ def _check_a9(root: Path) -> Dict[str, Any]:
             "detail": f"slang-missing diagnostics={len(diags)} visible={a9_ok}"}
 
 
+def _check_a12(root: Path) -> Dict[str, Any]:
+    # A12: 波形/日志抓取必须有产物断言，不能凭空报成功。
+    # 背景：run_sim 原先完全不落盘完整日志、也没有波形支持；加了功能后
+    # 最危险的失败模式是「说抓到了，其实没有」：
+    #   * Verilator 缺 --trace 时静默忽略 $dumpvars，仿真 PASS 但无波形
+    #   * 上一次运行遗留的旧 .vcd 被当成这次的证据
+    # 因此这里要求：矛盾组合报 E024、旧波形不算数、以及完整日志真的落盘。
+    import os as _os
+    import stat as _stat
+
+    _wl = root / "wave_log"
+    _wl.mkdir(exist_ok=True)
+    _fake = _wl / "run_plain.sh"
+    _fake.write_text('#!/usr/bin/env bash\nset -euo pipefail\necho "PASS: fake"\n',
+                     encoding="utf-8")
+    _os.chmod(_fake, _os.stat(_fake).st_mode | _stat.S_IXUSR | _stat.S_IXGRP | _stat.S_IXOTH)
+
+    # (a) require_waveform 但不启用 waveform → 必须失败
+    _r_w1 = tool_run_sim(str(_fake), "apb", waveform=False, require_waveform=True)
+    _w1_codes = {d.get("code") for d in (_r_w1.get("diagnostics") or [])}
+
+    # (b) 磁盘上有旧波形，但本次没产生 → 不得算数
+    (_wl / "wave_stale.vcd").write_text("$version stale $end\n", encoding="utf-8")
+    _r_w2 = tool_run_sim(str(_fake), "apb", waveform=True, require_waveform=True)
+    _w2_codes = {d.get("code") for d in (_r_w2.get("diagnostics") or [])}
+    _w2_files = (_r_w2.get("data") or {}).get("waveform", {}).get("files", [])
+
+    # (c) 正常路径：完整日志必须落盘且含首行
+    _logd = _wl / "logs"
+    _r_w3 = tool_run_sim(str(_fake), "apb", log_dir=str(_logd))
+    _log_ok = bool(_r_w3.get("ok")) and bool((_r_w3.get("data") or {}).get("log"))
+    _log_path = (_r_w3.get("data") or {}).get("log", {}).get("path") if _log_ok else None
+    _log_full = bool(_log_path) and Path(_log_path).is_file()
+
+    # 环境依赖：(b)/(c) 要真正跑一次脚本，而 run_sim 在跑之前会检查
+    # Verilator >= 5.040（E020）。裸容器 / 精简 CI job 里没有 verilator 时，
+    # 这两项无法验证 —— 不能让整个自审计因此失败（那会把「环境缺失」
+    # 误报成「护栏失效」），也不能假装通过。策略：
+    #   * (a) 矛盾组合的校验位于版本检查之前 → 永远可验证，必须通过；
+    #   * (b)/(c) 在无 verilator 时跳过，并在 detail 里明示 skipped，
+    #     strict 模式下仍要求 (a) 成立。
+    _has_vlt = False
+    try:
+        _has_vlt = bool(probe_eda_env()["verilator"]["meets_min_version"])
+    except Exception:  # noqa: BLE001
+        _has_vlt = False
+
+    _a12_a = (not _r_w1.get("ok")) and "E024" in _w1_codes
+    if _has_vlt:
+        _a12_rest = (
+            (not _r_w2.get("ok")) and "E024" in _w2_codes and _w2_files == []
+            and _log_ok and _log_full
+        )
+        _a12_detail = (f"contradictory ok={_r_w1.get('ok')} codes={sorted(_w1_codes)}; "
+                       f"stale ok={_r_w2.get('ok')} files={len(_w2_files)} codes={sorted(_w2_codes)}; "
+                       f"log_saved={_log_full}")
+    else:
+        _a12_rest = True
+        _a12_detail = (f"contradictory ok={_r_w1.get('ok')} codes={sorted(_w1_codes)}; "
+                       f"stale/log SKIPPED (no Verilator >= 5.040; got "
+                       f"{sorted(_w2_codes)})")
+
+    a12_ok = _a12_a and _a12_rest
+    return {
+        "id": "A12_WAVEFORM_LOG_ARTIFACT_GUARD",
+        "passed": a12_ok,
+        "detail": _a12_detail,
+    }
+
+def _check_a11(root: Path) -> Dict[str, Any]:
+    # A11: lint_tb 必须能检出 SV 测试台的「只 $display 不判定」（S4）。
+    # 背景：scan_silent_pass 原本只被喂 .sh/.py，SV 文件不进这个扫描器，
+    # 于是 README 宣传的头号症状（打印几句 $display 就 $finish）返回 ok=True。
+    # 同时要求它不误报带真实判定的 TB —— 一个只会说「坏」不会说「好」的
+    # 检查器同样不能用。
+    _s4 = root / "tb_s4.sv"
+    _s4.write_text(
+        "module tb_s4;\n"
+        "  initial begin\n"
+        "    #100;\n"
+        "    $display(\"TEST DONE\");\n"
+        "    $finish;\n"
+        "  end\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    _r_s4 = tool_lint_tb(str(_s4), rules=["silent_pass"])
+    _s4_codes = {d.get("code") for d in (_r_s4.get("diagnostics") or [])}
+
+    _good = root / "tb_good.sv"
+    _good.write_text(
+        "module tb_good;\n"
+        "  initial begin\n"
+        "    assert (d == 8'h12) else $error(\"bad\");\n"
+        "    $display(\"PASS\");\n"
+        "  end\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    _r_good = tool_lint_tb(str(_good), rules=["silent_pass"])
+    a11_ok = (not _r_s4["ok"]) and ("S4" in _s4_codes) and _r_good["ok"]
+    return {
+        "id": "A11_SV_SILENT_PASS_DETECT",
+        "passed": a11_ok,
+        "detail": (f"silent ok={_r_s4['ok']} codes={sorted(_s4_codes)} "
+                   f"judged_ok={_r_good['ok']}"),
+    }
+
+def _check_a10(root: Path) -> Dict[str, Any]:
+    # A10: clean_pt_netlist 必须在「黑盒无法清理」时报错，而不是静默成功。
+    # 背景：缺分号/截断语句的实例不会被正则匹配，旧实现仍返回 ok=True +
+    # removed_instances=0，输出网表里黑盒原样保留，PrimeTime 仍会 link 失败。
+    # 护栏的价值在于「产出物可断言」——所以这里要求它自检产物并显式报错。
+    from .eda_campaign import tool_clean_pt_netlist
+
+    _pt = root / "pt"
+    _pt.mkdir()
+    _bad_nl = _pt / "bad.v"
+    _bad_nl.write_text(
+        "module t(o);\n  output [7:0] o;\n  RDBUS u (.o_data(o))\nendmodule\n",
+        encoding="utf-8",
+    )
+    _r_pt = tool_clean_pt_netlist(str(_bad_nl), str(_pt / "bad_out.v"))
+    _residual_codes = {d.get("code") for d in (_r_pt.get("diagnostics") or [])}
+    a10_ok = (not _r_pt["ok"]) and ("E051" in _residual_codes)
+    return {
+        "id": "A10_PT_NETLIST_RESIDUAL_GUARD",
+        "passed": a10_ok,
+        "detail": f"ok={_r_pt['ok']} codes={sorted(_residual_codes)}",
+    }
+
 def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="fpga_audit_") as td:
@@ -253,133 +384,11 @@ def tool_audit_harness(strict: bool = True) -> Dict[str, Any]:
         checks.append(_check_a8(root))
         checks.append(_check_a9(root))
 
-        # A10: clean_pt_netlist 必须在「黑盒无法清理」时报错，而不是静默成功。
-        # 背景：缺分号/截断语句的实例不会被正则匹配，旧实现仍返回 ok=True +
-        # removed_instances=0，输出网表里黑盒原样保留，PrimeTime 仍会 link 失败。
-        # 护栏的价值在于「产出物可断言」——所以这里要求它自检产物并显式报错。
-        from .eda_campaign import tool_clean_pt_netlist
+        checks.append(_check_a10(root))
 
-        _pt = root / "pt"
-        _pt.mkdir()
-        _bad_nl = _pt / "bad.v"
-        _bad_nl.write_text(
-            "module t(o);\n  output [7:0] o;\n  RDBUS u (.o_data(o))\nendmodule\n",
-            encoding="utf-8",
-        )
-        _r_pt = tool_clean_pt_netlist(str(_bad_nl), str(_pt / "bad_out.v"))
-        _residual_codes = {d.get("code") for d in (_r_pt.get("diagnostics") or [])}
-        a10_ok = (not _r_pt["ok"]) and ("E051" in _residual_codes)
-        checks.append({
-            "id": "A10_PT_NETLIST_RESIDUAL_GUARD",
-            "passed": a10_ok,
-            "detail": f"ok={_r_pt['ok']} codes={sorted(_residual_codes)}",
-        })
+        checks.append(_check_a11(root))
 
-        # A11: lint_tb 必须能检出 SV 测试台的「只 $display 不判定」（S4）。
-        # 背景：scan_silent_pass 原本只被喂 .sh/.py，SV 文件不进这个扫描器，
-        # 于是 README 宣传的头号症状（打印几句 $display 就 $finish）返回 ok=True。
-        # 同时要求它不误报带真实判定的 TB —— 一个只会说「坏」不会说「好」的
-        # 检查器同样不能用。
-        _s4 = root / "tb_s4.sv"
-        _s4.write_text(
-            "module tb_s4;\n"
-            "  initial begin\n"
-            "    #100;\n"
-            "    $display(\"TEST DONE\");\n"
-            "    $finish;\n"
-            "  end\n"
-            "endmodule\n",
-            encoding="utf-8",
-        )
-        _r_s4 = tool_lint_tb(str(_s4), rules=["silent_pass"])
-        _s4_codes = {d.get("code") for d in (_r_s4.get("diagnostics") or [])}
-
-        _good = root / "tb_good.sv"
-        _good.write_text(
-            "module tb_good;\n"
-            "  initial begin\n"
-            "    assert (d == 8'h12) else $error(\"bad\");\n"
-            "    $display(\"PASS\");\n"
-            "  end\n"
-            "endmodule\n",
-            encoding="utf-8",
-        )
-        _r_good = tool_lint_tb(str(_good), rules=["silent_pass"])
-        a11_ok = (not _r_s4["ok"]) and ("S4" in _s4_codes) and _r_good["ok"]
-        checks.append({
-            "id": "A11_SV_SILENT_PASS_DETECT",
-            "passed": a11_ok,
-            "detail": (f"silent ok={_r_s4['ok']} codes={sorted(_s4_codes)} "
-                       f"judged_ok={_r_good['ok']}"),
-        })
-
-        # A12: 波形/日志抓取必须有产物断言，不能凭空报成功。
-        # 背景：run_sim 原先完全不落盘完整日志、也没有波形支持；加了功能后
-        # 最危险的失败模式是「说抓到了，其实没有」：
-        #   * Verilator 缺 --trace 时静默忽略 $dumpvars，仿真 PASS 但无波形
-        #   * 上一次运行遗留的旧 .vcd 被当成这次的证据
-        # 因此这里要求：矛盾组合报 E024、旧波形不算数、以及完整日志真的落盘。
-        import os as _os
-        import stat as _stat
-
-        _wl = root / "wave_log"
-        _wl.mkdir(exist_ok=True)
-        _fake = _wl / "run_plain.sh"
-        _fake.write_text('#!/usr/bin/env bash\nset -euo pipefail\necho "PASS: fake"\n',
-                         encoding="utf-8")
-        _os.chmod(_fake, _os.stat(_fake).st_mode | _stat.S_IXUSR | _stat.S_IXGRP | _stat.S_IXOTH)
-
-        # (a) require_waveform 但不启用 waveform → 必须失败
-        _r_w1 = tool_run_sim(str(_fake), "apb", waveform=False, require_waveform=True)
-        _w1_codes = {d.get("code") for d in (_r_w1.get("diagnostics") or [])}
-
-        # (b) 磁盘上有旧波形，但本次没产生 → 不得算数
-        (_wl / "wave_stale.vcd").write_text("$version stale $end\n", encoding="utf-8")
-        _r_w2 = tool_run_sim(str(_fake), "apb", waveform=True, require_waveform=True)
-        _w2_codes = {d.get("code") for d in (_r_w2.get("diagnostics") or [])}
-        _w2_files = (_r_w2.get("data") or {}).get("waveform", {}).get("files", [])
-
-        # (c) 正常路径：完整日志必须落盘且含首行
-        _logd = _wl / "logs"
-        _r_w3 = tool_run_sim(str(_fake), "apb", log_dir=str(_logd))
-        _log_ok = bool(_r_w3.get("ok")) and bool((_r_w3.get("data") or {}).get("log"))
-        _log_path = (_r_w3.get("data") or {}).get("log", {}).get("path") if _log_ok else None
-        _log_full = bool(_log_path) and Path(_log_path).is_file()
-
-        # 环境依赖：(b)/(c) 要真正跑一次脚本，而 run_sim 在跑之前会检查
-        # Verilator >= 5.040（E020）。裸容器 / 精简 CI job 里没有 verilator 时，
-        # 这两项无法验证 —— 不能让整个自审计因此失败（那会把「环境缺失」
-        # 误报成「护栏失效」），也不能假装通过。策略：
-        #   * (a) 矛盾组合的校验位于版本检查之前 → 永远可验证，必须通过；
-        #   * (b)/(c) 在无 verilator 时跳过，并在 detail 里明示 skipped，
-        #     strict 模式下仍要求 (a) 成立。
-        _has_vlt = False
-        try:
-            _has_vlt = bool(probe_eda_env()["verilator"]["meets_min_version"])
-        except Exception:  # noqa: BLE001
-            _has_vlt = False
-
-        _a12_a = (not _r_w1.get("ok")) and "E024" in _w1_codes
-        if _has_vlt:
-            _a12_rest = (
-                (not _r_w2.get("ok")) and "E024" in _w2_codes and _w2_files == []
-                and _log_ok and _log_full
-            )
-            _a12_detail = (f"contradictory ok={_r_w1.get('ok')} codes={sorted(_w1_codes)}; "
-                           f"stale ok={_r_w2.get('ok')} files={len(_w2_files)} codes={sorted(_w2_codes)}; "
-                           f"log_saved={_log_full}")
-        else:
-            _a12_rest = True
-            _a12_detail = (f"contradictory ok={_r_w1.get('ok')} codes={sorted(_w1_codes)}; "
-                           f"stale/log SKIPPED (no Verilator >= 5.040; got "
-                           f"{sorted(_w2_codes)})")
-
-        a12_ok = _a12_a and _a12_rest
-        checks.append({
-            "id": "A12_WAVEFORM_LOG_ARTIFACT_GUARD",
-            "passed": a12_ok,
-            "detail": _a12_detail,
-        })
+        checks.append(_check_a12(root))
 
         # A13: 契约路径（--spec-path）生成的 wrapper 也必须有波形支持，且不能
         # 用编译期死宏（曾用 `ifdef WAVE_DUMP，但没有任何调用方 define 它 =
