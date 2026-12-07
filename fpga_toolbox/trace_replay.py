@@ -1063,6 +1063,12 @@ def compare_replay_observed(
         best_mm, best_off = None, 0
         best_mmlist: List[Dict[str, Any]] = []
         best_checked = 0
+        # **P0 反静默通过（审查 331）**：记录「期望非空但一个有效采样都没核对到」
+        # 的信号。off=1 会因越界跳过采样得到 0 mismatch，若据此择优会掩盖真实
+        # 不匹配（实测 expected=['00000001']、actual=['11111111']：off=0 检出 1
+        # mismatch，off=1 因越界得到 0 mismatch，旧逻辑选了 off=1 返回 ok=True）。
+        exp_nonempty = bool([v for v in exp_vals if not _is_undef(v)])
+        zero_checked = False
         for off in (0, 1):
             mm_list: List[Dict[str, Any]] = []
             n_checked = 0
@@ -1077,14 +1083,34 @@ def compare_replay_observed(
                 if ev.zfill(w)[-w:] != av.zfill(w)[-w:]:
                     mm_list.append({"signal": sig, "edge": i, "expected": ev,
                                     "actual": av, "offset": off})
+            # off=1 只在 n_checked > 0 时才允许参与择优；off=1 且没核对到任何
+            # 有效采样（全越界）不得盖过 off=0 的真实 mismatch。
+            candidate = (off == 0) or (n_checked > 0)
+            if not candidate:
+                continue
             if best_mm is None or len(mm_list) < best_mm:
                 best_mm, best_off = len(mm_list), off
                 best_mmlist, best_checked = mm_list, n_checked
+        # **期望非空但最终 0 有效采样 → 静默通过**（零采样判通过 + off 掩盖）。
+        # 必须判失败，否则仿真中途崩溃只产出极少拍数时会假绿。
+        if exp_nonempty and best_checked == 0:
+            zero_checked = True
+            mismatches.append({"signal": sig, "edge": 0, "expected": exp_vals[0],
+                               "actual": "<no-comparable-sample>",
+                               "reason": "expected output present but no "
+                                         "comparable sample was checked"})
         checked += best_checked
         skipped_x += max(len(exp_vals), len(act_vals)) - best_checked
         per_sig_offsets[sig] = best_off
         mismatches.extend(best_mmlist)
     mismatches.sort(key=lambda m: (m["signal"], m["edge"]))
+    # 截断输出（act 比 exp 短）计入 mismatches：仿真中途崩溃只产出极少拍数时
+    # 不得静默放行 —— 缺失的期望拍数是「数据被丢」，不是「无需比对」。
+    if zero_checked:
+        mismatches.append({"signal": "<zero-checked>", "edge": 0,
+                           "reason": "expected output present but zero comparable "
+                                     "samples checked (off-alignment skipped all); "
+                                     "仿真可能中途崩溃或采样错位"})
     return {
         "ok": len(mismatches) == 0,
         "checked_samples": checked,

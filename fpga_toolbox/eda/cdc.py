@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..core.slang_backend import _requires_tool
 from ..core.types import err_result, ok_result
 from .parsers import yosys_frontend_error_hint
+from .yosys import _safe_yosys_top
 
 # 带千分位逗号的数字模式（真实 VCS/DC 日志常写 `10,000`）。若只写 (\d+)，
 # `delivered=10,000` 会被截成 10，导致**静默错判通过**。
@@ -714,7 +715,25 @@ def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
         )
 
     import subprocess
-    top_cmd = f"hierarchy -check -top {shlex_quote(top)};" if top else "hierarchy -check;"
+    # **P0 命令注入（审查 331）**：`top` 会拼进 Yosys `-p` 脚本。Yosys 的 `-p`
+    # 解析器不把 POSIX 单引号当定界符，遇 `;` 仍会切分执行下一条命令（例如
+    # top="foo; exec -- <cmd>" 可调用 Yosys 内置 exec 执行任意系统命令）。
+    # 同目录的 yosys.py / formal.py 都用 _safe_yosys_top 拒绝非 SV 标识符，
+    # cdc.py 漏了该校验 —— 这里复用同一守卫（E026），并在校验通过后用安全名
+    # 构造 top_cmd（不再需要 shlex_quote，因为已确认是纯 SV 标识符）。
+    safe_top = _safe_yosys_top(top)
+    if safe_top is None:
+        return err_result(
+            "detect_cdc",
+            f"Invalid 'top' module name {top!r}: it is injected into a Yosys "
+            "`-p` script, so only a strict SV identifier is allowed "
+            "(letters/digits/_/$, not starting with a digit). ';' and other "
+            "script metacharacters would let it run additional Yosys commands.",
+            diagnostics=[{"severity": "ERROR", "code": "E026",
+                          "path": "cdc.top",
+                          "message": "top is not a strict SV identifier"}],
+        )
+    top_cmd = f"hierarchy -check -top {safe_top};" if safe_top else "hierarchy -check;"
     # **CDC 缺陷（实测）**：这里原本是 `proc; opt`。`opt` 包含 `opt_clean`，
     # 会**删掉输出未被使用的寄存器**（死寄存器）。于是任何一个「clk_a 域只有
     # 死寄存器」的设计，Yosys 会把 clk_a 域整个消掉 -> `clk_a` 不出现在
