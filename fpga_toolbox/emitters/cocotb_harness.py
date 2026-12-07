@@ -55,6 +55,7 @@ import re
 import stat
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .harness_templates import _dir_of
 from .multi_port import HarnessPlan, _dut_facing_request_members, _iface_clock
 
 #: 标准总线上"响应侧"的角色候选，按优先级排列。
@@ -214,16 +215,6 @@ def _is_dut_master(iface: Dict[str, Any], plan: HarnessPlan) -> bool:
         if b.port == str(pn):
             return b.direction == "output"
     return False
-
-
-def _dir_of(plan: HarnessPlan, port: Optional[str]) -> str:
-    """端口在 DUT 上的方向（`input`/`output`/`inout`/空）。"""
-    if not port:
-        return ""
-    for b in plan.bindings:
-        if b.port == str(port):
-            return str(b.direction or "")
-    return ""
 
 
 def _request_members(iface: Dict[str, Any], plan: HarnessPlan) -> List[str]:

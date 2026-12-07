@@ -16,7 +16,32 @@
 模板里的 `{...}` 是 `.format()` 占位符（不是 CSS），所以 CSS 里真正的花括号
 都写成 `{{` / `}}` 转义。改动模板时务必保持这个转义，否则 `.format()` 会把
 CSS 花括号当成占位符报 KeyError。
+
+## 本模块还存放 `_dir_of`
+
+`_dir_of`（查端口方向）原本在 `multi_port.py`，但 `multi_port` / `cocotb_harness`
+/ `harness_html_report` **三处各自复制了一份**。这里成为单一权威来源：本模块
+零 import（纯字面量 + 这个纯函数），是叶子模块，任何一方 import 它都不会造成
+循环依赖。
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from .multi_port import HarnessPlan
+
+
+def _dir_of(plan: "HarnessPlan", port: Optional[str]) -> str:
+    """查某个端口在 DUT 上的方向（`input`/`output`/`inout`/空）。"""
+    if not port:
+        return ""
+    for b in plan.bindings:
+        if b.port == port:
+            return b.direction
+    return ""
+
 
 #: cfg 端口表的 HTML 模板。内联样式（不引外部 CSS）：这个文件会被单独打开/
 #: 转发/归档，依赖外部资源会让它在离线环境或复制到别处后失去排版。

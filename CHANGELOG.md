@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **336** · [拆出 harness_html_report：multi_port 减重 187 行 + 消除 _dir_of 三重复制](changelog/336-harness-html-report-extraction.md)
 - **335** · [mutation_runner E031 报数分母与 mutation_score 对齐（P1）](changelog/335-mutation-e031-denominator.md)
 - **334** · [lexer 移位量设上限 64，防天量整数分配 DoS（P1）](changelog/334-lexer-shift-amount-bounded.md)
 - **333** · [mcp_server 畸形 Host/Origin 返回 403 而非线程崩溃（P1）](changelog/333-mcp-malformed-host-origin-403.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **327** · [A10-A12 拆分受阻：多行 append 块用行号切片太脆弱，已回退](changelog/327-a10-extraction-blocked.md)
 - **326** · [self_auditor A7/A8/A9 拆为独立函数（含两个 monkeypatch 检查）](changelog/326-a7-a8-a9-extraction.md)
 - **325** · [self_auditor A5/A6 拆为独立函数（提 _REAL_LOG 模块级常量）](changelog/325-a5-a6-extraction.md)
-- **324** · [self_auditor A2/A3/A4 拆为独立函数（接 A1 模式）](changelog/324-a2-a3-a4-extraction.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
