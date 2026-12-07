@@ -188,6 +188,40 @@ def test_eval_int_expr_power_clog2_unknown_and_malformed() -> None:
     assert eval_int_expr("8/0", {}) is None
 
 
+def test_eval_int_expr_shift_amount_is_bounded() -> None:
+    """审查 333（P1）：`<<` / `>>` 的移位量必须设上界，防天量整数分配 DoS。
+
+    与已修的 `_bounded_pow`（指数上限 64）同类：`operator.lshift` / `rshift`
+    的移位量没有上界。`1 << (2**31)` 会让 CPython 真的分配 ~268MB 的整数
+    （实测单次 eval_int_expr 峰值 RSS 287MB），`1 << (2**60)` 要求 ~128PB 直接
+    卡死。关键在于这个分配发生在 `_ev` 的 `except Exception` **保护之内**，
+    ValueError 还没机会抛出进程就膨胀/挂住了，fail-soft 兜不住。
+
+    移位量上限 64（与 validator 的 `min(addr_w, 64)`、`_bounded_pow` 一致），
+    超出 -> ValueError -> 外层 fail-soft 返回 None。
+    """
+    from fpga_toolbox.core.lexer import eval_int_expr
+
+    # 超大移位量必须 fail-soft 返回 None，且不能分配天量内存（否则本测试
+    # 会先 OOM / 卡死，而不是走到断言）。
+    assert eval_int_expr("1 << ADDR_W", {"ADDR_W": 2 ** 31}) is None
+    assert eval_int_expr("1 << ADDR_W", {"ADDR_W": 2 ** 60}) is None
+    assert eval_int_expr("1 >> ADDR_W", {"ADDR_W": 2 ** 40}) is None
+    # 字面量形式同样受限
+    assert eval_int_expr("1 << 100000", {}) is None
+
+    # 移位量 64 是合法边界（validator 就用 min(addr_w, 64)），65 起拒绝
+    assert eval_int_expr("0 << 64", {}) == 0
+    assert eval_int_expr("1 << 64", {}) == 2 ** 64
+    assert eval_int_expr("1 << 65", {}) is None
+
+    # 方向不能错（helper 曾把 `>>` 也算成 `<<`，8>>2 被算成 32）
+    assert eval_int_expr("8 >> 2", {}) == 2
+    assert eval_int_expr("1 << 4", {}) == 16
+    # 正常参数化移位（真实 RTL：`parameter W = 1 << ADDR_W`）不受影响
+    assert eval_int_expr("1 << ADDR_W", {"ADDR_W": 32}) == 2 ** 32
+
+
 def test_sv_parser_tokenizer_and_header_fixes() -> None:
     """Defect 130: builtin SV 解析器的 5 处缺陷（分词器 / header / 多维位宽）。
 
@@ -1066,6 +1100,7 @@ def main() -> int:
     test_s1_sv_literal_constant_stub()
     test_strip_comments_single_pass_and_string_aware()
     test_eval_int_expr_power_clog2_unknown_and_malformed()
+    test_eval_int_expr_shift_amount_is_bounded()
     test_sv_parser_tokenizer_and_header_fixes()
     test_typedef_port_width_placeholders_are_legal()
     test_unexpanded_sv_interface_ports_are_reported()

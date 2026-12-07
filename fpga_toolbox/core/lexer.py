@@ -60,6 +60,26 @@ def _bounded_pow(base: int, exp: int) -> int:
     return base ** exp
 
 
+def _bounded_shift(a: int, b: int, *, _op) -> int:
+    """受限移位：移位量上限 64，防天量整数分配（与 `_bounded_pow` 同类）。
+
+    `operator.lshift` / `operator.rshift` 的移位量没有上界。`1 << (2**31)` 会让
+    CPython 真的分配 ~268MB 的整数（实测 eval_int_expr 单次即达 287MB 峰值
+    RSS），而 `1 << (2**60)` 会要求 ~128PB 直接卡死。更关键的是：这个分配发生在
+    `_ev` 的 `except Exception` **保护之内**，ValueError 还没机会抛出进程就已经
+    膨胀/挂住了，fail-soft 兜不住。
+
+    位宽表达式里的移位量绝不合理地超过 64（与 validator 的 `min(addr_w, 64)`、
+    `_bounded_pow` 的指数上限一致），超出即抛 -> 外层 fail-soft 返回 None。
+
+    `_op` 由下方两个 lambda 分别绑定 `<<` / `>>`：单个 helper 无法假定方向，
+    否则 `8 >> 2` 会被算成 `8 << 2` == 32（实测踩过）。
+    """
+    if not (0 <= b <= 64):
+        raise ValueError("shift amount out of supported range for width expression")
+    return _op(a, b)
+
+
 _SAFE_BINOPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -67,8 +87,8 @@ _SAFE_BINOPS = {
     ast.FloorDiv: operator.floordiv,
     ast.Div: operator.floordiv,
     ast.Mod: operator.mod,
-    ast.LShift: operator.lshift,
-    ast.RShift: operator.rshift,
+    ast.LShift: lambda a, b: _bounded_shift(a, b, _op=operator.lshift),
+    ast.RShift: lambda a, b: _bounded_shift(a, b, _op=operator.rshift),
     ast.BitAnd: operator.and_,
     ast.BitOr: operator.or_,
     ast.BitXor: operator.xor,
