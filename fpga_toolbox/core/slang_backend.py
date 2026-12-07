@@ -722,6 +722,7 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
     _attempts.append([slang_bin, "--cst-json", "-", *inc_args,
                       *timescale_args, *extra_files, rtl_abs])
     attempts = _attempts
+    targets: Optional[List[str]] = None
     for cmd in attempts:
         try:
             proc = subprocess.run(
@@ -744,22 +745,15 @@ def slang_instantiation_targets(rtl_path: Path) -> Optional[List[str]]:
             tree, _end = json.JSONDecoder().raw_decode(raw, start)
         except json.JSONDecodeError:
             continue
-        targets: List[str] = []
+        found: List[str] = []
+        for node in _iter_cst_nodes(tree, "HierarchyInstantiation"):
+            typ = node.get("type")
+            text = typ.get("text") if isinstance(typ, dict) else None
+            if isinstance(text, str) and text and text not in found:
+                found.append(text)
+        targets = found
+        break
 
-        def _walk(node: Any) -> None:
-            if isinstance(node, dict):
-                if node.get("kind") == "HierarchyInstantiation":
-                    typ = node.get("type")
-                    text = typ.get("text") if isinstance(typ, dict) else None
-                    if isinstance(text, str) and text and text not in targets:
-                        targets.append(text)
-                for v in node.values():
-                    _walk(v)
-            elif isinstance(node, list):
-                for v in node:
-                    _walk(v)
-
-    _walk(tree)
     if _ckey:
         _SLANG_CST_CACHE[_ckey] = list(targets) if targets is not None else None
     return targets

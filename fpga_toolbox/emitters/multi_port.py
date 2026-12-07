@@ -2417,10 +2417,18 @@ def tool_emit_harness(
                 # 文件（已实测确认）。inc_dirs / 文件列表都加了引号，只有这里漏了。
                 # 用双引号包住整个 flag：`-D"NAME=VALUE"` 对 iverilog/verilator
                 # 等价于 `-DNAME=VALUE`，而 shell 不再解释 $() / 反引号 / 分号。
-                _dv = str(_d).replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+                _dv = (
+                    str(_d)
+                    .replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                    .replace("$", "\\$")
+                    .replace("`", "\\`")
+                    .replace("\n", " ")
+                    .replace("\r", " ")
+                )
                 defines_flags.append(f'-D"{_dv}"')
-        except Exception:      # noqa: BLE001 - filelist 坏不该阻断 harness
-            pass
+        except Exception as _fl_exc:      # noqa: BLE001 - filelist 坏不该阻断 harness，但留可见告警
+            notes.append(f"warning: failed to load filelist {filelist!r}: {_fl_exc}")
 
     if include_deps:
         try:
@@ -2457,8 +2465,8 @@ def tool_emit_harness(
                     if _sfp.is_file():
                         deps.append(str(_sfp))
                 stubbed_modules = list(_dd.get("stubbed_modules") or [])
-        except Exception:      # noqa: BLE001 - 依赖解析失败不阻断单文件 harness
-            pass
+        except Exception as _dep_exc:      # noqa: BLE001 - 依赖解析失败不阻断单文件 harness，但留可见告警
+            notes.append(f"warning: dependency resolution failed for {mname!r}: {_dep_exc}")
 
     if vhdl_deps:
         notes.append(
@@ -2483,7 +2491,17 @@ def tool_emit_harness(
     for _d in (_svif_files + deps + [str(rp)]):
         if _d not in _ordered_deps:
             _ordered_deps.append(_d)
-    _all_deps = " ".join(f'"{d}"' for d in _ordered_deps)
+    def _dq(s: str) -> str:
+        return (
+            str(s)
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+            .replace("\n", " ")
+            .replace("\r", " ")
+        )
+    _all_deps = " ".join(f'"{_dq(d)}"' for d in _ordered_deps)
     # **iverilog 与 verilator 的 -I 语法不同，不能共用一份拼接**：
     #   iverilog : `-I "dir"`（分离参数，引号包住路径）—— 实测可用
     #   verilator: `-I<dir>`（**紧贴**，不允空格）—— 分离会被当作输入源文件，
@@ -2491,11 +2509,11 @@ def tool_emit_harness(
     # 这个分歧造成的症状极具误导性：错误说"找不到包含模块的文件 .../inc"，
     # 看起来像 include 路径配错，实际是 -I 的写法不对。实测确认（同一份
     # filelist，iverilog 通路正常、verilator 通路必红）。
-    _inc_flags = " ".join(f'-I "{d}"' for d in inc_dirs)
-    _inc_flags_vlt = " ".join(f'-I"{d}"' for d in inc_dirs)
-    # 兜底：即便上面的构造漏了，也不允许未加引号的 define 进脚本
+    _inc_flags = " ".join(f'-I "{_dq(d)}"' for d in inc_dirs)
+    _inc_flags_vlt = " ".join(f'-I"{_dq(d)}"' for d in inc_dirs)
+    # 兜底：即便上面的构造漏了，也不允许未转义的 define 进脚本
     _def_flags = " ".join(
-        f if f.startswith('-D"') else '-D"' + f[2:].replace('"', '\\"') + '"'
+        f if f.startswith('-D"') else f'-D"{_dq(f[2:])}"'
         for f in defines_flags)
     _extra_flags = " ".join(x for x in (_inc_flags, _def_flags) if x)
     _extra_flags_vlt = " ".join(x for x in (_inc_flags_vlt, _def_flags) if x)

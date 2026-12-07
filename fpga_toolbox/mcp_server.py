@@ -384,7 +384,6 @@ class McpServer:
         # 缓冲区：工具 print 的内容既不会污染协议流（客户端看不到），又能被
         # 捕获下来放进 out["_stdout_leak"] 供诊断（旧实现把它换到 stderr，
         # 导致 trap 永远空、leak 检测是死代码 —— 见下文 finally）。
-        real_stdout = sys.stdout
         trap = io.StringIO()
         result: Dict[str, Any]
         # progressToken 的归属（MCP 规范）：**客户端**在 `params._meta.progressToken`
@@ -421,6 +420,7 @@ class McpServer:
         # 注意 `with` 同样覆盖 stdout 的保存/恢复窗口，语义与旧实现一致。
         cancelled = False
         with self._stdout_lock:
+            real_stdout = sys.stdout
             try:
                 sys.stdout = trap
                 result = call_tool(name, call_args)
@@ -640,7 +640,12 @@ def serve_http(host: str = "127.0.0.1", port: int = 8815) -> int:
                 self._send_json(413, {"error": "request body too large",
                                       "limit_bytes": _MAX_BODY_BYTES})
                 return
-            raw = self.rfile.read(length)
+            try:
+                raw = self.rfile.read(length)
+            except TimeoutError:
+                self.close_connection = True
+                self._send_json(408, {"error": "request body read timed out"})
+                return
             try:
                 msg = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:

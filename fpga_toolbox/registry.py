@@ -726,25 +726,6 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
         val = params[pname]
         num: Optional[float] = None
         if isinstance(val, (int, float)) and not isinstance(val, bool):
-            # **代码审查 F-07（P1）**：NaN/Inf 必须拒绝。Python 里
-            # `actual < float("nan")` 恒为 False，所以 `min_fmax_mhz=NaN`
-            # 能**静默绕过所有数值门禁**（实测 parse_quartus_qor 返回 ok=True）。
-            # Inf 同理（`actual < inf` 恒真，会让门禁永远失败而非按预期工作）。
-            if isinstance(val, float) and not math.isfinite(val):
-                # **必须返回 err_result 而不是 raise**：这段在 `call_tool` 的
-                # 参数校验阶段执行，不在任何 try 块内。抛裸 ValueError 会穿透
-                # call_tool 崩掉整个调用（MCP/CLI 调用方拿到 Python 堆栈而非
-                # 统一信封），而不是走正常响应 + isError:true。与上面字符串
-                # 分支的 err_result 处理保持一致。
-                return err_result(
-                    tool_name,
-                    f"Invalid value {val!r} for parameter '{pname}' of tool "
-                    f"'{tool_name}': must be a finite number. "
-                    "NaN/Infinity silently bypass or invert every numeric gate.",
-                    diagnostics=[{"severity": "ERROR", "code": "E010",
-                                  "path": f"params.{pname}",
-                                  "message": f"{pname} must be finite, got {val!r}"}],
-                )
             num = float(val)
         elif isinstance(val, str):
             try:
@@ -753,6 +734,18 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
                 num = None
         if num is None:
             continue
+        # **代码审查 F-07（P1）**：NaN/Inf 必须拒绝（float 与字符串 `"nan"`/`"inf"` 统一拦截）。
+        # Python 里 `actual < float("nan")` 恒为 False，会静默绕过所有数值门禁。
+        if not math.isfinite(num):
+            return err_result(
+                tool_name,
+                f"Invalid value {val!r} for parameter '{pname}' of tool "
+                f"'{tool_name}': must be a finite number. "
+                "NaN/Infinity silently bypass or invert every numeric gate.",
+                diagnostics=[{"severity": "ERROR", "code": "E010",
+                              "path": f"params.{pname}",
+                              "message": f"{pname} must be finite, got {val!r}"}],
+            )
         if lo is not None and num < lo:
             return err_result(
                 tool_name,

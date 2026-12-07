@@ -86,7 +86,7 @@ def generate_remote_run_script(
     #
     # 真正要防的是「某个路径段恰好是 `..`」，即按 `/` 切分后存在 `..` 段。
     # tag 里不允许 `/`（白名单已保证），所以这里只需拒绝纯点与含 `..` 段。
-    if tag in (".", "..") or any(seg == ".." for seg in tag.split("/")):
+    if tag in (".", "..") or tag.startswith("-") or any(seg == ".." for seg in tag.split("/")):
         raise ValueError(
             f"Invalid tag {tag!r}: '.' and '..' are not valid directory names. "
             "The tag names a /dev/shm directory that the generated script later "
@@ -107,7 +107,7 @@ def generate_remote_run_script(
     # 生成脚本末尾是 `$SSH_CMD "bash -c 'rm -rf $WORK'"`，于是「清理临时目录」
     # 会变成删除主目录下的任意同名目录。这里显式拒绝 `..` 段与根路径。
     _wd_norm = remote_work_dir.rstrip("/")
-    if ".." in remote_work_dir.split("/") or _wd_norm in ("", "~", "/"):
+    if ".." in remote_work_dir.split("/") or _wd_norm in ("", "~", "/") or remote_work_dir.startswith("-"):
         raise ValueError(
             f"Invalid remote_work_dir {remote_work_dir!r}: must be a concrete "
             "sub-directory, not a root/'~' or a path containing '..'. The generated "
@@ -128,7 +128,7 @@ def generate_remote_run_script(
             f"Invalid local_script_name {local_script_name!r}: a leading '-' would "
             "be parsed as an scp option."
         )
-    if base != local_script_name or not re.match(r"^[A-Za-z0-9_.-]+\Z", base):
+    if base != local_script_name or base in (".", "..") or not re.match(r"^[A-Za-z0-9_.-]+\Z", base):
         raise ValueError(
             f"Invalid local_script_name {local_script_name!r}: must be a bare file "
             "name with only [A-Za-z0-9_.-] (no directories, no shell metacharacters)."
