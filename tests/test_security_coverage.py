@@ -1621,10 +1621,15 @@ def test_review_328_backslash_define_escape_and_remote_and_docsafe():
         script_text = next(out_dir.glob("*.sh")).read_text(encoding="utf-8")
         assert '-D"EVIL=' in script_text, script_text
         # 直接用真实 bash 执行整条生成的命令行（仅把仿真器变量替换为 true），
-        # 避免正则截断导致“注入发生在引号闭合之后”被测试漏掉（反静默通过）。
+        # 避免正则截断导致"注入发生在引号闭合之后"被测试漏掉（反静默通过）。
+        # **只在 POSIX 环境跑**：Windows 的 git-bash 虽能 which 到，但命令里含
+        # Windows 反斜杠临时目录路径（C:\...\RUNNER~1\...），bash -c 解析这些
+        # 路径会失败（实测 CI Windows job 报 CalledProcessError）。注入防护的
+        # 核心是上面的静态断言 `-D"EVIL=`（确认反斜杠已转义、未闭合双引号），
+        # 动态执行是额外验证，POSIX 下才跑。
         d_lines = [ln for ln in script_text.splitlines() if "-D" in ln]
         assert d_lines, script_text
-        if shutil.which("bash"):
+        if os.name == "posix" and shutil.which("bash"):
             test_cmd = f'HERE={str(out_dir)!r}; OUT={str(out_dir)!r}; IVL=true; VLT=true; {d_lines[0]}'
             subprocess.run(["bash", "-c", test_cmd], check=True, capture_output=True)
             assert not marker.exists(), "反斜杠闭合双引号导致 bash 命令注入！"
