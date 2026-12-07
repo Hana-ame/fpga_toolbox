@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **338** · [按职责域 + 流程阶段重组 fpga_toolbox（架构工程化）](changelog/338-domain-reorganization.md)
 - **337** · [run_formal 反例临时目录异常路径泄漏（P1-6）](changelog/337-formal-temp-dir-cleanup.md)
 - **336** · [拆出 harness_html_report：multi_port 减重 187 行 + 消除 _dir_of 重复定义](changelog/336-harness-html-report-extraction.md)
 - **335** · [mutation_runner E031 报数分母与 mutation_score 对齐（P1）](changelog/335-mutation-e031-denominator.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **329** · [self_auditor A10+ 拆分停手：语义改写不可自动化](changelog/329-a10-plus-split-stopped.md)
 - **328** · [代码审查 P0/P1 集中修复：shell 反斜杠注入、slang 循环崩溃、MCP stdout 竞态与边界校验](changelog/328-code-review-p0-p1-fixes.md)
 - **327** · [A10-A12 拆分受阻：多行 append 块用行号切片太脆弱，已回退](changelog/327-a10-extraction-blocked.md)
-- **326** · [self_auditor A7/A8/A9 拆为独立函数（含两个 monkeypatch 检查）](changelog/326-a7-a8-a9-extraction.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

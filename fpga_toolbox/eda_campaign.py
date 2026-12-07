@@ -1,112 +1,57 @@
-"""Synopsys VCS/UVM, DC K-2015.06 & PrimeTime K-2015.06 Campaign Automation & Pitfall Guards.
+"""兼容 shim：`eda_campaign` 的实现已移至 `fpga_toolbox.eda.eda_campaign`。
 
-Codifies production workflows and hard-won tool-boundary guards for ASIC/FPGA paper reproduction:
-  * Remote csh-safe SSH/SCP runner generation with /dev/shm tmpfs staging & checkpoint/resume
-  * VCS/UVM 1.2 golden log parser (delivered/fid_bad/NP_LAT/retry/UVM_ERROR/win_span/calibration)
-  * DC K-2015.06 & PrimeTime K-2015.06 QoR/timing parser with fake-success & UID-423/119/530 guards
-  * PrimeTime Verilog netlist blackbox cleaner (RDBUS/CLKCROSSBUS/CLKCROSSDFF -> scalar assign = 1'b0)
-  * Paired-baseline bit-exact reproducibility verification
+这是**别名 shim**（不是转发）：末尾 `install_alias()` 把
+`sys.modules["fpga_toolbox.eda_campaign"]` 换成实现模块对象本身，`import fpga_toolbox.eda_campaign
+as m` 拿到的就是实现模块，**monkeypatch 旧路径属性也作用到实现**。详见
+`fpga_toolbox/_compat_shim.py`。
 
-**本文件是门面（facade）**：上述实现已于 P0-2 拆分到 `fpga_toolbox/eda/` 子包
-（``parsers`` / ``yosys`` / ``formal`` / ``cdc`` / ``netlist`` / ``remote``），
-这里只做重导出，保持 ``from fpga_toolbox.eda_campaign import X`` 的既有调用点
-零改动。原本 2,360 行的单文件现在 100 行左右。
-
-重导出的都是**同一个对象**（不是各留一份副本）—— 副本会随时间漂移，而门面
-的价值恰恰是「调用方看到的和实现里的是同一个东西」。
+全库既有 `from fpga_toolbox.eda_campaign import ...`（含直接 import 私有名）零改动仍工作。
+新代码请直接 import `fpga_toolbox.eda.eda_campaign`。
 """
 
 from __future__ import annotations
 
-from .core.slang_backend import _requires_tool  # noqa: F401
-from .eda.cdc import (  # noqa: F401
-    _parse_rtlil_comb_drivers,
-    _parse_rtlil_derived_clocks,
-    _parse_rtlil_dff_domains,
-    _resolve_cross_domain_source,
-    _rtlil_bare,
-    tool_detect_cdc,
-)
-from .eda.formal import (  # noqa: F401
-    parse_formal_result,
-    tool_run_formal,
-)
-from .eda.netlist import (  # noqa: F401
-    _flatten_nets,
-    clean_netlist_for_pt,
-    tool_clean_pt_netlist,
-    verify_paired_baseline_reproducibility,
-)
-from .eda.parsers import (  # noqa: F401
-    _first_float_v,
-    _first_int_v,
-    _parse_clock_period,
-    _parse_timing_table,
-    _read_text_arg,
-    _to_float,
-    _to_int,
-    aggregate_seed_medians,
-    parse_dc_pt_qor,
-    parse_uvm_log,
-    parse_vivado_qor,
-    parse_yosys_lint,
-    parse_yosys_stat,
-    tool_aggregate_seed_medians,
-    tool_parse_dc_pt_qor,
-    tool_parse_uvm_log,
-    tool_parse_vivado_qor,
-    tool_parse_yosys_lint,
-    tool_parse_yosys_stat,
-)
-from .eda.remote import (  # noqa: F401
-    generate_remote_run_script,
-    tool_generate_remote_run_script,
-)
-from .eda.yosys import (  # noqa: F401
-    _safe_yosys_top,
-    tool_run_yosys_lint,
-)
+from fpga_toolbox.eda.eda_campaign import *  # noqa: F401,F403
 
-__all__ = [
-    # parsers
-    "_to_int",
-    "_to_float",
-    "parse_uvm_log",
-    "aggregate_seed_medians",
-    "parse_dc_pt_qor",
-    "parse_vivado_qor",
-    "parse_yosys_stat",
-    "parse_yosys_lint",
-    "_first_float_v",
-    "_first_int_v",
-    "_parse_clock_period",
-    "_parse_timing_table",
-    "verify_paired_baseline_reproducibility",
-    "_read_text_arg",
-    "tool_parse_uvm_log",
-    "tool_parse_dc_pt_qor",
-    "tool_parse_vivado_qor",
-    "tool_parse_yosys_stat",
-    "tool_parse_yosys_lint",
-    "tool_aggregate_seed_medians",
-    # netlist
-    "_flatten_nets",
-    "clean_netlist_for_pt",
-    "tool_clean_pt_netlist",
-    # remote
-    "generate_remote_run_script",
-    "tool_generate_remote_run_script",
-    # yosys
-    "_safe_yosys_top",
-    "tool_run_yosys_lint",
-    # cdc
-    "_parse_rtlil_dff_domains",
-    "_parse_rtlil_derived_clocks",
-    "_rtlil_bare",
-    "_parse_rtlil_comb_drivers",
-    "_resolve_cross_domain_source",
-    "tool_detect_cdc",
-    # formal
-    "parse_formal_result",
-    "tool_run_formal",
-]
+# `import *` 不导出下划线私有名 / 常量 / 该模块 import 进来的名字，显式补齐。
+from fpga_toolbox.eda.eda_campaign import annotations  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _requires_tool  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _parse_rtlil_comb_drivers  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _parse_rtlil_derived_clocks  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _parse_rtlil_dff_domains  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _resolve_cross_domain_source  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _rtlil_bare  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_detect_cdc  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import parse_formal_result  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_run_formal  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _flatten_nets  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import clean_netlist_for_pt  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_clean_pt_netlist  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import verify_paired_baseline_reproducibility  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _first_float_v  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _first_int_v  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _parse_clock_period  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _parse_timing_table  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _read_text_arg  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _to_float  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _to_int  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import aggregate_seed_medians  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import parse_dc_pt_qor  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import parse_uvm_log  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import parse_vivado_qor  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import parse_yosys_lint  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import parse_yosys_stat  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_aggregate_seed_medians  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_parse_dc_pt_qor  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_parse_uvm_log  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_parse_vivado_qor  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_parse_yosys_lint  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_parse_yosys_stat  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import generate_remote_run_script  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_generate_remote_run_script  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import _safe_yosys_top  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import tool_run_yosys_lint  # noqa: F401
+from fpga_toolbox.eda.eda_campaign import __all__  # noqa: F401
+
+from fpga_toolbox._compat_shim import install_alias
+install_alias("fpga_toolbox.eda_campaign", "fpga_toolbox.eda.eda_campaign")

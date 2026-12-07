@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import re
 import sys
 from pathlib import Path
 from typing import List
@@ -84,3 +85,35 @@ def install_alias(old_name: str, impl_name: str) -> None:
                 setattr(shim, n, getattr(impl, n))
     # 关键：让旧路径从此指向实现模块对象本身（同一对象）
     sys.modules[old_name] = impl
+
+
+def run_impl_main(impl_name: str) -> None:
+    """执行实现模块自己的 ``__main__`` 块（给 shim 的 ``__main__`` 入口用）。
+
+    ``python fpga_toolbox/<old>.py ...`` 会把 shim 当 ``__main__`` 执行。不能复制
+    实现的入口逻辑（有的是带条件分支的，如 repo_indexer 按 ``--target-module``
+    决定走 index_repo 还是 resolve_deps），要**跑实现模块的 ``__main__`` 块本身**。
+
+    不能用 ``runpy.run_module``：实现模块已被 shim 的 re-export 加载进
+    ``sys.modules``，runpy 再执行会触发 ``RuntimeWarning: found in sys.modules``
+    （CI 有专门守卫查这个）。改用 AST 取出实现的 ``__main__`` 块源码，把其中的
+    **相对 import 重写成绝对**（``from ..cli`` -> ``from fpga_toolbox.cli``，
+    shim 在包顶层，``..`` 越界），再在实现模块的全局命名空间里 exec —— 既忠实
+    复刻实现的入口逻辑，又不重复加载模块。
+
+    :param impl_name: 实现模块全名，如 ``fpga_toolbox.rtl.repo_indexer``。
+    """
+    impl = importlib.import_module(impl_name)
+    pkg_prefix = impl_name.rsplit(".", 1)[0].replace("fpga_toolbox", "fpga_toolbox")
+    tree = ast.parse(Path(impl.__file__).read_text(encoding="utf-8"))
+    main_src = None
+    for node in tree.body:
+        if isinstance(node, ast.If) and "__main__" in ast.unparse(node.test):
+            main_src = ast.unparse(node.body)
+            break
+    if main_src is None:
+        return
+    # 重写相对 import：`from ..X` / `from .X` -> `from fpga_toolbox.X`（shim 在顶层，
+    # 相对层级越界；实现的 __main__ 里只可能 import cli/core 这类跨域模块）。
+    main_src = re.sub(r"from \.+([a-z_]+)", r"from fpga_toolbox.\1", main_src)
+    exec(compile(main_src, impl.__file__, "exec"), vars(impl))
