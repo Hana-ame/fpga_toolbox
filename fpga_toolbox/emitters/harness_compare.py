@@ -193,9 +193,20 @@ def compare_transactions(
     #
     # 这与 218/220 同一条原则：**未定义不是值**。整条记录里只要有一个
     # X 载荷，就该报"实际侧无法比对"，而不是拿它去和参考模型配对。
+    #
+    # **P1 修复（审查 332）**：判定 X/Z 前先剥离合法的 `0x`/`0X` 前缀。旧实现
+    # 直接 `.find("x")` 会命中 `0x1234` 前缀里的 x，把**合法十六进制数据**误判
+    # 为含 X/Z（实测 `data="0x1234"` 两边相同却返回 ok=False）。`_norm()` 在
+    # L126 明文支持 `0x...`，这里必须口径一致 —— 只对不匹配
+    # `^(0[xX])?[0-9a-fA-F]+$` 的字符串做 X/Z 判定。
+    def _has_xz(s: str) -> bool:
+        s = s.strip().lower()
+        if re.fullmatch(r"(0[xX])?[0-9a-fA-F]+", s):
+            return False
+        return "x" in s or "z" in s
+
     _x_idx = [i for i, r in enumerate(actual)
-              if any(str((r or {}).get(k, "")).strip().lower().find("x") >= 0
-                     or str((r or {}).get(k, "")).strip().lower().find("z") >= 0
+              if any(_has_xz(str((r or {}).get(k, "")))
                      for k in _keys if k == "data")]
     if _x_idx:
         return {
