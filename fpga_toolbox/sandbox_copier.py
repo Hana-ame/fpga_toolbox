@@ -198,7 +198,21 @@ def tool_copy_sandbox(
         if key in seen:
             continue
         seen.add(key)
-        plan.append((key, src, dst_root / rel_path))
+        _dst = dst_root / rel_path
+        # **P0 目标侧符号链接逃逸（审查 331）**：阶段 1 原本只校验**源侧**
+        # real_src 符号链接逃逸，clean=False 时（不清空沙箱）未校验**目标侧**
+        # dst 是否已是符号链接。实测预置 sandbox/a.sv -> ../outside.txt 后调用
+        # copy_sandbox(clean=False)，shutil.copy2 跟随链接覆盖了沙箱外的
+        # outside.txt 且返回 ok=True（沙箱逃逸写）。这里确认 dst 本身不是符号
+        # 链接（父目录位于 dst_root 内由下方统一处理）。
+        if _dst.is_symlink():
+            return err_result(
+                "copy_sandbox",
+                f"Refusing to stage '{rel}': destination '{_dst}' is a symlink "
+                f"that may escape the sandbox root '{dst_root}' (clean=False does "
+                f"not clear it first).",
+            )
+        plan.append((key, src, _dst))
 
     # ---------------------------------------------------------------
     # 阶段 2：写盘（预校验已全部通过，此阶段不应再失败）
