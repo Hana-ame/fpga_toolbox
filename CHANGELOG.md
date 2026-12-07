@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **332** · [harness_compare 合法十六进制不再误判为含 X/Z（P1）](changelog/332-hex-xz-misdetection.md)
 - **331** · [sandbox clean=False 拒绝目标侧符号链接逃逸（P0）](changelog/331-sandbox-dst-symlink-escape.md)
 - **330** · [语义改写突破：A10/A11/A12 成功拆出（累计 12/24）](changelog/330-semantic-rewrite-breakthrough.md)
 - **329** · [self_auditor A10+ 拆分停手：语义改写不可自动化](changelog/329-a10-plus-split-stopped.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **323** · [changelog 改号导致 CI 校验失败：未跟踪文件的 mv 陷阱](changelog/323-changelog-rename-pitfall.md)
 - **322** · [self_auditor A1 拆为独立函数，验证拆分模式](changelog/322-self-auditor-a1-extraction.md)
 - **321** · [HTML 块拆分会引入循环导入：收益不抵代价，已回退](changelog/321-html-split-circular-import.md)
-- **320** · [拆出 multi_port.py 的悬空端口校验到 harness_verify.py](changelog/320-harness-verify-split.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
