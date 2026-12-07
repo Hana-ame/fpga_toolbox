@@ -752,6 +752,72 @@ def test_mcp_http_transport() -> None:
     # 用 threading + daemon=True，测试结束进程退出即回收，无需显式 shutdown
 
 
+def test_mcp_http_malformed_host_origin() -> None:
+    """审查 333（P1）：畸形 Host / Origin 头必须返回 403，而不是让处理线程崩。
+
+    背景：`urlsplit("http://[bad")` 会抛 `ValueError: Invalid IPv6 URL`。旧实现
+    在 do_POST 里直接调 `urlsplit(...)` 却没包 try/except，于是任何带畸形
+    Host/Origin 的请求都会让工作线程抛未捕获异常 —— 连接被硬切、客户端收到
+    `RemoteDisconnected`（没有任何 HTTP 响应）。这既是健壮性 bug，也会被
+    DNS-rebinding 探测利用来打探服务行为。
+
+    这是**纯黑盒**验证：只看线上真实返回的状态码，不碰任何内部函数。用
+    `RemoteDisconnected` 作为「线程崩了」的判据，能精确区分「未捕获异常」和
+    「正常 403」。
+    """
+    import http.client
+
+    free_port, _t = _start_http_server()
+    host = "127.0.0.1"
+
+    def _post(headers):
+        conn = http.client.HTTPConnection(host, free_port, timeout=10)
+        try:
+            conn.request("POST", "/mcp",
+                         body=json.dumps(
+                             {"jsonrpc": "2.0", "id": 1,
+                              "method": "initialize", "params": {}}),
+                         headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status, body
+        finally:
+            conn.close()
+
+    # 畸形 Origin（urlsplit 抛 ValueError 的输入）—— 必须干净 403，不能 RemoteDisconnected
+    bad_origins = ["http://[bad", "http://[::1", "http://[", "http://[foo",
+                   "http://[1.2.3.4"]
+    for origin in bad_origins:
+        st, body = _post({"Host": f"{host}:{free_port}",
+                          "Content-Type": "application/json",
+                          "Origin": origin})
+        assert st == 403, f"畸形 Origin {origin!r} 应 403，got {st}"
+        assert "Malformed Origin" in json.loads(body)["error"], body
+
+    # 畸形 Host（DNS-rebinding 探测面）—— 同样必须干净 403
+    bad_hosts = ["[bad", "[", "[::1", "[1.2.3.4", "[x"]
+    for h in bad_hosts:
+        st, body = _post({"Host": h, "Content-Type": "application/json"})
+        assert st == 403, f"畸形 Host {h!r} 应 403，got {st}"
+        assert "Malformed Host" in json.loads(body)["error"], body
+
+    # 跨站 / rebinding（合法但非本机）—— 仍走原有 403 分支
+    for hdr in ({"Origin": "https://evil.example"},
+                {"Host": "evil.example"}):
+        h = {"Content-Type": "application/json"}
+        h.update(hdr)
+        st, _ = _post(h)
+        assert st == 403, f"跨站 {hdr} 应 403，got {st}"
+
+    # 正常本机请求不受影响（不误伤真客户端）
+    st, _ = _post({"Host": "localhost", "Content-Type": "application/json"})
+    assert st == 200, f"本机 initialize 应 200，got {st}"
+
+    # 经历上面一整轮畸形输入轰炸后，服务必须仍存活且能正常响应。
+    # 旧实现里第一次 RemoteDisconnected 后服务其实还活着（只有那个线程崩），
+    # 但这里复用一个连接池语义无关 —— 关键是确认没有全局性损坏。
+    st, _ = _post({"Host": "localhost", "Content-Type": "application/json"})
+    assert st == 200, f"轰炸后服务应仍 200，got {st}"
 
 
 def test_mcp_cli_flag_boundary() -> None:
@@ -1058,6 +1124,7 @@ def main() -> int:
     test_mcp_jsonrpc_edge_cases()
     test_mcp_cancellation()
     test_mcp_http_transport()
+    test_mcp_http_malformed_host_origin()
     # 被定义但从未登记 —— 由 scripts/check_zero_eda.py 对账发现。
     # 覆盖 serve-mcp 的 --host/--port 边界校验（旧实现在 --host 缺值时会抛
     # IndexError、非数字 port 抛未捕获 ValueError）。

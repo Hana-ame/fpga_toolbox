@@ -608,7 +608,15 @@ def serve_http(host: str = "127.0.0.1", port: int = 8815) -> int:
                 return
             _origin = self.headers.get("Origin")
             if _origin:
-                _oh = urlsplit(_origin).hostname
+                # **P1 修复（审查 333）**：畸形 Host/Origin（如 `http://[bad`）会让
+                # urlsplit 抛 `ValueError: Invalid IPv6 URL`，未捕获会导致处理线程
+                # 异常中断。包 try/except 返回 403。
+                try:
+                    _oh = urlsplit(_origin).hostname
+                except ValueError:
+                    self._send_json(403, {
+                        "error": f"Malformed Origin header {_origin!r} rejected."})
+                    return
                 # 本机 Agent 直连：Origin 缺省（非浏览器客户端）或同机 host 才放行
                 if _oh not in ("127.0.0.1", "localhost", "::1", host):
                     self._send_json(403, {
@@ -616,7 +624,15 @@ def serve_http(host: str = "127.0.0.1", port: int = 8815) -> int:
                                  f"serves the local machine only (allowed: 127.0.0.1, "
                                  f"localhost, ::1)."})
                     return
-            _host_hdr = urlsplit(f"//{self.headers.get('Host', '')}").hostname
+            # **P1 修复（审查 333）**：Host 头同样可能畸形（DNS rebinding 探测），
+            # urlsplit 抛 ValueError 未捕获会让线程中断。包 try/except 返回 403。
+            try:
+                _host_hdr = urlsplit(f"//{self.headers.get('Host', '')}").hostname
+            except ValueError:
+                self._send_json(403, {
+                    "error": f"Malformed Host header {self.headers.get('Host', '')!r} "
+                             f"rejected."})
+                return
             if _host_hdr not in ("127.0.0.1", "localhost", "::1", host):
                 self._send_json(403, {
                     "error": f"Host header {self.headers.get('Host', '')!r} rejected: "
