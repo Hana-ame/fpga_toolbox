@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **330** · [语义改写突破：A10/A11/A12 成功拆出（累计 12/24）](changelog/330-semantic-rewrite-breakthrough.md)
 - **329** · [self_auditor A10+ 拆分停手：语义改写不可自动化](changelog/329-a10-plus-split-stopped.md)
 - **328** · [代码审查 P0/P1 集中修复：shell 反斜杠注入、slang 循环崩溃、MCP stdout 竞态与边界校验](changelog/328-code-review-p0-p1-fixes.md)
 - **327** · [A10-A12 拆分受阻：多行 append 块用行号切片太脆弱，已回退](changelog/327-a10-extraction-blocked.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **321** · [HTML 块拆分会引入循环导入：收益不抵代价，已回退](changelog/321-html-split-circular-import.md)
 - **320** · [拆出 multi_port.py 的悬空端口校验到 harness_verify.py](changelog/320-harness-verify-split.md)
 - **319** · [拆出 multi_port.py 的 HTML 模板常量到 harness_templates.py](changelog/319-html-templates-extracted.md)
-- **318** · [ruff 正式启用 B (bugbear) 规则](changelog/318-ruff-b-rule-enabled.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
