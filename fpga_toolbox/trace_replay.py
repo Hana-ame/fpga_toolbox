@@ -5,14 +5,24 @@
 as m` 拿到的就是实现模块，**monkeypatch 旧路径属性也作用到实现**。详见
 `fpga_toolbox/_compat_shim.py`。
 
-全库既有 `from fpga_toolbox.trace_replay import ...`（含直接 import 私有名）零改动仍工作。
-新代码请直接 import `fpga_toolbox.report.trace_replay`。
+全库既有 `from fpga_toolbox.trace_replay import ...` 零改动仍工作。新代码直接 import
+`fpga_toolbox.report.trace_replay`。
 """
+# 直接运行本 shim 时（`python fpga_toolbox/trace_replay.py ...`），sys.path[0] 是
+# fpga_toolbox/ 而非 repo root，下面的 fpga_toolbox.* import 会 ModuleNotFoundError
+# （CI 实测）。故在任何 fpga_toolbox import 之前先把 repo root 插进 sys.path。
+# 这必须位于顶部 import 之前，故本文件顶部 import 触发 E402 —— 由 pyproject 的
+# per-file-ignores 针对本 shim 显式豁免（与 tests/* 豁免 E501 同一机制）。
+from __future__ import annotations  # noqa: E402
 
-from __future__ import annotations
+import sys as _sys  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
 
-from fpga_toolbox._compat_shim import install_alias
-from fpga_toolbox.report.trace_replay import *  # noqa: F401,F403
+if str(_Path(__file__).resolve().parents[1]) not in _sys.path:
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+
+from fpga_toolbox._compat_shim import install_alias  # noqa: E402
+from fpga_toolbox.report.trace_replay import *  # noqa: F401,F403,E402
 from fpga_toolbox.report.trace_replay import (
     _BUS_RE,  # noqa: F401
     _CHANGE_RE,  # noqa: F401
