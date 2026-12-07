@@ -989,6 +989,57 @@ def test_mcp_cancellation() -> None:
         f"运行报虚假残留")
 
 
+def test_review_328_concurrent_call_tool_preserves_real_stdout():
+    """代码审查 328 回归：并发 _call_tool 时 real_stdout 必须在锁内捕获，
+    否则后进入线程会把先进入线程的 StringIO trap 存成 real_stdout 并在 finally
+    覆盖进程全局 sys.stdout。
+    """
+    import threading
+    import time
+
+    from fpga_toolbox import mcp_server as ms
+
+    orig_stdout = sys.stdout
+    orig_call = ms.call_tool
+    entered = threading.Event()
+    server = ms.McpServer()
+    # 借用注册表已存在的工具名（避免被 Unknown tool 拒掉），用 monkeypatch 替换 call_tool
+    tname = next(iter(ms.TOOL_REGISTRY))
+    calls = {"n": 0}
+
+    def _fake_call(name, args):
+        idx = calls["n"]
+        calls["n"] += 1
+        if idx == 0:
+            entered.set()
+            time.sleep(0.08)
+        return {"ok": True, "tool": name, "data": {"idx": idx}}
+
+    ms.call_tool = _fake_call
+    try:
+        errs = []
+        def _worker():
+            try:
+                server._call_tool({"name": tname, "arguments": {}})
+            except BaseException as exc:
+                errs.append(exc)
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        assert entered.wait(timeout=2.0), "thread 1 did not enter call_tool"
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert not errs, errs
+        assert sys.stdout is orig_stdout, (
+            f"并发 _call_tool 后 sys.stdout 被污染成了 {type(sys.stdout).__name__}"
+        )
+    finally:
+        ms.call_tool = orig_call
+        sys.stdout = orig_stdout
+
+
 def main() -> int:
     test_mcp_initialize_and_capabilities()
     test_mcp_tools_list_and_call()
@@ -1013,6 +1064,7 @@ def main() -> int:
     test_mcp_cli_flag_boundary()
     test_audit_f06_stdout_lock_released_on_exception()
     test_audit_f06_http_socket_has_read_timeout()
+    test_review_328_concurrent_call_tool_preserves_real_stdout()
     print("\nALL MCP SERVER TESTS PASSED")
     return 0
 

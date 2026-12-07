@@ -1559,6 +1559,77 @@ def test_audit_f07_nan_infinity_cannot_bypass_gates() -> None:
     okr = call_tool("parse_quartus_qor", {**payload, "min_fmax_mhz": 100.0})
     assert okr["ok"] is True, okr
 
+
+def test_review_328_backslash_define_escape_and_remote_and_docsafe():
+    """代码审查 328 回归：
+    1) multi_port.py 生成 run 脚本时 `+define+EVIL=\"; ...` 必须先转义反斜杠，不能闭合双引号注入；
+    2) remote.py 必须拒绝前导 `-` 的 tag/remote_work_dir 以及 `.`/`..` 的 local_script_name；
+    3) cocotb_harness._doc_safe 不应双重转义三引号。
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    from fpga_toolbox.eda.remote import generate_remote_run_script
+    from fpga_toolbox.emitters.cocotb_harness import _doc_safe
+    from fpga_toolbox.emitters.multi_port import tool_emit_harness
+
+    # (1) remote.py 边界校验
+    for bad_kw in (
+        {"host": "eda1", "tag": "-rf", "local_script_name": "run.sh"},
+        {"host": "eda1", "tag": "t1", "local_script_name": "run.sh", "remote_work_dir": "-p"},
+        {"host": "eda1", "tag": "t1", "local_script_name": ".."},
+        {"host": "eda1", "tag": "t1", "local_script_name": "."},
+    ):
+        try:
+            generate_remote_run_script(**bad_kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"remote.py 未拦截非法参数: {bad_kw}")
+
+    # (2) _doc_safe 不双重转义三引号
+    esc = _doc_safe('a"""b')
+    assert esc == 'a\\"\\"\\"b', f"三引号被重复转义: {esc!r}"
+
+    # (3) multi_port.py +define+ 反斜杠注入防护
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        rtl = td_p / "dut.sv"
+        rtl.write_text(
+            "module dut (input logic clk, input logic rst_n, "
+            "input logic [7:0] a, output logic [7:0] y);\n"
+            "  always_ff @(posedge clk or negedge rst_n) y <= !rst_n ? 8'h0 : a;\n"
+            "endmodule\n",
+            encoding="utf-8",
+        )
+        fl = td_p / "proj.f"
+        marker = td_p / "PWNED_328"
+        fl.write_text(
+            f'+define+EVIL=\\"; touch {marker}; #\n'
+            f'{rtl}\n',
+            encoding="utf-8",
+        )
+        out_dir = td_p / "out"
+        res = tool_emit_harness(
+            rtl_file=str(rtl),
+            out_dir=str(out_dir),
+            filelist=str(fl),
+            include_deps=False,
+        )
+        assert res["ok"], res
+        script_text = next(out_dir.glob("*.sh")).read_text(encoding="utf-8")
+        assert '-D"EVIL=' in script_text, script_text
+        # 直接用真实 bash 执行整条生成的命令行（仅把仿真器变量替换为 true），
+        # 避免正则截断导致“注入发生在引号闭合之后”被测试漏掉（反静默通过）。
+        d_lines = [ln for ln in script_text.splitlines() if "-D" in ln]
+        assert d_lines, script_text
+        if shutil.which("bash"):
+            test_cmd = f'HERE={str(out_dir)!r}; OUT={str(out_dir)!r}; IVL=true; VLT=true; {d_lines[0]}'
+            subprocess.run(["bash", "-c", test_cmd], check=True, capture_output=True)
+            assert not marker.exists(), "反斜杠闭合双引号导致 bash 命令注入！"
+
+
 def main() -> int:
     # 注：这里曾按平台跳过所有驱动 run_mutation 的用例，理由是
     # 「Windows 上 subprocess.run 会抛 KeyboardInterrupt」。那个结论是**错的**：
@@ -1589,6 +1660,7 @@ def main() -> int:
     test_eda_env_rejects_tmp_symlink_outside_tmp()
     test_audit_f04_ssh_option_injection_rejected()
     test_audit_f07_nan_infinity_cannot_bypass_gates()
+    test_review_328_backslash_define_escape_and_remote_and_docsafe()
     print("ALL test_security_coverage.py TESTS PASSED")
     return 0
 

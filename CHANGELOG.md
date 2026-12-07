@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **328** · [代码审查 P0/P1 集中修复：shell 反斜杠注入、slang 循环崩溃、MCP stdout 竞态与边界校验](changelog/328-code-review-p0-p1-fixes.md)
 - **327** · [A10-A12 拆分受阻：多行 append 块用行号切片太脆弱，已回退](changelog/327-a10-extraction-blocked.md)
 - **326** · [self_auditor A7/A8/A9 拆为独立函数（含两个 monkeypatch 检查）](changelog/326-a7-a8-a9-extraction.md)
 - **325** · [self_auditor A5/A6 拆为独立函数（提 _REAL_LOG 模块级常量）](changelog/325-a5-a6-extraction.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **319** · [拆出 multi_port.py 的 HTML 模板常量到 harness_templates.py](changelog/319-html-templates-extracted.md)
 - **318** · [ruff 正式启用 B (bugbear) 规则](changelog/318-ruff-b-rule-enabled.md)
 - **317** · [struct typedef 解析失败从纯 pass 升级为可见降级（W013）](changelog/317-struct-typedef-visible-degrade.md)
-- **316** · [审计 7 处 except-pass：全部有意设计，补全 2 处缺失说明](changelog/316-except-pass-audit.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

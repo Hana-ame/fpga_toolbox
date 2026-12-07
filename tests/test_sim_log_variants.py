@@ -231,7 +231,7 @@ def test_fixtures_are_tracked_by_git() -> None:
     r = subprocess.run([sys.executable, str(gate)],
                        cwd=str(ROOT), capture_output=True, text=True, check=False)
     if r.returncode == 0:
-        assert "OK:" in r.stdout, f"门禁成功但输出异常: {r.stdout!r}"
+        assert ("OK:" in r.stdout or "SKIP:" in r.stdout), f"门禁成功但输出异常: {r.stdout!r}"
         return
     # 非 git 环境（如构建产物里跑）时门禁会 SKIP 并返回 0，不会走到这里。
     # 真的失败时给出可操作信息。
