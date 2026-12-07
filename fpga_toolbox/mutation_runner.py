@@ -651,7 +651,7 @@ def tool_run_mutation(
                 "run_mutation",
                 f"Mutation score {score}% is below threshold {min_score}%.",
                 data=data,
-                diagnostics=[{"severity": "ERROR", "code": "E031", "path": "mutation_score", "message": f"{killed}/{total} killed ({score}% < {min_score}%)."}],
+                diagnostics=[{"severity": "ERROR", "code": "E031", "path": "mutation_score", "message": f"{killed}/{evaluated} killed ({score}% < {min_score}%)."}],
             )
         return ok_result("run_mutation", data)
     finally:

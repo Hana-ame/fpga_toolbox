@@ -2134,6 +2134,29 @@ def test_diag_codes_validator_and_gates_are_exercised(tmp: Path) -> None:
         f"E031 (mutation score below threshold) must fire; got "
         f"{[(d['code'], d['message'][:50]) for d in r['diagnostics']]}")
 
+    # E031 的报数分母必须与 mutation_score 一致（用 evaluated，不是 total）。
+    # 旧实现 score = killed/evaluated 但 message 打印 "{killed}/{total}"：这里
+    # 只有 1 个变异且全部评估到（errors=skipped=0 -> evaluated==total==1），该
+    # 场景无法暴露分母错。故额外造 errors：再加一条指向不存在文件的变异 ->
+    # 1 个 killed=0 evaluated=1、1 个 ERROR、total=2。正确 message 应是
+    # "0/1 killed"，旧实现会打出 "0/2"（分母对不上 0% 这个分数）。
+    mut_spec2 = tmp / "muts2.json"
+    mut_spec2.write_text(json.dumps([
+        {"id": "M01", "file": "dut.txt", "old": "value = 42",
+         "new": "value = 0", "desc": "zero out"},
+        {"id": "M02", "file": "dut.txt", "old": "NO SUCH PATTERN",
+         "new": "x", "desc": "unmatched -> SKIP/ERROR"}]), encoding="utf-8")
+    r2 = call_tool("run_mutation", {
+        "workdir": str(mut_wd), "mutation_spec": str(mut_spec2),
+        "test_cmd": [sys.executable, "-c", "pass"], "min_score": 50.0})
+    if r2["ok"] is False and "E031" in {d["code"] for d in r2.get("diagnostics", [])}:
+        _ev = r2["data"]["evaluated"]
+        _k = r2["data"]["killed"]
+        _msg = [d["message"] for d in r2["diagnostics"] if d["code"] == "E031"][0]
+        assert _msg.startswith(f"{_k}/{_ev} "), (
+            f"E031 fraction denominator must equal evaluated ({_ev}), got "
+            f"message={_msg!r} (data evaluated={_ev} total={r2['data']['total']})")
+
     # ---- E025：请求 FST 波形但环境不支持（不能静默降级成 VCD）----
     # 需要：verilator 可用（否则先报 E020），但 FST 支持不可用。
     import fpga_toolbox.sim_runner as _sr_fst

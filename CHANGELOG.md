@@ -1098,6 +1098,9 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **335** · [mutation_runner E031 报数分母与 mutation_score 对齐（P1）](changelog/335-mutation-e031-denominator.md)
+- **334** · [lexer 移位量设上限 64，防天量整数分配 DoS（P1）](changelog/334-lexer-shift-amount-bounded.md)
+- **333** · [mcp_server 畸形 Host/Origin 返回 403 而非线程崩溃（P1）](changelog/333-mcp-malformed-host-origin-403.md)
 - **332** · [harness_compare 合法十六进制不再误判为含 X/Z（P1）](changelog/332-hex-xz-misdetection.md)
 - **331** · [sandbox clean=False 拒绝目标侧符号链接逃逸（P0）](changelog/331-sandbox-dst-symlink-escape.md)
 - **330** · [语义改写突破：A10/A11/A12 成功拆出（累计 12/24）](changelog/330-semantic-rewrite-breakthrough.md)
@@ -1107,8 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **326** · [self_auditor A7/A8/A9 拆为独立函数（含两个 monkeypatch 检查）](changelog/326-a7-a8-a9-extraction.md)
 - **325** · [self_auditor A5/A6 拆为独立函数（提 _REAL_LOG 模块级常量）](changelog/325-a5-a6-extraction.md)
 - **324** · [self_auditor A2/A3/A4 拆为独立函数（接 A1 模式）](changelog/324-a2-a3-a4-extraction.md)
-- **323** · [changelog 改号导致 CI 校验失败：未跟踪文件的 mv 陷阱](changelog/323-changelog-rename-pitfall.md)
-- **322** · [self_auditor A1 拆为独立函数，验证拆分模式](changelog/322-self-auditor-a1-extraction.md)
-- **321** · [HTML 块拆分会引入循环导入：收益不抵代价，已回退](changelog/321-html-split-circular-import.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
