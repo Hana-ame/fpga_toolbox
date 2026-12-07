@@ -1,6 +1,6 @@
 """兼容 shim：`visual_renderer` 的实现已移至 `fpga_toolbox.report.visual_renderer`。
 
-这是**别名 shim**（不是转发）：末尾 `install_alias()` 把
+这是**别名 shim**（不是转发）：执行 `install_alias()` 把
 `sys.modules["fpga_toolbox.visual_renderer"]` 换成实现模块对象本身，`import fpga_toolbox.visual_renderer
 as m` 拿到的就是实现模块，**monkeypatch 旧路径属性也作用到实现**。详见
 `fpga_toolbox/_compat_shim.py`。
@@ -11,39 +11,43 @@ as m` 拿到的就是实现模块，**monkeypatch 旧路径属性也作用到实
 
 from __future__ import annotations
 
+from fpga_toolbox._compat_shim import install_alias
 from fpga_toolbox.report.visual_renderer import *  # noqa: F401,F403
+from fpga_toolbox.report.visual_renderer import (
+    _SV_KW_RE,  # noqa: F401
+    _SV_NUM_RE,  # noqa: F401
+    _SV_SYS_RE,  # noqa: F401
+    Any,  # noqa: F401
+    Dict,  # noqa: F401
+    List,  # noqa: F401
+    Path,  # noqa: F401
+    _badge,  # noqa: F401
+    _build_svg,  # noqa: F401
+    _check_html_consistency,  # noqa: F401
+    _check_report_data_consistency,  # noqa: F401
+    _highlight_sv,  # noqa: F401
+    _render_capability_section,  # noqa: F401
+    _render_checks_rows,  # noqa: F401
+    _render_mutation_section,  # noqa: F401
+    _render_project_panel,  # noqa: F401
+    annotations,  # noqa: F401
+    err_result,  # noqa: F401
+    html,  # noqa: F401
+    ok_result,  # noqa: F401
+    re,  # noqa: F401
+    tool_render_visual_report,  # noqa: F401
+)
 
-# `import *` 不导出下划线私有名 / 常量 / 该模块 import 进来的名字，显式补齐。
-from fpga_toolbox.report.visual_renderer import annotations  # noqa: F401
-from fpga_toolbox.report.visual_renderer import html  # noqa: F401
-from fpga_toolbox.report.visual_renderer import re  # noqa: F401
-from fpga_toolbox.report.visual_renderer import Path  # noqa: F401
-from fpga_toolbox.report.visual_renderer import Any  # noqa: F401
-from fpga_toolbox.report.visual_renderer import Dict  # noqa: F401
-from fpga_toolbox.report.visual_renderer import List  # noqa: F401
-from fpga_toolbox.report.visual_renderer import err_result  # noqa: F401
-from fpga_toolbox.report.visual_renderer import ok_result  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _build_svg  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _check_report_data_consistency  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _check_html_consistency  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _SV_KW_RE  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _SV_NUM_RE  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _SV_SYS_RE  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _highlight_sv  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _badge  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _render_checks_rows  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _render_capability_section  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _render_mutation_section  # noqa: F401
-from fpga_toolbox.report.visual_renderer import _render_project_panel  # noqa: F401
-from fpga_toolbox.report.visual_renderer import tool_render_visual_report  # noqa: F401
+install_alias("fpga_toolbox.visual_renderer", "fpga_toolbox.report.visual_renderer")
+
 
 
 def _cli() -> int:
     """`python fpga_toolbox/visual_renderer.py ...` 直接跑本 shim 时，委派给实现的 __main__。
 
-    用 runpy 执行实现模块自己的 __main__ 块（而非复制其逻辑）：有些入口带条件
-    分支（如 repo_indexer 按 --target-module 决定走 index_repo 还是 resolve_deps），
-    复制会漏。runpy 保留全部条件逻辑。
+    用 runpy 之外的方式（见 _compat_shim.run_impl_main）：取实现 __main__ 块源码、
+    把相对 import 重写成绝对后 exec，忠实复刻入口（含 repo_indexer 条件分支），
+    且不触发 runpy 的双导入 RuntimeWarning。
     """
     from fpga_toolbox._compat_shim import run_impl_main
     run_impl_main("fpga_toolbox.report.visual_renderer")
@@ -52,6 +56,3 @@ def _cli() -> int:
 
 if __name__ == "__main__":
     _cli()
-
-from fpga_toolbox._compat_shim import install_alias
-install_alias("fpga_toolbox.visual_renderer", "fpga_toolbox.report.visual_renderer")

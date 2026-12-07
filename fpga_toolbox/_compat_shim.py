@@ -104,7 +104,6 @@ def run_impl_main(impl_name: str) -> None:
     :param impl_name: 实现模块全名，如 ``fpga_toolbox.rtl.repo_indexer``。
     """
     impl = importlib.import_module(impl_name)
-    pkg_prefix = impl_name.rsplit(".", 1)[0].replace("fpga_toolbox", "fpga_toolbox")
     tree = ast.parse(Path(impl.__file__).read_text(encoding="utf-8"))
     main_src = None
     for node in tree.body:

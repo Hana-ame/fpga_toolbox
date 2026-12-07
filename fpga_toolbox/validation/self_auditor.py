@@ -22,13 +22,13 @@ if __package__ in (None, ""):
 
 from ..core.types import err_result, ok_result
 from ..eda_env import probe_eda_env
-from .mutation_runner import tool_run_mutation
 from ..result_normalizer import tool_normalize_sim_result
 from ..sandbox_copier import tool_copy_sandbox
 from ..sim_runner import tool_run_sim, verify_suite_identities
+from ..visual_renderer import tool_render_visual_report
+from .mutation_runner import tool_run_mutation
 from .tb_emitter import tool_emit_testbench
 from .tb_linter import tool_lint_tb
-from ..visual_renderer import tool_render_visual_report
 
 # ---------------------------------------------------------------------------
 # 关于本文件的自审计检查拆分状态（避免后来者重走弯路）：

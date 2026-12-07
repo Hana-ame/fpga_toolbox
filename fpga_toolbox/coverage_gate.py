@@ -1,6 +1,6 @@
 """兼容 shim：`coverage_gate` 的实现已移至 `fpga_toolbox.validation.coverage_gate`。
 
-这是**别名 shim**（不是转发）：末尾 `install_alias()` 把
+这是**别名 shim**（不是转发）：执行 `install_alias()` 把
 `sys.modules["fpga_toolbox.coverage_gate"]` 换成实现模块对象本身，`import fpga_toolbox.coverage_gate
 as m` 拿到的就是实现模块，**monkeypatch 旧路径属性也作用到实现**。详见
 `fpga_toolbox/_compat_shim.py`。
@@ -11,30 +11,31 @@ as m` 拿到的就是实现模块，**monkeypatch 旧路径属性也作用到实
 
 from __future__ import annotations
 
-from fpga_toolbox.validation.coverage_gate import *  # noqa: F401,F403
-
-# `import *` 不导出下划线私有名 / 常量 / 该模块 import 进来的名字，显式补齐。
-from fpga_toolbox.validation.coverage_gate import annotations  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import re  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import shutil  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import Path  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import Any  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import Dict  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import List  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import Optional  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import err_result  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import ok_result  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import _QUOTE_POINT_RE  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import _PAGE_KIND_RE  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import _FILE_KEY_RE  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import _LINE_KEY_RE  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import _POINT_RE  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import _SUMMARY_RE  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import extract_covered_lines  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import _parse_coverage_text  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import _parse_coverage_dat  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import check_coverage_floor  # noqa: F401
-from fpga_toolbox.validation.coverage_gate import tool_coverage_gate  # noqa: F401
-
 from fpga_toolbox._compat_shim import install_alias
+from fpga_toolbox.validation.coverage_gate import *  # noqa: F401,F403
+from fpga_toolbox.validation.coverage_gate import (
+    _FILE_KEY_RE,  # noqa: F401
+    _LINE_KEY_RE,  # noqa: F401
+    _PAGE_KIND_RE,  # noqa: F401
+    _POINT_RE,  # noqa: F401
+    _QUOTE_POINT_RE,  # noqa: F401
+    _SUMMARY_RE,  # noqa: F401
+    Any,  # noqa: F401
+    Dict,  # noqa: F401
+    List,  # noqa: F401
+    Optional,  # noqa: F401
+    Path,  # noqa: F401
+    _parse_coverage_dat,  # noqa: F401
+    _parse_coverage_text,  # noqa: F401
+    annotations,  # noqa: F401
+    check_coverage_floor,  # noqa: F401
+    err_result,  # noqa: F401
+    extract_covered_lines,  # noqa: F401
+    ok_result,  # noqa: F401
+    re,  # noqa: F401
+    shutil,  # noqa: F401
+    tool_coverage_gate,  # noqa: F401
+)
+
 install_alias("fpga_toolbox.coverage_gate", "fpga_toolbox.validation.coverage_gate")
+

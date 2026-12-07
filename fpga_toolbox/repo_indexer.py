@@ -1,6 +1,6 @@
 """兼容 shim：`repo_indexer` 的实现已移至 `fpga_toolbox.rtl.repo_indexer`。
 
-这是**别名 shim**（不是转发）：末尾 `install_alias()` 把
+这是**别名 shim**（不是转发）：执行 `install_alias()` 把
 `sys.modules["fpga_toolbox.repo_indexer"]` 换成实现模块对象本身，`import fpga_toolbox.repo_indexer
 as m` 拿到的就是实现模块，**monkeypatch 旧路径属性也作用到实现**。详见
 `fpga_toolbox/_compat_shim.py`。
@@ -11,58 +11,62 @@ as m` 拿到的就是实现模块，**monkeypatch 旧路径属性也作用到实
 
 from __future__ import annotations
 
+from fpga_toolbox._compat_shim import install_alias
 from fpga_toolbox.rtl.repo_indexer import *  # noqa: F401,F403
+from fpga_toolbox.rtl.repo_indexer import (
+    _DEFAULT_IGNORE_DIRS,  # noqa: F401
+    _IFACE_DEF_RE,  # noqa: F401
+    _INC_RE,  # noqa: F401
+    _NON_INST,  # noqa: F401
+    _PKG_DEF_RE,  # noqa: F401
+    _PKG_IMPORT_RE,  # noqa: F401
+    HDR_EXTS,  # noqa: F401
+    RTL_EXTS,  # noqa: F401
+    VHDL_EXTS,  # noqa: F401
+    Any,  # noqa: F401
+    Dict,  # noqa: F401
+    List,  # noqa: F401
+    Optional,  # noqa: F401
+    Path,  # noqa: F401
+    Set,  # noqa: F401
+    SVModuleAST,  # noqa: F401
+    Tuple,  # noqa: F401
+    _build_index_context,  # noqa: F401
+    _collect_header,  # noqa: F401
+    _compute_repo_fingerprint,  # noqa: F401
+    _find_instantiation_params,  # noqa: F401
+    _find_instantiations,  # noqa: F401
+    _module_body,  # noqa: F401
+    _parse_param_override,  # noqa: F401
+    _resolve_include,  # noqa: F401
+    _stub_rel_set,  # noqa: F401
+    _walk_source_files,  # noqa: F401
+    annotations,  # noqa: F401
+    deque,  # noqa: F401
+    err_result,  # noqa: F401
+    hashlib,  # noqa: F401
+    json,  # noqa: F401
+    ok_result,  # noqa: F401
+    parse_sv_file,  # noqa: F401
+    parse_vhdl_file,  # noqa: F401
+    re,  # noqa: F401
+    slang_instantiation_targets,  # noqa: F401
+    sv_tokenize,  # noqa: F401
+    tempfile,  # noqa: F401
+    tool_index_repo,  # noqa: F401
+    tool_resolve_deps,  # noqa: F401
+)
 
-# `import *` 不导出下划线私有名 / 常量 / 该模块 import 进来的名字，显式补齐。
-from fpga_toolbox.rtl.repo_indexer import annotations  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import hashlib  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import json  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import re  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import tempfile  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import deque  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import Path  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import Any  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import Dict  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import List  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import Optional  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import Set  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import Tuple  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import SVModuleAST  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import parse_sv_file  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import slang_instantiation_targets  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import sv_tokenize  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import err_result  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import ok_result  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import VHDL_EXTS  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import parse_vhdl_file  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import RTL_EXTS  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _DEFAULT_IGNORE_DIRS  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _walk_source_files  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import HDR_EXTS  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _INC_RE  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _PKG_DEF_RE  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _PKG_IMPORT_RE  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _IFACE_DEF_RE  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _NON_INST  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _find_instantiations  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _parse_param_override  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _find_instantiation_params  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _module_body  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _build_index_context  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _compute_repo_fingerprint  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import tool_index_repo  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _resolve_include  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _collect_header  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import _stub_rel_set  # noqa: F401
-from fpga_toolbox.rtl.repo_indexer import tool_resolve_deps  # noqa: F401
+install_alias("fpga_toolbox.repo_indexer", "fpga_toolbox.rtl.repo_indexer")
+
 
 
 def _cli() -> int:
     """`python fpga_toolbox/repo_indexer.py ...` 直接跑本 shim 时，委派给实现的 __main__。
 
-    用 runpy 执行实现模块自己的 __main__ 块（而非复制其逻辑）：有些入口带条件
-    分支（如 repo_indexer 按 --target-module 决定走 index_repo 还是 resolve_deps），
-    复制会漏。runpy 保留全部条件逻辑。
+    用 runpy 之外的方式（见 _compat_shim.run_impl_main）：取实现 __main__ 块源码、
+    把相对 import 重写成绝对后 exec，忠实复刻入口（含 repo_indexer 条件分支），
+    且不触发 runpy 的双导入 RuntimeWarning。
     """
     from fpga_toolbox._compat_shim import run_impl_main
     run_impl_main("fpga_toolbox.rtl.repo_indexer")
@@ -71,6 +75,3 @@ def _cli() -> int:
 
 if __name__ == "__main__":
     _cli()
-
-from fpga_toolbox._compat_shim import install_alias
-install_alias("fpga_toolbox.repo_indexer", "fpga_toolbox.rtl.repo_indexer")
