@@ -1,4 +1,4 @@
-# 336 · 拆出 harness_html_report：multi_port 减重 187 行 + 消除 _dir_of 三重复制
+# 336 · 拆出 harness_html_report：multi_port 减重 187 行 + 消除 _dir_of 重复定义
 
 ## 背景：架构评估后的第一刀（低风险、有先例）
 

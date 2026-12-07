@@ -232,91 +232,96 @@ def tool_run_formal(
     # 反例导出（P1-1）：`-dump_vcd <path>` 让 Yosys 在证伪时把 SAT 模型写成 VCD。
     # **`-show-all` 不能省** —— 实测不加它时 VCD 里只有 #0 和 #1 两拍，整条反例
     # 时间线被截断（信息量还不如不给）。这是实现本功能时实际踩到的坑。
-    _cex_dir = _tempfile.mkdtemp(prefix="fpga_cex_")
-    _cex_path = _P(_cex_dir) / "counterexample.vcd"
-    _sat_cmd = f"sat -seq {depth} -set-init-zero -prove-asserts"
-    if dump_cex:
-        _sat_cmd += f" -dump_vcd {shlex_quote(str(_cex_path))} -show-all"
-    script = (f"read_verilog -formal -sv {shlex_quote(str(p))}; "
-              f"{top_arg} async2sync; {_sat_cmd}")
+    # 临时目录用 ExitStack 登记，保证**任何**出口（正常返回 / 超时 / 中途抛异常）
+    # 都会清理。旧实现靠两处手写 `_sh.rmtree`（正常 + 超时），但 `parse_formal_result`
+    # / `parse_counterexample_vcd` 若抛异常，mkdtemp 建的目录就永久泄漏 —— 反例 VCD
+    # 可能很大，长跑进程会慢慢堆积。ExitStack 把清理绑定到作用域，漏不掉。
+    import contextlib
+    with contextlib.ExitStack() as _cleanup:
+        _cex_dir = _tempfile.mkdtemp(prefix="fpga_cex_")
+        _cleanup.callback(_sh.rmtree, _cex_dir, True)
+        _cex_path = _P(_cex_dir) / "counterexample.vcd"
+        _sat_cmd = f"sat -seq {depth} -set-init-zero -prove-asserts"
+        if dump_cex:
+            _sat_cmd += f" -dump_vcd {shlex_quote(str(_cex_path))} -show-all"
+        script = (f"read_verilog -formal -sv {shlex_quote(str(p))}; "
+                  f"{top_arg} async2sync; {_sat_cmd}")
 
-    import subprocess
-    try:
-        proc = subprocess.run(
-            ["yosys", "-p", script],
-            capture_output=True, text=True, timeout=timeout, check=False,
-        )
-    except subprocess.TimeoutExpired:
-        _sh.rmtree(_cex_dir, ignore_errors=True)
-        return err_result(
-            "run_formal",
-            f"Formal proof timed out after {timeout}s.",
-            diagnostics=[{"severity": "ERROR", "code": "E052",
-                          "path": "formal.assert", "message": "yosys sat timed out"}],
-        )
+        import subprocess
+        try:
+            proc = subprocess.run(
+                ["yosys", "-p", script],
+                capture_output=True, text=True, timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return err_result(
+                "run_formal",
+                f"Formal proof timed out after {timeout}s.",
+                diagnostics=[{"severity": "ERROR", "code": "E052",
+                              "path": "formal.assert", "message": "yosys sat timed out"}],
+            )
 
-    log = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    res = parse_formal_result(log)
-    data = res.get("data") or {}
-    data["yosys_returncode"] = proc.returncode
-    data["rtl_file"] = str(p.resolve())
+        log = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        res = parse_formal_result(log)
+        data = res.get("data") or {}
+        data["yosys_returncode"] = proc.returncode
+        data["rtl_file"] = str(p.resolve())
 
-    # ---- 反例闭环（P1-1）：证伪时把 SAT 模型解成「首个违规拍」快照 ----
-    # 这是 run_formal 与 diagnose_waveform 之间的桥：过去用户拿到 E080 只知
-    # 「有反例」却要自己再跑一遍 Yosys 找波形；现在直接把违规拍和进入该拍前的
-    # 信号取值给出，可读性从「一行 ERROR」变成「哪一拍、哪些信号是什么值」。
-    _cex: Optional[Dict[str, Any]] = None
-    if dump_cex and _cex_path.is_file() and _cex_path.stat().st_size > 0:
-        _cex = parse_counterexample_vcd(_cex_path)
-        _cex["vcd_path"] = None  # 临时目录已删，不返回失效路径
-        data["counterexample"] = _cex
-        _vt = _cex.get("violation_time")
-        if _vt is not None and res.get("ok") is False:
-            # 把违规拍写进 E080 的消息里，让「只看 diagnostics 的调用方」
-            # 也能立刻知道是哪一拍炸的。
-            for _d in res.get("diagnostics") or []:
-                if _d.get("code") == "E080":
-                    _d["message"] += (f" First violation at cycle t={_vt}; "
-                                      f"counterexample snapshot attached under "
-                                      f"data.counterexample.")
-    # 反例是辅助信息，用完即删（临时 VCD 可能很大，且路径随后失效）
-    _sh.rmtree(_cex_dir, ignore_errors=True)
-    if top:
-        data["top"] = top
-    # 明确标注「有界」：结论只在最初 depth 个周期内成立，不是全时序证明。
-    # 不带这个字段就是在暗示用户「已完备证明」，而实测 assert cnt != 200 在
-    # depth=10/50 下都报 SUCCESS（漏报），depth=210 才抓到。
-    data["bounded"] = True
-    data["depth"] = depth
-    out = dict(res)
-    out["data"] = data
-    # 前端错误（语法/找不到 assert 模块）即便解析出 SUCCESS 也要 fail-closed
-    if proc.returncode != 0 and res.get("ok"):
-        # 错误消息可操作性：把 Yosys stderr 里的确切原因（行号 + 原因）带出来，
-        # 而不是只回 "see log"（调用方拿不到 log）。三处工具共用提取逻辑。
-        _hint = yosys_frontend_error_hint(getattr(proc, "stderr", "") or "")
-        return err_result(
-            "run_formal",
-            f"Yosys exited {proc.returncode} (front-end error).{_hint}",
-            diagnostics=[{"severity": "ERROR", "code": "E072", "path": "formal.assert",
-                          "message": (f"Yosys exited non-zero ({proc.returncode})."
-                                      + _hint)}],
-            data=data,
-        )
-    # 通过时补一条 W064：避免「跑通了形式验证」被读成「设计已被完整证明」。
-    if out.get("ok"):
-        diags = list(out.get("diagnostics") or [])
-        diags.append({
-            "severity": "WARNING", "code": "W064", "path": "formal.depth",
-            "message": (f"Bounded model check passed for the first {depth} cycle(s) only; "
-                        "this is NOT a complete temporal proof. A property whose FIRST "
-                        f"violation happens after cycle {depth} is silently reported as "
-                        "passing. Measured: with depth=20 an 8-bit free-running counter's "
-                        "`assert cnt != 19` (first violated at cycle 20) already passes "
-                        "undetected, while depth=160 costs well under a second on the "
-                        "same design. Raise depth to at least one full rollover of every "
-                        "counter in the design (e.g. 2**W cycles for a W-bit counter) if "
-                        "such properties are in scope."),
-        })
-        out["diagnostics"] = diags
-    return out
+        # ---- 反例闭环（P1-1）：证伪时把 SAT 模型解成「首个违规拍」快照 ----
+        # 这是 run_formal 与 diagnose_waveform 之间的桥：过去用户拿到 E080 只知
+        # 「有反例」却要自己再跑一遍 Yosys 找波形；现在直接把违规拍和进入该拍前的
+        # 信号取值给出，可读性从「一行 ERROR」变成「哪一拍、哪些信号是什么值」。
+        _cex: Optional[Dict[str, Any]] = None
+        if dump_cex and _cex_path.is_file() and _cex_path.stat().st_size > 0:
+            _cex = parse_counterexample_vcd(_cex_path)
+            _cex["vcd_path"] = None  # 临时目录已删，不返回失效路径
+            data["counterexample"] = _cex
+            _vt = _cex.get("violation_time")
+            if _vt is not None and res.get("ok") is False:
+                # 把违规拍写进 E080 的消息里，让「只看 diagnostics 的调用方」
+                # 也能立刻知道是哪一拍炸的。
+                for _d in res.get("diagnostics") or []:
+                    if _d.get("code") == "E080":
+                        _d["message"] += (f" First violation at cycle t={_vt}; "
+                                          f"counterexample snapshot attached under "
+                                          f"data.counterexample.")
+        # （临时目录的 rmtree 由 ExitStack 在 with 块结束时执行，正常/异常都覆盖）
+        if top:
+            data["top"] = top
+        # 明确标注「有界」：结论只在最初 depth 个周期内成立，不是全时序证明。
+        # 不带这个字段就是在暗示用户「已完备证明」，而实测 assert cnt != 200 在
+        # depth=10/50 下都报 SUCCESS（漏报），depth=210 才抓到。
+        data["bounded"] = True
+        data["depth"] = depth
+        out = dict(res)
+        out["data"] = data
+        # 前端错误（语法/找不到 assert 模块）即便解析出 SUCCESS 也要 fail-closed
+        if proc.returncode != 0 and res.get("ok"):
+            # 错误消息可操作性：把 Yosys stderr 里的确切原因（行号 + 原因）带出来，
+            # 而不是只回 "see log"（调用方拿不到 log）。三处工具共用提取逻辑。
+            _hint = yosys_frontend_error_hint(getattr(proc, "stderr", "") or "")
+            return err_result(
+                "run_formal",
+                f"Yosys exited {proc.returncode} (front-end error).{_hint}",
+                diagnostics=[{"severity": "ERROR", "code": "E072", "path": "formal.assert",
+                              "message": (f"Yosys exited non-zero ({proc.returncode})."
+                                          + _hint)}],
+                data=data,
+            )
+        # 通过时补一条 W064：避免「跑通了形式验证」被读成「设计已被完整证明」。
+        if out.get("ok"):
+            diags = list(out.get("diagnostics") or [])
+            diags.append({
+                "severity": "WARNING", "code": "W064", "path": "formal.depth",
+                "message": (f"Bounded model check passed for the first {depth} cycle(s) only; "
+                            "this is NOT a complete temporal proof. A property whose FIRST "
+                            f"violation happens after cycle {depth} is silently reported as "
+                            "passing. Measured: with depth=20 an 8-bit free-running counter's "
+                            "`assert cnt != 19` (first violated at cycle 20) already passes "
+                            "undetected, while depth=160 costs well under a second on the "
+                            "same design. Raise depth to at least one full rollover of every "
+                            "counter in the design (e.g. 2**W cycles for a W-bit counter) if "
+                            "such properties are in scope."),
+            })
+            out["diagnostics"] = diags
+        return out

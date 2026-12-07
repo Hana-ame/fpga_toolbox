@@ -1361,6 +1361,74 @@ def test_run_formal_counterexample_multi_signal_design() -> None:
             f"for debugging.")
 
 
+def test_run_formal_temp_dir_cleaned_up_on_exception() -> None:
+    """P1-6：run_formal 的反例临时目录必须在**任何**出口清理，包括中途抛异常。
+
+    旧实现用 `mkdtemp` + 两处手写 `rmtree`（正常返回 + 超时）。但
+    `parse_formal_result` / `parse_counterexample_vcd` 若抛异常，临时目录
+    （反例 VCD 可能很大）就永久泄漏。
+
+    本测试**不依赖 yosys**：mock 掉 `shutil.which`（让它以为有 yosys）+ mock
+    `subprocess.run`（返回假成功日志），再让 `parse_formal_result` 抛异常。然后
+    断言：mkdtemp 建的那个 `fpga_cex_` 目录在异常冒出后**已被删除**。
+    """
+    import os
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import tempfile as _tempfile
+    from pathlib import Path
+
+    print("coverage: run_formal 反例临时目录异常路径清理（P1-6）")
+
+    import fpga_toolbox.eda.formal as formal
+
+    real_which = _shutil.which
+    real_run = _subprocess.run
+    real_mkdtemp = _tempfile.mkdtemp
+    real_parse = formal.parse_formal_result
+
+    created = []
+    try:
+        # 让 run_formal 认为环境里有 yosys（跳过 E020 前置检查）
+        _shutil.which = lambda name: "/usr/bin/fake-yosys"
+        # mkdtemp 照常建目录，但记下路径（用真 mkdtemp，才能验证真的被删）
+        def _tracking_mkdtemp(*a, **kw):
+            d = real_mkdtemp(*a, **kw)
+            created.append(d)
+            return d
+        _tempfile.mkdtemp = _tracking_mkdtemp
+        # yosys "跑成功"，返回一个能让解析继续的日志
+        _subprocess.run = lambda *a, **kw: _subprocess.CompletedProcess(
+            a[0], 0, stdout="SUCCESS", stderr="")
+        # 解析阶段抛异常 —— 制造「正常/超时都覆盖不到」的第三条出口
+        def _boom(*a, **kw):
+            raise RuntimeError("simulated parse failure")
+        formal.parse_formal_result = _boom
+
+        with _tempfile.TemporaryDirectory() as workdir:
+            rtl = Path(workdir) / "m.sv"
+            rtl.write_text("module m(input logic clk); endmodule\n", encoding="utf-8")
+
+            raised = False
+            try:
+                formal.tool_run_formal(rtl_file=str(rtl), depth=10)
+            except RuntimeError:
+                raised = True  # 注入的异常应冒出来（本测试依赖这点观察清理时机）
+            assert raised, "注入的解析异常应冒泡（本测试依赖这一点观察清理时机）"
+    finally:
+        _shutil.which = real_which
+        _subprocess.run = real_run
+        _tempfile.mkdtemp = real_mkdtemp
+        formal.parse_formal_result = real_parse
+
+    # 核心断言：异常路径下 mkdtemp 建的目录已被 ExitStack 清理掉
+    assert created, "测试前置失败：mkdtemp 根本没被调用"
+    leftover = [d for d in created if os.path.isdir(d)]
+    assert not leftover, (
+        f"run_formal 中途抛异常后，反例临时目录未被清理（泄漏）：{leftover}. "
+        f"ExitStack 应保证任何出口都 rmtree。")
+
+
 _YOSYS_CEX_VCD = """$comment
     Generated from SAT problem in module \\bad (declared at bad.sv:1.1-9.10)
 $end
@@ -2910,6 +2978,7 @@ def main() -> int:
     test_lint_constraints_handles_continuations_and_comments()
     test_run_formal_counterexample_pinpoints_violating_cycle()
     test_run_formal_counterexample_multi_signal_design()
+    test_run_formal_temp_dir_cleaned_up_on_exception()
     test_counterexample_vcd_parser_without_yosys()
     test_parse_quartus_qor_resources_and_failure_surface()
     test_parse_openlane_qor_gates_on_failure_not_on_parseability()
