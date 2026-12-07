@@ -30,6 +30,25 @@ from .tb_emitter import tool_emit_testbench
 from .tb_linter import tool_lint_tb
 from .visual_renderer import tool_render_visual_report
 
+# ---------------------------------------------------------------------------
+# 关于本文件的自审计检查拆分状态（避免后来者重走弯路）：
+#
+# 24 个检查（A1–A24）中，A1–A9 已抽成模块级独立函数（_check_a1.._check_a9），
+# 各自只接 `root` 参数、返回 check dict，由 tool_audit_harness 的注册表调用。
+#
+# A10–A24 仍**内联在 tool_audit_harness 里**，是**刻意的**，原因：
+#   * 它们的 `checks.append({...})` 是**多行**结构（嵌套 if/for、多行 f-string），
+#     搬成函数需要把 `checks.append(X)` 语义改写成 `return X`。
+#   * 这种改写用 sed/正则/行号切片都不可靠（实测连续 4 次缩进错误 / F821，
+#     见 changelog 326/327），必须手工逐个改，投入产出比低。
+#   * 它们功能正确、测试通过、CI 全绿 —— 不拆只是 tool_audit_harness 长一点，
+#     不是 bug。
+#
+# 若将来要继续拆 A10–A24：**不要用行号切片**（多行 append 会切到块中间），
+# 改用 `ast` 模块按节点定位，或手工逐个编辑（把 append 改成 return）。先看
+# changelog 326/327 记录的失败根因再动手。
+# ---------------------------------------------------------------------------
+
 # A5/A6 共用的合成 sim.sh 日志（真实格式：`== sim: <name> (top=<top>) ==`）。
 # 提为模块级常量，两个检查都引用 —— 历史缺陷：正则要求套件名后紧跟 `==`，
 # 而真实日志是带 `(top=...)` 的格式，导致所有套件被误判 missing，反静默通过
