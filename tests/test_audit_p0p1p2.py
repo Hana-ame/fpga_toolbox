@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import io
-import re
 import subprocess
 import sys
 import tempfile
@@ -209,12 +208,25 @@ def test_p06_subpackage_direct_run_entry_points() -> None:
 # P1-7：cocotb TESTS 注入面
 # ---------------------------------------------------------------------------
 def test_p07_cocotb_suite_injection_whitelist() -> None:
-    # 白名单正则与实现保持一致
-    from fpga_toolbox.eda.sim_runner import tool_run_sim  # noqa: F401  (导入即可)
-    for bad in ("$(shell echo PWNED)", "a;rm -rf /", "x`id`", "a b", "${HOME}"):
-        assert re.fullmatch(r"[A-Za-z0-9_.,-]+", bad) is None, f"{bad} 应被拒"
-    for good in ("normal_suite", "test_dut", "my-suite", "suite.v2"):
-        assert re.fullmatch(r"[A-Za-z0-9_.,-]+", good) is not None
+    # 端到端：恶意 suite 传给 run_sim(cocotb) 必须返回 E017 结构化错误。
+    # 该校验在 env 探测**之前**，故 zero-EDA / 无 cocotb 环境同样可触发
+    # （CI 的 check_diag_coverage 要求每个诊断码都有测试触达，否则报死代码）。
+    from fpga_toolbox.registry import call_tool
+
+    d = Path(tempfile.mkdtemp())
+    mk = d / "Makefile"
+    mk.write_text("all:\n\t@echo hi\n", encoding="utf-8")
+    for bad in ("$(shell echo PWNED)", "a;rm -rf /", "x`id`", "a b"):
+        r = call_tool("run_sim", {"sim_script": str(mk), "backend": "cocotb",
+                                  "suite": bad})
+        assert r["ok"] is False, (bad, r)
+        codes = {diag.get("code") for diag in (r.get("diagnostics") or [])}
+        assert "E017" in codes, f"{bad!r} 应触发 E017，得到 codes={codes}"
+    # 合法 suite 不触发 E017（会继续走到 env/运行阶段，但不报 E017）
+    r_ok = call_tool("run_sim", {"sim_script": str(mk), "backend": "cocotb",
+                                 "suite": "normal_suite"})
+    codes_ok = {diag.get("code") for diag in (r_ok.get("diagnostics") or [])}
+    assert "E017" not in codes_ok, codes_ok
     print("  P1-7 ok")
 
 

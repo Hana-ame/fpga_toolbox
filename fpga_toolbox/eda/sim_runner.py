@@ -373,6 +373,26 @@ def tool_run_sim(
                   "backend": backend},
         )
 
+    # **suite 白名单（E017）必须在 env 探测之前**：这是纯字符串校验，不依赖任何
+    # 外部工具。若放在 cocotb 分支深处（env 探测之后），zero-EDA / 无 cocotb 的
+    # 环境（CI 的 zero-EDA job）会先因缺 make/cocotb 报 E020 而返回，**永远到不了
+    # E017** —— 诊断码成了死代码（CI 的 check_diag_coverage 抓到 E017 从未被测试
+    # 触发）。注入面本身（TESTS=<suite> 的 $(shell ...)）无论装不装 EDA 都必须挡，
+    # 故尽早校验。
+    if backend == "cocotb" and suite and suite not in ("all", "") \
+            and not re.fullmatch(r"[A-Za-z0-9_.,-]+", suite):
+        return err_result(
+            "run_sim",
+            f"Invalid suite name for the cocotb backend: {suite!r}. "
+            "suite is passed to GNU make as a TESTS=<suite> variable "
+            "assignment, where '$(shell ...)' would execute arbitrary "
+            "commands; only [A-Za-z0-9_.,-] are allowed.",
+            diagnostics=[{"severity": "ERROR", "code": "E017",
+                          "path": "suite",
+                          "message": "suite contains characters not "
+                                     "allowed for a make variable value"}],
+        )
+
     # 契约路径（emit_testbench --spec-path）产出的是 **Makefile**，不是可执行
     env_info = probe_eda_env()
 
@@ -473,25 +493,12 @@ def tool_run_sim(
             _mk_args.extend(["-f", script_p.name])
         _mk_args.append("SIM=verilator")
         if suite and suite not in ("all", ""):
-            # cocotb 用 TESTS / MODULE 选择用例，不是位置参数。
-            # **GNU Make 变量注入面**：TESTS=<suite> 是命令行递归变量赋值，
-            # make 在展开时会把值里的 `$(shell ...)` 当 shell 执行（实测
-            # TESTS='$(shell echo PWNED)' 真的跑了 echo）。suite 来自调用方
-            # / 可能来自 LLM 生成的 TB，必须白名单校验 —— 只放行套件名该有的
-            # 字符（字母/数字/下划线/点/逗号/连字符），任何 `$`、括号、分号、
-            # 反引号、空白等一律拒绝（返回结构化错误，不拼进命令）。
-            if not re.fullmatch(r"[A-Za-z0-9_.,-]+", suite):
-                return err_result(
-                    "run_sim",
-                    f"Invalid suite name for the cocotb backend: {suite!r}. "
-                    "suite is passed to GNU make as a TESTS=<suite> variable "
-                    "assignment, where '$(shell ...)' would execute arbitrary "
-                    "commands; only [A-Za-z0-9_.,-] are allowed.",
-                    diagnostics=[{"severity": "ERROR", "code": "E017",
-                                  "path": "suite",
-                                  "message": "suite contains characters not "
-                                             "allowed for a make variable value"}],
-                )
+            # cocotb 用 TESTS / MODULE 选择用例，不是位置参数。suite 的白名单
+            # 校验已在上面（env 探测之前）完成 —— 这里 suite 必已合法，直接拼。
+            # **GNU Make 变量注入面**：TESTS=<suite> 是命令行递归变量赋值，值里的
+            # `$(shell ...)` 会在 make 展开时执行任意命令（实测
+            # TESTS='$(shell echo PWNED)' 真的跑了 echo），故只放行
+            # [A-Za-z0-9_.,-]（校验见上方 E017 分支）。
             _mk_args.append(f"TESTS={suite}")
         cmd.extend(_mk_args)
     elif backend == "iverilog":
