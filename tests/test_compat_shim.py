@@ -19,6 +19,12 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
+
+# CI 用 `python tests/test_compat_shim.py` 从任意 cwd 跑，fpga_toolbox 不在
+# sys.path 上 -> ModuleNotFoundError（真实 CI 抓到）。其它测试文件都有这段
+# path bootstrap，把 repo root 插进去；本文件新增时漏了，补上。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def test_coverage_exempt_is_transparent_noop() -> None:
