@@ -41,6 +41,20 @@ from pathlib import Path
 from typing import List
 
 
+def _coverage_exempt(fn):
+    """标记「覆盖率不可达」的胶水函数（供 verify_invariants Layer 4 识别）。
+
+    no-op 装饰器：只在源码里留一个可被门禁 AST 识别的记号。Layer 4 的
+    ``_iter_functions_with_tool_requirements`` 看到 ``@_coverage_exempt`` 就把该
+    函数从覆盖率分母剔除（列入 skipped，保持可见而非静默放宽）。
+
+    为什么需要：shim 的 ``_cli`` / 本模块的 ``run_impl_main`` 只在「把 shim 当
+    脚本跑（子进程）」时执行，而 Layer 4 的 ``trace`` 只统计进程内执行，故它们
+    永远算未覆盖 —— 属**结构性不可达**，不是真缺口。
+    """
+    return fn
+
+
 def top_level_bindings(impl_module_file: Path) -> List[str]:
     """枚举实现模块顶层绑定的全部名字：def/class/常量 + import 进来的名字。
 
@@ -87,6 +101,7 @@ def install_alias(old_name: str, impl_name: str) -> None:
     sys.modules[old_name] = impl
 
 
+@_coverage_exempt
 def run_impl_main(impl_name: str) -> None:
     """执行实现模块自己的 ``__main__`` 块（给 shim 的 ``__main__`` 入口用）。
 

@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **339** · [Layer 4 覆盖率豁免 + shim 直接运行入口（架构重组收尾）](changelog/339-layer4-exemption-and-shim-entry.md)
 - **338** · [按职责域 + 流程阶段重组 fpga_toolbox（架构工程化）](changelog/338-domain-reorganization.md)
 - **337** · [run_formal 反例临时目录异常路径泄漏（P1-6）](changelog/337-formal-temp-dir-cleanup.md)
 - **336** · [拆出 harness_html_report：multi_port 减重 187 行 + 消除 _dir_of 重复定义](changelog/336-harness-html-report-extraction.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **330** · [语义改写突破：A10/A11/A12 成功拆出（累计 12/24）](changelog/330-semantic-rewrite-breakthrough.md)
 - **329** · [self_auditor A10+ 拆分停手：语义改写不可自动化](changelog/329-a10-plus-split-stopped.md)
 - **328** · [代码审查 P0/P1 集中修复：shell 反斜杠注入、slang 循环崩溃、MCP stdout 竞态与边界校验](changelog/328-code-review-p0-p1-fixes.md)
-- **327** · [A10-A12 拆分受阻：多行 append 块用行号切片太脆弱，已回退](changelog/327-a10-extraction-blocked.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->

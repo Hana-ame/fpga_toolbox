@@ -165,6 +165,26 @@ def _iter_functions_with_tool_requirements(tree: ast.AST):
         for child in ast.iter_child_nodes(node):
             parent[child] = node
 
+    def _coverage_exempt(fn: ast.AST) -> bool:
+        """该函数是否被标为「覆盖率不可达」（shim 的 CLI 胶水）。
+
+        域重组的兼容 shim（``fpga_toolbox/<模块>.py``）提供一个 ``_cli()`` 供
+        ``python fpga_toolbox/<模块>.py`` 直接运行；它末尾调 ``install_alias()``
+        把 ``sys.modules[旧名]`` 换成实现模块对象本身 —— 但这发生在 ``def _cli``
+        **之前**，于是 ``_cli`` 在别名后的模块里**根本没被绑定**（进程内
+        ``hasattr(shim, "_cli") is False``），只有把它当脚本跑（子进程）才可达。
+        Layer 4 的 ``trace`` 只统计进程内执行，故 ``_cli`` 永远算「未覆盖」——
+        这是**结构性不可达**，不是真缺口。
+
+        与 Layer 5 豁免 forwarding stub、Layer 4 已豁免 ``_requires_tool``（缺
+        EDA 时的函数）同一类：给这类胶水函数标 ``@_coverage_exempt``，从分母剔除，
+        并在门禁输出里列明，保持可见而非静默放宽。
+        """
+        for dec in getattr(fn, "decorator_list", []):
+            if isinstance(dec, ast.Name) and dec.id == "_coverage_exempt":
+                return True
+        return False
+
     def _tools_of(fn: ast.AST) -> tuple:
         for dec in getattr(fn, "decorator_list", []):
             if (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name)
@@ -190,7 +210,7 @@ def _iter_functions_with_tool_requirements(tree: ast.AST):
                     needs = inherited
                     break
             cur = parent.get(cur)
-        yield node, needs
+        yield node, needs, _coverage_exempt(node)
 
 
 def _check_layer4_function_coverage() -> Tuple[bool, str]:
@@ -242,7 +262,12 @@ def _check_layer4_function_coverage() -> Tuple[bool, str]:
         # 读取「需要外部工具才能覆盖」的标记：函数体第一行是
         # `@_requires_tool("slang")` 装饰器。工具不可用时这些函数从分母剔除，
         # 否则零 EDA 环境（README 声明支持的口径）永久无法通过本层。
-        for node, needs in _iter_functions_with_tool_requirements(tree):
+        for node, needs, cov_exempt in _iter_functions_with_tool_requirements(tree):
+            if cov_exempt:
+                # shim 的 _cli 胶水：进程内不可达（见 _coverage_exempt docstring），
+                # 从分母剔除但列明，保持可见而非静默放宽。
+                skipped.append(f"{pf.name}:{node.name}(coverage-unreachable shim glue)")
+                continue
             if needs and not all(shutil.which(t) for t in needs):
                 skipped.append(f"{pf.name}:{node.name}(needs {','.join(needs)})")
                 continue

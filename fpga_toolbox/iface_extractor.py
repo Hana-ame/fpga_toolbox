@@ -21,7 +21,7 @@ from pathlib import Path as _Path  # noqa: E402
 if str(_Path(__file__).resolve().parents[1]) not in _sys.path:
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
 
-from fpga_toolbox._compat_shim import install_alias  # noqa: E402
+from fpga_toolbox._compat_shim import _coverage_exempt, install_alias  # noqa: E402
 from fpga_toolbox.rtl.iface_extractor import *  # noqa: F401,F403,E402
 from fpga_toolbox.rtl.iface_extractor import (
     _AHB_PATS,  # noqa: F401
@@ -81,6 +81,7 @@ install_alias("fpga_toolbox.iface_extractor", "fpga_toolbox.rtl.iface_extractor"
 
 
 
+@_coverage_exempt
 def _cli() -> int:
     """`python fpga_toolbox/iface_extractor.py ...`：委派给实现的 __main__（保留条件分支）。"""
     from fpga_toolbox._compat_shim import run_impl_main
