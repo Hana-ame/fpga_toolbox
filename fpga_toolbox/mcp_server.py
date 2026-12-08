@@ -321,9 +321,15 @@ class McpServer:
             try:
                 content = read_resource(uri)
             except KeyError:
+                # available 里同时列出静态 uri 与 template（后者要填参数才可 read，
+                # 标 [template] 后缀让调用方知道区别），方便 Agent 自纠。
+                _avail = [
+                    r.get("uri") or f"{r.get('uriTemplate')} [template: 填 {{query}} 等参数]"
+                    for r in list_resources()
+                ]
                 raise _RpcError(
                     INVALID_PARAMS, f"Unknown resource uri: {uri}",
-                    {"available": [r["uri"] for r in list_resources()]}) from None
+                    {"available": _avail}) from None
             return {"contents": [content]}
         if method == "prompts/list":
             return {"prompts": list_prompts()}

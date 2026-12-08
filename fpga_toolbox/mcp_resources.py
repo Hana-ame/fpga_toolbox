@@ -18,6 +18,7 @@ from typing import Any, Dict, List
 from .canonical_iface import CANONICAL_INTERFACES
 from .protocol_tb_emitter import SUPPORTED_MULTI_PROTOCOLS
 from .registry import TOOL_REGISTRY
+from .tool_catalog import DOMAINS, STAGES, tool_search_doc
 
 _ROOT = Path(__file__).resolve().parents[1]
 _FEATURES = _ROOT / "docs" / "FEATURES.md"
@@ -143,6 +144,51 @@ def tools_doc() -> str:
     return "\n".join(lines) + "\n"
 
 
+def tool_catalog_doc() -> str:
+    """按「职责域 × 流程阶段」组织的工具目录（可搜索）。
+
+    与 ``tools_doc()``（平铺全部工具）互补：这份按**你脑子里问问题的方式**分组
+    ——「我要看波形该用啥」「综合后看 QoR 该用啥」。每条含双标签（domain/stage）
+    和一句话「什么时候用它」，比英文 description 好定位。
+    """
+    from .tool_catalog import CATALOG, DOMAINS, STAGES, validate_catalog
+
+    drift = validate_catalog()
+    lines = [
+        "# fpga_toolbox 工具目录（按职责域 × 流程阶段）",
+        "",
+        f"共 {len(TOOL_REGISTRY)} 个工具。先按**你要做的事**定位 domain（和什么打交道）"
+        f"与 stage（流程哪一段），再看 `when` 找具体工具。",
+        "",
+    ]
+    if drift["missing"] or drift["extra"]:
+        # 目录与 registry 漂移是 bug：显式暴露而不是静默忽略（门禁也会抓）。
+        lines.append("> ⚠️ 目录与工具注册表不一致："
+                     f"未分类 {drift['missing']}；失效 {drift['extra']}。请修 tool_catalog.py。")
+        lines.append("")
+    # 按 domain -> stage 分组展示
+    for dom, dom_desc in DOMAINS.items():
+        entries = [e for e in CATALOG if e["domain"] == dom]
+        if not entries:
+            continue
+        lines.append(f"## 【{dom}】{dom_desc}")
+        lines.append("")
+        # 同域内按 stage 排，让「前处理 -> 生成 -> 执行 -> 后处理 -> 分析」顺序自然
+        stage_order = list(STAGES)
+        entries.sort(key=lambda e: (stage_order.index(e["stage"])
+                                    if e["stage"] in stage_order else 99, e["tool"]))
+        for e in entries:
+            lines.append(f"- **`{e['tool']}`** 〔{e['stage']}〕{e['when']}")
+        lines.append("")
+
+    lines.append("## 流程阶段图例")
+    lines.append("")
+    for st, st_desc in STAGES.items():
+        lines.append(f"- **{st}**：{st_desc}")
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
 def list_resources() -> List[Dict[str, Any]]:
     codes = diagnostic_codes()
     return [
@@ -165,6 +211,25 @@ def list_resources() -> List[Dict[str, Any]]:
             "description": f"当前注册的 {len(TOOL_REGISTRY)} 个工具及其参数",
             "mimeType": "text/markdown",
         },
+        {
+            "uri": "fpga-toolbox://tools/catalog",
+            "name": "工具目录（按职责域 × 流程阶段）",
+            "description": f"按你要做的事分组：{len(DOMAINS)} 个职责域 × "
+                           f"{len(STAGES)} 个流程阶段，含每个工具「什么时候用」",
+            "mimeType": "text/markdown",
+        },
+        {
+            # MCP resource template：Agent 用 resources/read 传 q/domain/stage 查询。
+            # 例：fpga-toolbox://tools/search?q=波形
+            #     fpga-toolbox://tools/search?domain=eda&stage=post
+            "uriTemplate": "fpga-toolbox://tools/search?q={query}&domain={domain}"
+                           "&stage={stage}",
+            "name": "按职责搜索工具",
+            "description": "给一个职责关键词（中英文：波形/综合/qor/cdc/测试台/覆盖率/..."
+                           "）或 domain/stage 过滤，返回该用哪些工具。q 可空（只按 "
+                           "domain/stage 看全貌）",
+            "mimeType": "text/markdown",
+        },
     ]
 
 
@@ -178,6 +243,16 @@ def read_resource(uri: str) -> Dict[str, Any]:
         return {"uri": uri, "mimeType": "text/markdown", "text": protocols_doc()}
     if uri == "fpga-toolbox://tools":
         return {"uri": uri, "mimeType": "text/markdown", "text": tools_doc()}
+    if uri == "fpga-toolbox://tools/catalog":
+        return {"uri": uri, "mimeType": "text/markdown", "text": tool_catalog_doc()}
+    if uri.startswith("fpga-toolbox://tools/search"):
+        # fpga-toolbox://tools/search?q=波形&domain=report&stage=analyze
+        from urllib.parse import parse_qs, urlsplit
+        q = (parse_qs(urlsplit(uri).query).get("q") or [""])[0]
+        dom = (parse_qs(urlsplit(uri).query).get("domain") or [None])[0]
+        stg = (parse_qs(urlsplit(uri).query).get("stage") or [None])[0]
+        return {"uri": uri, "mimeType": "text/markdown",
+                "text": tool_search_doc(q, domain=dom, stage=stg)}
     raise KeyError(uri)
 
 

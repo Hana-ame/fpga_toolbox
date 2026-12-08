@@ -307,8 +307,13 @@ def test_mcp_all_resources_and_prompts_render() -> None:
     )
 
     srv = McpServer()
-    # ---- 每个 resource 都能读且内容非空 ----
+    # ---- 每个静态 resource 都能读且内容非空 ----
+    # template（有 uriTemplate，无 uri）不能直接 read——要填 {query} 等参数，
+    # 单独在下面按职责搜索那块验证。
     for meta in list_resources():
+        if "uri" not in meta:
+            assert "uriTemplate" in meta, f"resource 既无 uri 也无 uriTemplate：{meta}"
+            continue
         r = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "resources/read",
                         "params": {"uri": meta["uri"]}})
         assert "result" in r, (meta["uri"], r)
@@ -417,10 +422,21 @@ def test_mcp_resources_and_prompts() -> None:
     rl = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
     res = rl["result"]["resources"]
     assert len(res) >= 3, res
-    uris = {r["uri"] for r in res}
+    uris = {r["uri"] for r in res if "uri" in r}
     assert "fpga-toolbox://diagnostics/codes" in uris, uris
-    for r in res:
+    # MCP 区分「静态 resource（有 uri，可直接 read）」和「resource template（有
+    # uriTemplate，要填参数才 read）」。工具按职责搜索是个 template：同一形状、
+    # 不同查询参数返回不同结果，不能当静态 uri 暴露。
+    templates = [r for r in res if "uriTemplate" in r]
+    statics = [r for r in res if "uri" in r]
+    assert statics and templates, (
+        f"应同时有静态 resource 和 template；statics={statics} templates={templates}")
+    for r in statics:
         assert set(r) >= {"uri", "name", "mimeType"}, r
+    for r in templates:
+        assert set(r) >= {"uriTemplate", "name", "mimeType"}, r
+        assert "{query}" in r["uriTemplate"], (
+            f"搜索 template 必须暴露 {{query}} 占位符，否则 Agent 不知道能按职责查：{r}")
 
     codes = srv.handle({"jsonrpc": "2.0", "id": 3, "method": "resources/read",
                         "params": {"uri": "fpga-toolbox://diagnostics/codes"}})
@@ -434,6 +450,31 @@ def test_mcp_resources_and_prompts() -> None:
                          "params": {"uri": "fpga-toolbox://protocols"}})
     ptext = protos["result"]["contents"][0]["text"]
     assert "axi4_stream" in ptext and "apb" in ptext, ptext[:300]
+
+    # 按职责搜索（template 填参后 read）：中文关键词「波形」要命中波形工具。
+    # 这是「按职责查到用什么 tool」的核心通路 —— Agent 问「我要看波形」就该搜到
+    # diagnose_waveform / trace_replay，而不是靠英文 description 猜。
+    srch = srv.handle({"jsonrpc": "2.0", "id": 45, "method": "resources/read",
+                       "params": {"uri": "fpga-toolbox://tools/search?q=波形"}})
+    stext = srch["result"]["contents"][0]["text"]
+    assert "diagnose_waveform" in stext and "trace_replay" in stext, stext[:400]
+    # 域过滤：eda 域应含 run_sim（仿真）但不含 rtl-only 的 lint_constraints
+    eda = srv.handle({"jsonrpc": "2.0", "id": 46, "method": "resources/read",
+                      "params": {"uri": "fpga-toolbox://tools/search?domain=eda"}})
+    etext = eda["result"]["contents"][0]["text"]
+    assert "run_sim" in etext, etext[:300]
+    # 无匹配要给引导（不是空表让调用方猜）
+    none = srv.handle({"jsonrpc": "2.0", "id": 47, "method": "resources/read",
+                       "params": {"uri": "fpga-toolbox://tools/search?q=zzz无此职责"}})
+    ntext = none["result"]["contents"][0]["text"]
+    assert "没有匹配" in ntext, ntext[:300]
+
+    # 工具目录（catalog）：按职责域 × 流程阶段分组，含双标签和「什么时候用」
+    cat = srv.handle({"jsonrpc": "2.0", "id": 48, "method": "resources/read",
+                      "params": {"uri": "fpga-toolbox://tools/catalog"}})
+    ctext = cat["result"]["contents"][0]["text"]
+    for dom in ("rtl", "verification", "eda", "report"):
+        assert f"【{dom}】" in ctext, f"catalog 缺职责域 {dom}：{ctext[:300]}"
 
     # 未知 uri：-32602 且列出可用 uri（方便 Agent 自纠）
     bad = srv.handle({"jsonrpc": "2.0", "id": 5, "method": "resources/read",
