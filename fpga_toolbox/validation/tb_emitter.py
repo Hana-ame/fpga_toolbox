@@ -13,8 +13,8 @@ if __package__ in (None, ""):
     import sys as _sys
     from pathlib import Path as _Path
 
-    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
-    __package__ = "fpga_toolbox"
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
+    __package__ = "fpga_toolbox.validation"
 
 from ..core.types import (
     OPTIONAL_AXIL_SIGNALS,
@@ -741,10 +741,12 @@ def tool_emit_testbench(
         "cocotb_testbench": str((od / f"test_{mod}_axil.py").resolve()),
     }
     dual_apb = _has_dual_apb_master(unit)
+    # 注意：apb_slave_model 的**文件名**在此登记进 artifacts（供下方同名冲突检测
+    # 覆盖），但**写盘**推迟到冲突检测全部通过之后 —— 否则校验失败时
+    # apb_slave_model.sv 已落盘，out_dir 被污染（残留文件）。
     if dual_apb:
         apb_model_path = str((od / f"{mod}_apb_slave_model.sv").resolve())
         artifacts["apb_slave_model"] = apb_model_path
-        Path(apb_model_path).write_text(_emit_apb_slave_model(unit), encoding="utf-8")
 
     # 冲突检测必须**在写任何产物之前**：RTL 文件名若与任一生成产物同名，复制
     # 进 out_dir 会覆盖刚生成的 wrapper/checker/bind —— 产物被销毁而返回 ok=True
@@ -759,7 +761,10 @@ def tool_emit_testbench(
         # eda_campaign 的 SSH/SCP 参数注入同类（changelog 21，那里用白名单）。
         # 实测：RTL 名含 $(...) 时 make 报 "No rule to make target 'd+chr(116)...'"
         # 并停止，行为不可预测。SV 源文件名实际只会是 [A-Za-z0-9_.-]。
-        if not re.match(r"^[A-Za-z0-9_.\-]+$", _rtl_name):
+        # 用 \Z 而非 $：Python 的 $ 在字符串末尾换行前也匹配，"dut.sv\n" 会被
+        # 放行 —— 换行写进 Makefile 的 VERILOG_SOURCES 破坏语法。\Z 严格匹配到
+        # 字符串真正末尾。
+        if not re.match(r"[A-Za-z0-9_.\-]+\Z", _rtl_name):
             return err_result(
                 "emit_testbench",
                 f"--rtl-file {_rtl_name!r}: filename contains characters that would "
@@ -787,6 +792,11 @@ def tool_emit_testbench(
     Path(artifacts["unit_isolation_wrapper"]).write_text(_wrap_src, encoding="utf-8")
     Path(artifacts["sva_protocol_checker"]).write_text(_emit_sva(unit), encoding="utf-8")
     Path(artifacts["in_situ_bind_file"]).write_text(_emit_bind(unit), encoding="utf-8")
+    # apb_slave_model 在冲突检测之后才落盘（登记在 artifacts 但上文不写），
+    # 保证校验失败时 out_dir 不残留此文件。
+    if dual_apb:
+        Path(artifacts["apb_slave_model"]).write_text(
+            _emit_apb_slave_model(unit), encoding="utf-8")
     Path(artifacts["cocotb_testbench"]).write_text(_emit_cocotb(unit), encoding="utf-8")
 
     # 契约路径只有 4 个源文件、没有运行入口。多协议路径（protocol_tb_emitter）

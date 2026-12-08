@@ -356,6 +356,55 @@ def preprocess(src: str, defines: Optional[List[str]] = None) -> str:
     # 不动点迭代覆盖链式引用（A->B->C->9），并设上界防止互相引用的宏死循环
     # （`define A B / `define B A）。上界取宏数量的两倍再加 8：合法的嵌套
     # 层数不会超过不同宏的个数。
+    # 宏值内部先做**裸引用**不动点展开（仅限于 defined 字典内部）。
+    #
+    # **关键区分**：宏值里可以引用另一个宏，而那个引用往往**不带反引号**：
+    #     `define LONGNAME 4
+    #     `define S LONGNAME+1        （值里引用 LONGNAME，无反引号）
+    # 这样 `S` 展开成 "LONGNAME+1" 后，若正文**只**替换带反引号的形式就停在
+    # `LONGNAME+1`，丢掉真正的值。旧实现对**整份源文件**做裸替换来补救链式宏，
+    # 但这有更严重的副作用：SystemVerilog 里宏名与 parameter/端口名**分属不同
+    # 命名空间**，`define DATA_W 32` 之后正文里的 `parameter int DATA_W = 16`
+    # 被裸替换改坏成 `parameter int 32 = 16`，同名端口直接消失（实测确认）。
+    #
+    # 正确做法：裸展开**只在 defined 字典的值之间**进行（那些值是我们自己解析
+    # 出来的宏体，替换它们不会碰到用户源码的标识符），正文则**只**替换带反引号
+    # 的 `` `NAME ``。既保住链式宏的完整展开，又绝不篡改参数/端口名。
+    # 同样设上界防止互相引用的宏死循环。
+    # **分层不动点**：外层重复直到整张 defined 表稳定，内层对**每个宏值**用
+    # **其它宏**的 pattern 做裸替换。注意方向：展开 defined["S"]="LONGNAME+1"
+    # 是用 LONGNAME 的 pattern 去匹配并换成它的值，而不是用 S 自己的 pattern
+    # 匹配自己的值（那永远匹配不到）。多轮迭代处理前向依赖（短名引用更长的名，
+    # 那个长名此刻的值可能还没展开）与 A->B->C 长链；轮数上界挡互引宏死循环。
+    _names_all = [n for n in sorted(defined, key=len, reverse=True) if defined[n]]
+    if _names_all:
+        _max_inner = max(1, len(_names_all) * 2 + 8)
+        for _pass in range(_max_inner):
+            _changed = False
+            for target in _names_all:
+                value = defined[target]
+                new_value = value
+                for src in _names_all:
+                    if src == target:
+                        continue
+                    sv = defined[src]
+                    new_value = re.sub(
+                        rf"(?<![\w$.`]){re.escape(src)}(?![\w$])",
+                        lambda _m, _v=sv: _v, new_value)
+                if new_value != value:
+                    defined[target] = new_value
+                    _changed = True
+            if not _changed:
+                break
+
+    # **正文只替换带反引号的 `` `NAME ``**（SV 的标准宏用法）。不再对正文做裸
+    # 替换 —— 那会误伤与宏同名的 parameter / 端口 / 信号名（见上）。
+    #
+    # 链式宏的正确处理：每个宏的**值**已经在上面那一步（defined 字典内部裸展开）
+    # 展开到不动点了，因此把 `` `S `` 换成 defined["S"] 时，得到的是**已经完整
+    # 展开**的 "LONGNAME+1" -> "4+1"，正文不会残留需要二次裸展开的中间形态。
+    # 带反引号替换同样迭代到不动点，覆盖 `` `A `` -> `` `B `` -> `` `C `` 的
+    # 全链引用（A->B->C 全带反引号的写法）。
     _names = [n for n in sorted(defined, key=len, reverse=True) if defined[n]]
     _max_pass = max(1, len(_names) * 2 + 8)
     for _pass in range(_max_pass):
@@ -363,8 +412,6 @@ def preprocess(src: str, defines: Optional[List[str]] = None) -> str:
         for name in _names:
             value = defined[name]
             text = re.sub(rf"`{re.escape(name)}(?![\w$])",
-                          lambda _m, _v=value: _v, text)
-            text = re.sub(rf"(?<![\w$.`]){re.escape(name)}(?![\w$])",
                           lambda _m, _v=value: _v, text)
         if text == _before:
             break

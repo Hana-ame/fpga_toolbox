@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any, Dict, List
+from urllib.parse import parse_qs, urlsplit
 
 from .canonical_iface import CANONICAL_INTERFACES
 from .protocol_tb_emitter import SUPPORTED_MULTI_PROTOCOLS
@@ -218,6 +219,19 @@ def list_resources() -> List[Dict[str, Any]]:
                            f"{len(STAGES)} 个流程阶段，含每个工具「什么时候用」",
             "mimeType": "text/markdown",
         },
+    ]
+
+
+def list_resource_templates() -> List[Dict[str, Any]]:
+    """MCP resource **模板**列表（键为 resourceTemplates）。
+
+    MCP 规范要求：`resources/list` 里每一项都必须有必填的 `uri`；带参数占位符的
+    **模板**必须通过 `resources/templates/list`（返回键 `resourceTemplates`）单独
+    返回，每项用 `uriTemplate`。旧实现把只有 `uriTemplate`、没有 `uri` 的项混进
+    `resources/list`，严格校验 schema 的客户端（官方 SDK / Claude Desktop）会在
+    `resources/list` 阶段直接校验失败。
+    """
+    return [
         {
             # MCP resource template：Agent 用 resources/read 传 q/domain/stage 查询。
             # 例：fpga-toolbox://tools/search?q=波形
@@ -245,12 +259,16 @@ def read_resource(uri: str) -> Dict[str, Any]:
         return {"uri": uri, "mimeType": "text/markdown", "text": tools_doc()}
     if uri == "fpga-toolbox://tools/catalog":
         return {"uri": uri, "mimeType": "text/markdown", "text": tool_catalog_doc()}
-    if uri.startswith("fpga-toolbox://tools/search"):
+    # 用 urlsplit 精确比对 scheme/netloc/path：旧实现 uri.startswith(...) 会让
+    # fpga-toolbox://tools/search_bogus 这类非法 URI 被静默接受（path 是
+    # search_bogus 而非 search），应返回 KeyError 由调用方转 -32602。
+    _parts = urlsplit(uri)
+    if (_parts.scheme == "fpga-toolbox" and _parts.netloc == "tools"
+            and _parts.path == "/search"):
         # fpga-toolbox://tools/search?q=波形&domain=report&stage=analyze
-        from urllib.parse import parse_qs, urlsplit
-        q = (parse_qs(urlsplit(uri).query).get("q") or [""])[0]
-        dom = (parse_qs(urlsplit(uri).query).get("domain") or [None])[0]
-        stg = (parse_qs(urlsplit(uri).query).get("stage") or [None])[0]
+        q = (parse_qs(_parts.query).get("q") or [""])[0]
+        dom = (parse_qs(_parts.query).get("domain") or [None])[0]
+        stg = (parse_qs(_parts.query).get("stage") or [None])[0]
         return {"uri": uri, "mimeType": "text/markdown",
                 "text": tool_search_doc(q, domain=dom, stage=stg)}
     raise KeyError(uri)

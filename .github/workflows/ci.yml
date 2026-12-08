@@ -178,6 +178,7 @@ jobs:
           python tests/test_tooling_coverage.py
           python tests/test_mcp_server.py
           python tests/test_compat_shim.py
+          python tests/test_audit_p0p1p2.py
 
       - name: Domain regression suites (bridge / waveform diag / eda tools)
         run: |
@@ -338,6 +339,7 @@ jobs:
           python tests/test_tooling_coverage.py
           python tests/test_mcp_server.py
           python tests/test_compat_shim.py
+          python tests/test_audit_p0p1p2.py
           python tests/test_bridge_coverage.py
           python tests/test_waveform_diag.py
           python tests/test_eda_tools.py

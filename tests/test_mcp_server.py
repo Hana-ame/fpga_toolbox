@@ -422,17 +422,20 @@ def test_mcp_resources_and_prompts() -> None:
     rl = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
     res = rl["result"]["resources"]
     assert len(res) >= 3, res
-    uris = {r["uri"] for r in res if "uri" in r}
-    assert "fpga-toolbox://diagnostics/codes" in uris, uris
-    # MCP 区分「静态 resource（有 uri，可直接 read）」和「resource template（有
-    # uriTemplate，要填参数才 read）」。工具按职责搜索是个 template：同一形状、
-    # 不同查询参数返回不同结果，不能当静态 uri 暴露。
-    templates = [r for r in res if "uriTemplate" in r]
-    statics = [r for r in res if "uri" in r]
-    assert statics and templates, (
-        f"应同时有静态 resource 和 template；statics={statics} templates={templates}")
+    # MCP 规范：resources/list 里每项都必须有必填 uri（可直接 read 的静态
+    # resource）；带参数占位符的 template 必须经 resources/templates/list 单独
+    # 返回（键 resourceTemplates）。旧实现把只有 uriTemplate、没有 uri 的项混进
+    # resources/list，严格校验的客户端在 list 阶段就校验失败（changelog 341 P1-5）。
+    statics = res
     for r in statics:
+        assert "uri" in r, f"resources/list 每项都必须有 uri：{r}"
         assert set(r) >= {"uri", "name", "mimeType"}, r
+    uris = {r["uri"] for r in statics}
+    assert "fpga-toolbox://diagnostics/codes" in uris, uris
+
+    tl = srv.handle({"jsonrpc": "2.0", "id": 21, "method": "resources/templates/list"})
+    templates = tl["result"]["resourceTemplates"]
+    assert templates, "应至少有一个 resource template（按职责搜索工具）"
     for r in templates:
         assert set(r) >= {"uriTemplate", "name", "mimeType"}, r
         assert "{query}" in r["uriTemplate"], (

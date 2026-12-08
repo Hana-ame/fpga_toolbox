@@ -44,6 +44,7 @@ from .core.types import err_result
 from .mcp_resources import (
     get_prompt,
     list_prompts,
+    list_resource_templates,
     list_resources,
     read_resource,
 )
@@ -127,9 +128,23 @@ class McpServer:
         self._cancel_lock = threading.Lock()
 
     # -- 取消 -----------------------------------------------------------
+    @staticmethod
+    def _valid_request_id(rid: Any) -> bool:
+        """requestId 是否合法（可作为取消表的 key）。
+
+        MCP 规范：requestId 是发起请求时的 id（string 或 number）。畸形客户端
+        可能发来 list / dict / bool —— 这些要么不可哈希（list/dict 会让
+        ``self._cancelled.get(rid)`` 抛 ``TypeError: unhashable type`` 直接杀死
+        stdio server），要么语义非法（bool）。这里统一判定，非法值一律视为
+        「无法关联的取消请求」静默忽略，绝不让一条坏消息终止整个服务。
+        """
+        if isinstance(rid, bool):        # bool 是 int 子类，需先排除
+            return False
+        return isinstance(rid, (str, int))
+
     def _begin_call(self, request_id: Any) -> Optional[threading.Event]:
-        """为一次 tools/call 登记取消标志。requestId 缺失时返回 None（不可取消）。"""
-        if request_id is None:
+        """为一次 tools/call 登记取消标志。requestId 缺失或非法时返回 None（不可取消）。"""
+        if not self._valid_request_id(request_id):
             return None
         ev = threading.Event()
         with self._cancel_lock:
@@ -142,13 +157,15 @@ class McpServer:
         **必须**在工具结束时调用，否则登记表会随会话无限增长（HTTP 长跑场景下
         是内存泄漏），且同名 requestId 复用时旧标志会立刻让新请求「已被取消」。
         """
-        if request_id is None:
+        if not self._valid_request_id(request_id):
             return
         with self._cancel_lock:
             self._cancelled.pop(request_id, None)
 
     def _cancel(self, request_id: Any) -> bool:
         """处理 `notifications/cancelled`。返回是否命中一个正在执行的请求。"""
+        if not self._valid_request_id(request_id):
+            return False
         with self._cancel_lock:
             ev = self._cancelled.get(request_id)
         if ev is None:
@@ -261,17 +278,24 @@ class McpServer:
 
         # 通知：不需要响应
         if not has_id:
-            if method == "notifications/initialized":
-                self.initialized = True
-            elif method == "notifications/cancelled":
-                # MCP 规范定义的取消通知：params.requestId 指向要取消的请求，
-                # 可带 params.reason（仅供日志）。本 server **不回应**它（通知
-                # 无 id），只设置对应请求的取消标志；被取消的 tools/call 最终
-                # 返回一个 isError 结果（而不是消失 —— 客户端仍在等那次响应）。
-                rid = params.get("requestId")
-                self._cancel(rid)
-            elif method == "exit":
-                self.should_exit = True
+            # 通知没有响应通道，**绝不能**抛异常 —— 否则 serve() 主循环收到
+            # 未捕获的 TypeError 会终止整个 stdio server（「一条坏消息杀死
+            # server」）。这里把整个通知处理包进兜底：畸形 params 触发的任何
+            # 异常都静默丢弃（通知本就无响应），不让它逃出 handle()。
+            try:
+                if method == "notifications/initialized":
+                    self.initialized = True
+                elif method == "notifications/cancelled":
+                    # MCP 规范定义的取消通知：params.requestId 指向要取消的请求，
+                    # 可带 params.reason（仅供日志）。本 server **不回应**它（通知
+                    # 无 id），只设置对应请求的取消标志；被取消的 tools/call 最终
+                    # 返回一个 isError 结果（而不是消失 —— 客户端仍在等那次响应）。
+                    rid = params.get("requestId")
+                    self._cancel(rid)
+                elif method == "exit":
+                    self.should_exit = True
+            except Exception:  # noqa: BLE001 - 通知无响应通道，静默兜底
+                pass
             return None
 
         try:
@@ -313,6 +337,10 @@ class McpServer:
             return {}
         if method == "resources/list":
             return {"resources": list_resources()}
+        if method == "resources/templates/list":
+            # MCP 规范：带参数占位符的 resource 模板必须经此方法返回（键为
+            # resourceTemplates），不得混进 resources/list（那里每项都要有 uri）。
+            return {"resourceTemplates": list_resource_templates()}
         if method == "resources/read":
             uri = params.get("uri")
             if not isinstance(uri, str) or not uri:
@@ -532,12 +560,32 @@ def serve(stdin: Optional[TextIO] = None, stdout: Optional[TextIO] = None) -> in
                                   "empty batch: a JSON-RPC batch must contain at "
                                   "least one request (JSON-RPC 2.0 §6)")
                 else:
-                    batch = [server.handle(m) for m in msg]
+                    def _safe_handle(one: Any) -> Optional[Dict[str, Any]]:
+                        try:
+                            return server.handle(one)
+                        except Exception as exc:  # noqa: BLE001 - 同主循环兜底
+                            return _error(
+                                one.get("id") if isinstance(one, dict) else None,
+                                INTERNAL_ERROR,
+                                f"internal error: {type(exc).__name__}: {exc}",
+                            )
+                    batch = [_safe_handle(m) for m in msg]
                     resp = [r for r in batch if r is not None]
                     if not resp:
                         resp = None
             else:
-                resp = server.handle(msg)
+                # 纵深防御：handle() 内部已对 dispatch / 通知分支兜底，但为了
+                # 兑现「一条坏消息不能杀死 server」的不变式，主循环这里再兜一层 ——
+                # 任何逃出 handle() 的未预期异常都转成 -32603 响应（有 id 时）或
+                # 静默丢弃（通知/畸形帧），进程继续服务后续消息。
+                try:
+                    resp = server.handle(msg)
+                except Exception as exc:  # noqa: BLE001
+                    resp = _error(
+                        msg.get("id") if isinstance(msg, dict) else None,
+                        INTERNAL_ERROR,
+                        f"internal error: {type(exc).__name__}: {exc}",
+                    )
         if resp is not None:
             stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             stdout.flush()

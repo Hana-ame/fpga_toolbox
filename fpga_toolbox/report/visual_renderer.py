@@ -16,8 +16,8 @@ if __package__ in (None, ""):
     import sys as _sys
     from pathlib import Path as _Path
 
-    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
-    __package__ = "fpga_toolbox"
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
+    __package__ = "fpga_toolbox.report"
 
 from ..core.types import err_result, ok_result
 
@@ -666,6 +666,6 @@ def tool_render_visual_report(
 if __name__ == "__main__":
     import sys
 
-    from .cli import run_single_tool
+    from ..cli import run_single_tool
 
     sys.exit(run_single_tool("render_visual_report"))

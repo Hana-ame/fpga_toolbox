@@ -725,12 +725,40 @@ def call_tool(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
             continue
         val = params[pname]
         num: Optional[float] = None
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if isinstance(val, int) and not isinstance(val, bool):
+            # 整数走**精确比较**，不转 float：合法 JSON 大整数（如 10**400）
+            # 转 float 会抛 OverflowError，逃出结构化 err_result 信封（实测
+            # 在 MCP 里变成 -32603 内部错误）。整数只在与边界比较时才需要
+            # 数值语义，且边界（schema 里的 minimum/maximum）是普通小数字，
+            # 整数直接比即可，无需经过 float。
+            try:
+                if lo is not None and val < lo:
+                    return err_result(
+                        tool_name,
+                        f"Invalid value {val!r} for parameter '{pname}' of tool '{tool_name}': "
+                        f"must be >= {lo}.",
+                    )
+                if hi is not None and val > hi:
+                    return err_result(
+                        tool_name,
+                        f"Invalid value {val!r} for parameter '{pname}' of tool '{tool_name}': "
+                        f"must be <= {hi}.",
+                    )
+            except OverflowError:
+                # 极端情况：边界本身是超大 float 导致 int<->float 比较溢出 ——
+                # 兜住并返回结构化错误（不逃出信封）。
+                return err_result(
+                    tool_name,
+                    f"Invalid value {val!r} for parameter '{pname}' of tool '{tool_name}': "
+                    f"value out of representable range for a bounded numeric parameter.",
+                )
+            continue
+        if isinstance(val, float):
             num = float(val)
         elif isinstance(val, str):
             try:
                 num = float(val.strip())
-            except ValueError:
+            except (ValueError, OverflowError):
                 num = None
         if num is None:
             continue

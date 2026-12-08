@@ -13,8 +13,8 @@ if __package__ in (None, ""):
     import sys as _sys
     from pathlib import Path as _Path
 
-    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
-    __package__ = "fpga_toolbox"
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
+    __package__ = "fpga_toolbox.eda"
 
 from ..core.types import err_result, ok_result
 from .eda_env import probe_eda_env
@@ -466,10 +466,34 @@ def tool_run_sim(
         # 关键：Makefile 里 `SIM ?= icarus` 之类的默认值会让「以为在跑
         # verilator、实际跑 icarus」，所以显式传 SIM=verilator 且允许调用方
         # 通过 sim_env 覆盖（见下方 run_env 里的 COCOTB_* 变量）。
-        cmd.extend(["make", "-C", str(script_p.parent), "SIM=verilator"])
+        # 自定义 Makefile 名：make 默认只认 Makefile/makefile/GNUmakefile，
+        # 传非默认名（如 cocotb.mk）必须显式 -f，否则被静默忽略、跑到默认目标。
+        _mk_args = ["make", "-C", str(script_p.parent)]
+        if script_p.name not in ("Makefile", "makefile", "GNUmakefile"):
+            _mk_args.extend(["-f", script_p.name])
+        _mk_args.append("SIM=verilator")
         if suite and suite not in ("all", ""):
-            # cocotb 用 TESTS / MODULE 选择用例，不是位置参数
-            cmd.append(f"TESTS={suite}")
+            # cocotb 用 TESTS / MODULE 选择用例，不是位置参数。
+            # **GNU Make 变量注入面**：TESTS=<suite> 是命令行递归变量赋值，
+            # make 在展开时会把值里的 `$(shell ...)` 当 shell 执行（实测
+            # TESTS='$(shell echo PWNED)' 真的跑了 echo）。suite 来自调用方
+            # / 可能来自 LLM 生成的 TB，必须白名单校验 —— 只放行套件名该有的
+            # 字符（字母/数字/下划线/点/逗号/连字符），任何 `$`、括号、分号、
+            # 反引号、空白等一律拒绝（返回结构化错误，不拼进命令）。
+            if not re.fullmatch(r"[A-Za-z0-9_.,-]+", suite):
+                return err_result(
+                    "run_sim",
+                    f"Invalid suite name for the cocotb backend: {suite!r}. "
+                    "suite is passed to GNU make as a TESTS=<suite> variable "
+                    "assignment, where '$(shell ...)' would execute arbitrary "
+                    "commands; only [A-Za-z0-9_.,-] are allowed.",
+                    diagnostics=[{"severity": "ERROR", "code": "E017",
+                                  "path": "suite",
+                                  "message": "suite contains characters not "
+                                             "allowed for a make variable value"}],
+                )
+            _mk_args.append(f"TESTS={suite}")
+        cmd.extend(_mk_args)
     elif backend == "iverilog":
         # iverilog 后端：调用方提供的是 shell 脚本（内部自己调 iverilog+vvp），
         # 与 verilator 后端一样用 bash 驱动；区别只在环境校验与不传 VERILATOR。

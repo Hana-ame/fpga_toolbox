@@ -19,7 +19,12 @@ _SCOPE_RE = re.compile(r"\$scope\s+(\S+)\s+(\S+)\s*\$end")
 _UPSCOPE_RE = re.compile(r"\$upscope")
 _ENDDEF_RE = re.compile(r"\$enddefinitions\s*\$end")
 _VALUE_CHANGE = re.compile(r"^([01xzXZ])([^\s]+)$")
-_VECTOR_CHANGE = re.compile(r"^([brh])([0-9a-fA-FxzXZ_]+)\s+(\S+)$")
+# IEEE 1364 的向量值变化行 `b<bits> <id>` / `r<real> <id>` / `h<hex> <id>`：
+#   - 类型字母**大小写均合法**（同仓 trace_replay/cex 均兼容 [bB]），补 B/R/H；
+#   - `r`（实数）值含小数点、正负号、指数（3.14 / -0.5 / 1.5e+3 / 2.5E-3），
+#     旧字符类 [0-9a-fA-FxzXZ_] 不含 . + -，实数被静默跳过（X/值统计假阴性）。
+#     e/E 已被 [a-fA-F] 覆盖，这里补 . + -（- 放末尾避免被当区间）。
+_VECTOR_CHANGE = re.compile(r"^([brhBRH])([0-9a-fA-FxzXZ_.+-]+)\s+(\S+)$")
 _TIME_RE = re.compile(r"^#(\d+)")
 
 

@@ -1191,6 +1191,7 @@ python3 -m fpga_toolbox audit_harness
 | 码 | 工具 | 含义 |
 |---|---|---|
 | `E020` | `run_sim` | Verilator 版本 < 5.040 |
+| `E017` | `run_sim` | cocotb 后端 `suite` 含非法字符。`suite` 被拼成 GNU make 的 `TESTS=<suite>` 递归变量赋值，值里的 `$(shell ...)` 会在 make 展开时执行任意命令（实测 `TESTS='$(shell echo PWNED)'` 真的跑了 `echo`），故只放行 `[A-Za-z0-9_.,-]` |
 | `E021` | `run_sim` | 要求 slang 但缺失 |
 | `E022` | `run_sim` | 仿真退出码非 0 |
 | `E023` | `run_sim` | 套件静默跳过 |

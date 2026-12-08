@@ -1049,6 +1049,11 @@ def compare_replay_observed(
     checked = 0
     skipped_x = 0
     per_sig_offsets: Dict[str, int] = {}
+    # 汇总「期望输出存在但一个有效采样都没核对到」。必须在 for sig 循环**之前**
+    # 初始化：旧实现写在循环体内，(a) 录制 JSON 无任何 output 信号时循环一次都不
+    # 进入，循环外读取抛 UnboundLocalError；(b) 有多个 output 信号时前一个信号置的
+    # True 会被后一个信号循环开头的 `= False` 重置覆盖，丢失汇总告警。
+    zero_checked = False
     for sig, info in sorted(sigs.items()):
         if (info or {}).get("dir") != "output":
             continue
@@ -1068,7 +1073,6 @@ def compare_replay_observed(
         # 不匹配（实测 expected=['00000001']、actual=['11111111']：off=0 检出 1
         # mismatch，off=1 因越界得到 0 mismatch，旧逻辑选了 off=1 返回 ok=True）。
         exp_nonempty = bool([v for v in exp_vals if not _is_undef(v)])
-        zero_checked = False
         for off in (0, 1):
             mm_list: List[Dict[str, Any]] = []
             n_checked = 0

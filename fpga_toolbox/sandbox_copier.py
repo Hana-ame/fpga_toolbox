@@ -199,18 +199,39 @@ def tool_copy_sandbox(
             continue
         seen.add(key)
         _dst = dst_root / rel_path
-        # **P0 目标侧符号链接逃逸（审查 331）**：阶段 1 原本只校验**源侧**
-        # real_src 符号链接逃逸，clean=False 时（不清空沙箱）未校验**目标侧**
-        # dst 是否已是符号链接。实测预置 sandbox/a.sv -> ../outside.txt 后调用
-        # copy_sandbox(clean=False)，shutil.copy2 跟随链接覆盖了沙箱外的
-        # outside.txt 且返回 ok=True（沙箱逃逸写）。这里确认 dst 本身不是符号
-        # 链接（父目录位于 dst_root 内由下方统一处理）。
+        # **P0 目标侧符号链接逃逸（审查 331 + 后续审计）**：阶段 1 原本只校验**源侧**
+        # real_src 符号链接逃逸。clean=False 时（不清空沙箱）若沙箱内有符号链接，
+        # copy2 / write_text 会跟随它覆盖沙箱外的文件。这里做三层防护：
+        #   (a) `_dst` 自身是符号链接 -> 拒绝；
+        #   (b) `_dst` 的任一祖先目录是符号链接 -> 拒绝（实测 sb/sub -> ../outside 时
+        #       `_dst = sb/sub/a.sv` 本身不是符号链接，但 copy2 会经链接写到沙箱外）；
+        #   (c) resolve 后仍必须落在 dst_root 内（兜底，覆盖 (a)/(b) 未枚举到的形态）。
         if _dst.is_symlink():
             return err_result(
                 "copy_sandbox",
                 f"Refusing to stage '{rel}': destination '{_dst}' is a symlink "
                 f"that may escape the sandbox root '{dst_root}' (clean=False does "
                 f"not clear it first).",
+            )
+        for _anc in _dst.parents:
+            if _anc == dst_root:
+                break
+            if _anc.is_symlink():
+                return err_result(
+                    "copy_sandbox",
+                    f"Refusing to stage '{rel}': an ancestor directory '{_anc}' of the "
+                    f"destination '{_dst}' is a symlink that may escape the sandbox "
+                    f"root '{dst_root}' (clean=False does not clear it first).",
+                )
+        try:
+            real_dst = _dst.resolve()
+        except OSError:
+            return err_result("copy_sandbox", f"Cannot resolve destination for '{rel}': {_dst}")
+        if not _is_within(real_dst, dst_root.resolve()):
+            return err_result(
+                "copy_sandbox",
+                f"Refusing to stage '{rel}': destination '{_dst}' resolves to "
+                f"'{real_dst}' which is outside the sandbox root '{dst_root}'.",
             )
         plan.append((key, src, _dst))
 
@@ -220,7 +241,18 @@ def tool_copy_sandbox(
     if needs_clean:
         _clear_dir(dst_root)
     dst_root.mkdir(parents=True, exist_ok=True)
-    (dst_root / MARKER_NAME).write_text(
+    # marker 符号链接逃逸：clean=False 时沙箱内残留的 (dst_root/MARKER_NAME) 可能
+    # 是指向沙箱外的符号链接，write_text 会经它覆盖外部文件。与目标侧防护一致，
+    # 这里拒绝 marker 自身是符号链接的沙箱。
+    _marker = dst_root / MARKER_NAME
+    if _marker.is_symlink():
+        return err_result(
+            "copy_sandbox",
+            f"Refusing to write the {MARKER_NAME} marker: '{_marker}' is a symlink "
+            f"that may escape the sandbox root '{dst_root}' (clean=False does not "
+            f"clear it first).",
+        )
+    _marker.write_text(
         "Created by fpga_toolbox.copy_sandbox. Safe to clean.\n", encoding="utf-8"
     )
 

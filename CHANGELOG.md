@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **341** · [审计 P0/P1/P2 十缺陷实测复现与修复](changelog/341-audit-p0p1p2-fixes.md)
 - **340** · [按职责搜索工具（工具目录 + MCP resource template）](changelog/340-tool-catalog-search.md)
 - **339** · [Layer 4 覆盖率豁免 + shim 直接运行入口（架构重组收尾）](changelog/339-layer4-exemption-and-shim-entry.md)
 - **338** · [按职责域 + 流程阶段重组 fpga_toolbox（架构工程化）](changelog/338-domain-reorganization.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **332** · [harness_compare 合法十六进制不再误判为含 X/Z（P1）](changelog/332-hex-xz-misdetection.md)
 - **331** · [sandbox clean=False 拒绝目标侧符号链接逃逸（P0）](changelog/331-sandbox-dst-symlink-escape.md)
 - **330** · [语义改写突破：A10/A11/A12 成功拆出（累计 12/24）](changelog/330-semantic-rewrite-breakthrough.md)
-- **329** · [self_auditor A10+ 拆分停手：语义改写不可自动化](changelog/329-a10-plus-split-stopped.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
