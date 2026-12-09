@@ -2596,12 +2596,8 @@ def test_pure_helpers_no_longer_marked_as_requiring_tools() -> None:
 
 
 def test_check_requires_tool_script_flags_unjustified_markers() -> None:
-    """`scripts/check_requires_tool.py` 必须能检出「纯函数被误标」。
-
-    这是防止 Layer 4 分母被稀释的机制本身要有测试 —— 否则它自己也会腐化。
-    用一段合成源码喂它内部的 AST 分析逻辑（不需要跑整个仓库）。
-    """
-    print("coverage: check_requires_tool detects unjustified markers")
+    """`scripts/check_requires_tool.py` 必须能检出纯函数误填清单、死条目以及回流的门禁符号。"""
+    print("coverage: check_requires_tool detects unjustified entries & gate-code coupling")
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
@@ -2609,58 +2605,49 @@ def test_check_requires_tool_script_flags_unjustified_markers() -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    # 1) 纯函数（无任何外部调用）被标 -> 应判为无依据
+    # 1) 纯函数（无任何外部调用） -> 应判为无依据
     pure_src = (
-        "@_requires_tool('yosys')\n"
         "def pure_helper(text: str) -> dict:\n"
         "    \"\"\"Parse RTLIL text.\"\"\"\n"
         "    return {'a': 1}\n")
-    tree = ast.parse(pure_src)
-    items = mod._collect_decorated(tree, pure_src)
-    assert len(items) == 1, items
-    body = mod._segment(pure_src.splitlines(), items[0]["node"])
-    assert "subprocess" not in body and "shutil.which" not in body, body
+    node1 = mod._find_function(ast.parse(pure_src), "pure_helper")
+    ok1, _, _ = mod._check_function_evidence(
+        node1, pure_src.splitlines(), ("yosys",), {"pure_helper"}, "pure_helper")
+    assert not ok1, "pure function with no external call must be flagged as unjustified"
 
     # 2) 真的调用 subprocess 的函数 -> 有依据
     real_src = (
-        "@_requires_tool('yosys')\n"
         "def runs_tool(path: str):\n"
         "    import subprocess\n"
         "    return subprocess.run(['yosys', '-p', 'help'], check=False)\n")
-    tree2 = ast.parse(real_src)
-    items2 = mod._collect_decorated(tree2, real_src)
-    assert len(items2) == 1, items2
-    body2 = mod._segment(real_src.splitlines(), items2[0]["node"])
-    assert "subprocess." in body2, (
-        f"a function that really runs a subprocess must be recognised as "
-        f"justified; got body={body2!r}")
+    node2 = mod._find_function(ast.parse(real_src), "runs_tool")
+    ok2, ev2, _ = mod._check_function_evidence(
+        node2, real_src.splitlines(), ("yosys",), {"runs_tool"}, "runs_tool")
+    assert ok2 and ev2["direct_calls"], f"subprocess call must be justified: {ev2}"
 
-    # 3) 传递依赖：调用另一个带标记的函数也算有依据
+    # 3) 传递依赖：调用另一个清单函数也算有依据
     chain_src = (
-        "@_requires_tool('slang')\n"
         "def _run_tool(x):\n"
         "    return x\n"
         "\n"
-        "@_requires_tool('slang')\n"
         "def wrapper(y):\n"
         "    return _run_tool(y)\n")
-    tree3 = ast.parse(chain_src)
-    items3 = mod._collect_decorated(tree3, chain_src)
-    names = {i["name"] for i in items3}
-    assert names == {"_run_tool", "wrapper"}, names
-    wrapper = next(i for i in items3 if i["name"] == "wrapper")
-    calls = mod._called_names(wrapper["node"])
-    assert "_run_tool" in calls, (
-        f"a wrapper that delegates to another marked function is justified via "
-        f"transitive dependency; calls={calls}")
+    node3 = mod._find_function(ast.parse(chain_src), "wrapper")
+    ok3, ev3, _ = mod._check_function_evidence(
+        node3, chain_src.splitlines(), ("slang",), {"_run_tool", "wrapper"}, "wrapper")
+    assert ok3 and "_run_tool" in ev3["calls_marked_functions"], (
+        f"transitive call to gated function must be justified: {ev3}")
 
-    # 4) 真实仓库当前状态：全部标记都有依据
+    # 4) 真实仓库当前状态：清单有效、无死条目、生产包零门禁符号
     result = mod.analyze()
-    assert result["total"] > 0, "the audit must find the real markers"
+    assert result["total"] > 0, "the audit must find the real gate_config entries"
     assert not result["unjustified"], (
-        f"unjustified @_requires_tool markers found (they shrink the Layer 4 "
-        f"coverage denominator): "
-        f"{[(f['file'], f['function']) for f in result['unjustified']]}")
+        f"unjustified gate_config entries: {result['unjustified']}")
+    assert not result["stale_entries"], (
+        f"stale gate_config entries: {result['stale_entries']}")
+    assert not result["forbidden_gate_symbols"], (
+        f"forbidden gate symbols found in fpga_toolbox/: {result['forbidden_gate_symbols']}")
+
 
 def test_quartus_table_format_and_key_normalization() -> None:
     """Quartus `.fit.summary` 的**默认表格排版**必须解析出资源（三个真实缺陷）。

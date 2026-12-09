@@ -150,57 +150,32 @@ def _check_layer3_static_hygiene() -> Tuple[bool, str]:
 
 
 
-def _iter_functions_with_tool_requirements(tree: ast.AST):
-    """遍历**全部**函数（含嵌套/类方法），产出 (node, 所需工具元组)。
+def _iter_functions_with_tool_requirements(tree: ast.AST, rel_path: str):
+    """遍历**全部**函数（含嵌套/类方法），按 scripts/gate_config.py 产出 (node, 所需工具元组, 是否豁免)。
 
-    实现要点：嵌套函数（如 slang 解析器里的 `_walk`）自身没有装饰器，但只有
-    外层被调用时才可能执行，因此继承最近一层带标记祖先的工具需求。
-
-    必须先建立 parent 映射再用 `ast.walk` 全量遍历 —— 早先手写递归只下探
-    FunctionDef/AsyncFunctionDef，会漏掉类方法等节点（实测分母从 172 掉到
-    143，把 29 个函数静默排除出覆盖率统计，等于放宽了门禁）。
+    实现要点：
+    1. 门禁元数据统一存放在 ``scripts/gate_config.py``，业务源码 ``fpga_toolbox/``
+       不再携带任何 ``@_requires_tool`` / ``@_coverage_exempt`` 装饰器（单向解耦）。
+    2. 嵌套函数（如 slang 解析器里的 ``_walk``）继承最近一层在清单中的祖先的工具需求。
     """
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from gate_config import COVERAGE_EXEMPT_FUNCTIONS, TOOL_GATED_FUNCTIONS
+
     parent: dict = {}
     for node in ast.walk(tree):
         for child in ast.iter_child_nodes(node):
             parent[child] = node
 
-    def _coverage_exempt(fn: ast.AST) -> bool:
-        """该函数是否被标为「覆盖率不可达」（shim 的 CLI 胶水）。
-
-        域重组的兼容 shim（``fpga_toolbox/<模块>.py``）提供一个 ``_cli()`` 供
-        ``python fpga_toolbox/<模块>.py`` 直接运行；它末尾调 ``install_alias()``
-        把 ``sys.modules[旧名]`` 换成实现模块对象本身 —— 但这发生在 ``def _cli``
-        **之前**，于是 ``_cli`` 在别名后的模块里**根本没被绑定**（进程内
-        ``hasattr(shim, "_cli") is False``），只有把它当脚本跑（子进程）才可达。
-        Layer 4 的 ``trace`` 只统计进程内执行，故 ``_cli`` 永远算「未覆盖」——
-        这是**结构性不可达**，不是真缺口。
-
-        与 Layer 5 豁免 forwarding stub、Layer 4 已豁免 ``_requires_tool``（缺
-        EDA 时的函数）同一类：给这类胶水函数标 ``@_coverage_exempt``，从分母剔除，
-        并在门禁输出里列明，保持可见而非静默放宽。
-        """
-        for dec in getattr(fn, "decorator_list", []):
-            if isinstance(dec, ast.Name) and dec.id == "_coverage_exempt":
-                return True
-        return False
-
     def _tools_of(fn: ast.AST) -> tuple:
-        for dec in getattr(fn, "decorator_list", []):
-            if (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name)
-                    and dec.func.id in ("_requires_tool", "requires_tool")):
-                return tuple(
-                    a.value for a in dec.args
-                    if isinstance(a, ast.Constant) and isinstance(a.value, str))
-        return ()
+        return TOOL_GATED_FUNCTIONS.get(f"{rel_path}:{fn.name}", ())
+
+    def _is_exempt(fn: ast.AST) -> bool:
+        return f"{rel_path}:{fn.name}" in COVERAGE_EXEMPT_FUNCTIONS
 
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if node.name.startswith("_requires_tool"):
-            continue
-        # 先看**自身**装饰器（`@_requires_tool("slang")` 直接标在被标记函数上），
-        # 再看最近一个带工具需求的祖先函数（嵌套的 `_walk` 继承外层的需求）。
         needs: tuple = _tools_of(node)
         cur = parent.get(node)
         while not needs and cur is not None:
@@ -210,7 +185,7 @@ def _iter_functions_with_tool_requirements(tree: ast.AST):
                     needs = inherited
                     break
             cur = parent.get(cur)
-        yield node, needs, _coverage_exempt(node)
+        yield node, needs, _is_exempt(node)
 
 
 def _check_layer4_function_coverage() -> Tuple[bool, str]:
@@ -262,7 +237,8 @@ def _check_layer4_function_coverage() -> Tuple[bool, str]:
         # 读取「需要外部工具才能覆盖」的标记：函数体第一行是
         # `@_requires_tool("slang")` 装饰器。工具不可用时这些函数从分母剔除，
         # 否则零 EDA 环境（README 声明支持的口径）永久无法通过本层。
-        for node, needs, cov_exempt in _iter_functions_with_tool_requirements(tree):
+        rel_path = pf.relative_to(ROOT).as_posix()
+        for node, needs, cov_exempt in _iter_functions_with_tool_requirements(tree, rel_path):
             if cov_exempt:
                 # shim 的 _cli 胶水：进程内不可达（见 _coverage_exempt docstring），
                 # 从分母剔除但列明，保持可见而非静默放宽。

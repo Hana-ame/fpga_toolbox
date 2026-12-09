@@ -32,7 +32,6 @@ from pathlib import Path
 from shlex import quote as shlex_quote
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..core.slang_backend import _requires_tool
 from ..core.types import err_result, ok_result
 from .parsers import yosys_frontend_error_hint
 from .yosys import _safe_yosys_top
@@ -679,7 +678,6 @@ def _resolve_cross_domain_source(
             return found
     return None
 
-@_requires_tool("yosys")
 def tool_detect_cdc(rtl_file: str, top: str = "") -> Dict[str, Any]:
     """检测跨时钟域（CDC）采样隐患：一个时钟域的寄存器被另一个域的寄存器采样。
 

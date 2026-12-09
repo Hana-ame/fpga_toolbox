@@ -18,7 +18,6 @@ Codifies production workflows and hard-won tool-boundary guards for ASIC/FPGA pa
 
 from __future__ import annotations
 
-from ..core.slang_backend import _requires_tool  # noqa: F401
 from .cdc import (  # noqa: F401
     _parse_rtlil_comb_drivers,
     _parse_rtlil_derived_clocks,

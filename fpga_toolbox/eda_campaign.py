@@ -34,7 +34,6 @@ from fpga_toolbox.eda.eda_campaign import (
     _parse_rtlil_dff_domains,  # noqa: F401
     _parse_timing_table,  # noqa: F401
     _read_text_arg,  # noqa: F401
-    _requires_tool,  # noqa: F401
     _resolve_cross_domain_source,  # noqa: F401
     _rtlil_bare,  # noqa: F401
     _safe_yosys_top,  # noqa: F401
