@@ -41,7 +41,6 @@ from pathlib import Path
 from typing import List
 
 
-
 def top_level_bindings(impl_module_file: Path) -> List[str]:
     """枚举实现模块顶层绑定的全部名字：def/class/常量 + import 进来的名字。
 
