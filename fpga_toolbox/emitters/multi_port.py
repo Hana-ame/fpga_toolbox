@@ -1057,8 +1057,42 @@ def render_harness(plan: HarnessPlan) -> Tuple[str, List[str]]:
     L.append("")
     if plan.param_overrides:
         L.append(f"  {mod} #(")
-        _pitems = [f"    .{k}({v})" for k, v in plan.param_overrides.items()]
-        L.append(",\n".join(_pitems))
+        for k, v in plan.param_overrides.items():
+            # **命令注入面（代码注入）**：参数名与值都直接拼进生成的 SV。
+            # 参数名必须纯 SV 标识符；值是 SV 表达式（允许数字/运算符/标识
+            # 符），但**禁用注释符 `//` `/*` 与指令符 `#`/引号** —— 值里出现
+            # 它们会截断或劫持生成代码（实测 value="8 /* , W=0 */ #parameter
+            # X=1 //" 把 override 值串成新的 parameter 声明，实测注入成功）。
+            # **命令注入面（代码注入）**：参数名与值都直接拼进生成的 SV。
+            # 参数名必须纯 SV 标识符；值是 SV 表达式（允许数字/运算符/标识
+            # 符/位选字面量/宏调用），但**拒绝一切会改变生成代码结构的字符**：
+            #   ;   语句分隔符 —— `.W(8); $display("PWNED")` 截断 override 开始
+            #       新语句（实测透传成功）
+            #   $   系统任务 —— `$display/$finish/$fatal` 等在常量表达式里
+            #       非法，合法参数值不需要
+            #   #   指令符 —— 可串接 `#parameter` 新声明
+            #   "   字符串引号 —— 字符串字面量在参数值里无合法用途
+            #   \n \r 换行 —— 截断行、伪装新声明
+            #   //  /*  */ 注释 —— 吞掉生成代码尾部（实测注入成功）
+            # 注意 `'`（位选字面量 8'hFF）与 `` ` ``（宏 `NAME）必须放行，
+            # 否则误伤合法值。denylist 与 allowlist 双保险见下方。
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", str(k)):
+                raise ValueError(
+                    f"Invalid parameter override name {k!r}: must be a "
+                    "SystemVerilog identifier.")
+            sv_v = str(v)
+            if re.search(r"[;$#\"\n\r]|//|/\*|\*/", sv_v):
+                raise ValueError(
+                    f"Invalid parameter override value {v!r}: contains "
+                    "statement/directive/comment characters that would "
+                    "corrupt the generated SystemVerilog.")
+            # allowlist 兜底：合法表达式字符（字母数字 _ $ ' ` 括号 逗号 点
+            # 加号 减号 乘除 移位 比较 位运算 等），遇到任何其它字符拒绝
+            if not re.fullmatch(r"[A-Za-z0-9_$`'\[\]{}().,+*/<>=!&|^~-]+", sv_v):
+                raise ValueError(
+                    f"Invalid parameter override value {v!r}: contains "
+                    "characters outside the allowed SystemVerilog expression set.")
+            L.append(f"    .{k}({sv_v})")
         L.append("  ) dut (")
     else:
         L.append(f"  {mod} dut (")
@@ -2179,7 +2213,15 @@ def tool_emit_harness(
             "port (modport syntax), which Icarus cannot parse "
             "(`syntax error` on the port declaration). Verilator supports it.")
         backend = "verilator"
-    src, gen_notes = render_harness(plan)
+    try:
+        src, gen_notes = render_harness(plan)
+    except ValueError as exc:
+        # param_overrides 的注入防护（render_harness 内拒绝非法参数名/值）
+        # 在生成阶段触发：转换为用户错误而非冒泡成 MCP 传输层异常。
+        return err_result(
+            "emit_harness",
+            f"Refusing to generate harness: {exc}",
+            data={"module_name": mname})
     notes.extend(gen_notes)
     dangling = verify_no_dangling(src, plan)
     if dangling:
