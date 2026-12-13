@@ -120,9 +120,19 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           if [ "${{ runner.os }}" = "Windows" ]; then
             url="https://github.com/MikePopoloski/slang/releases/download/v12.2/slang-windows-x86_64.zip"
-            curl -sSL -o slang.zip "$url"
-            unzip -q -o slang.zip -d slang-dist
-            find slang-dist -name "slang.exe" -exec cp {} "$RUNNER_TEMP/bin/" \; 2>/dev/null || true
+            curl -sSL -o "$RUNNER_TEMP/slang.zip" "$url"
+            # 用 Python zipfile 解压而非 unzip：GitHub-hosted Windows runner
+            # 上 unzip 曾缺失（实测 2026-12-13 运行 exit 127 "unzip: command
+            # not found"），导致 slang 静默没装上、双向断言误判该节点降级。
+            # Python 由 actions/setup-python 加进 PATH，是本流水线保证存在的
+            # 工具，用它解压零依赖。
+            python -c "
+import zipfile, glob, os, shutil
+z = zipfile.ZipFile(os.environ['RUNNER_TEMP'] + '/slang.zip')
+z.extractall(os.environ['RUNNER_TEMP'] + '/slang-dist')
+for exe in glob.glob(os.environ['RUNNER_TEMP'] + '/slang-dist/**/slang.exe', recursive=True):
+    shutil.copy(exe, os.environ['RUNNER_TEMP'] + '/bin/slang.exe')
+"
             echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           else
             url="https://github.com/MikePopoloski/slang/releases/download/v12.2/slang-linux-x86_64.tar.gz"
