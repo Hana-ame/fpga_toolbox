@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -89,6 +90,36 @@ def _to_int_or_none(val: Any) -> Optional[int]:
         return int(str(val), 0)
     except (ValueError, TypeError):
         return None
+
+
+def _finite_float(val: Any, path: str, diags: List[Diagnostic]) -> Optional[float]:
+    """安全地把契约数值字段转 float：非数值/非有限值报 E018 并返回 None。
+
+    **为什么必须有限性校验**：float() 会把 'nan' / 'inf' / '1e309' 都吃下来
+    （实测 build_and_validate_ir 对 freq_mhz='nan' 会产出 clock.freq_mhz=nan 的
+    IR），而 nan/inf 一旦进入 IR 会沿数据流向下游扩散：
+      * freq_mhz=nan -> tb_emitter 的 ``Clock(port, 1000.0/freq_mhz)`` 时基为
+        nans -> cocotb 拿不到确定周期，仿真无法就绪；
+      * freq_mhz=inf -> 周期 0.0ns -> 时钟不翻转；
+      * min_rtl_coverage=nan -> 任何 ``score < nan`` 恒 False，即使用 12% 的
+        真实覆盖率也通过门禁（数值门禁被 NaN 静默失效）。
+    这些值来自用户/AI 手写的契约 YAML，必须在入口拒绝。
+    """
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        diags.append(Diagnostic(
+            "ERROR", "E018", path,
+            f"Invalid numeric value {val!r}: must be a finite number (got a "
+            "non-numeric value)."))
+        return None
+    if not math.isfinite(num):
+        diags.append(Diagnostic(
+            "ERROR", "E018", path,
+            f"Invalid numeric value {val!r}: must be a finite number (got "
+            f"{num!r}; NaN/Infinity silently defeats numeric comparisons)."))
+        return None
+    return num
 
 
 def _parse_bits(bits_raw: Any) -> Optional[Tuple[int, int]]:
@@ -401,12 +432,19 @@ def build_and_validate_ir(
             observe_only=bool(p.get("observe_only", p_dir == "output")),
         ))
 
+    # **P1 契约数值有限性（审计）**：freq_mhz 会被写进 cocotb TB 的
+    # `Clock(port, 1000.0/freq_mhz)` 时基，nan/inf 会静默产出无法就绪的时钟
+    # （实测 freq_mhz='nan' 曾无损进入 IR）。在构造 BoundaryIR 之前拒绝。
+    _freq = _finite_float(clk_raw.get("freq_mhz", 100.0),
+                          "boundary.clock.freq_mhz", diags)
+    if _freq is None:
+        return None, diags
     boundary_ir = BoundaryIR(
         module_name=mod_name,
         instance_hierarchy=str(b_raw["instance_hierarchy"]) if b_raw.get("instance_hierarchy") else None,
         rtl_files=tuple(str(f) for f in b_raw.get("rtl_files", [])),
         parameters=dict(b_raw.get("parameters", {})),
-        clock=ClockSpecIR(str(clk_raw.get("port", "aclk")), float(clk_raw.get("freq_mhz", 100.0))),
+        clock=ClockSpecIR(str(clk_raw.get("port", "aclk")), _freq),
         reset=ResetSpecIR(str(rst_raw.get("port", "aresetn")), bool(rst_raw.get("active_low", True)), bool(rst_raw.get("sync", True))),
         axil=AxiLiteBoundaryIR(addr_w, data_w, role, pm),
         out_of_scope_ports=tuple(oos_list),
@@ -510,9 +548,19 @@ def build_and_validate_ir(
 
     st_raw = t_raw.get("stress_profile", {})
     qg_raw = raw.get("quality_gates", t_raw.get("quality_gates", {})) or {}
+    # **P1 契约数值有限性（审计）**：quality_gates 的阈值将来是数值门禁的
+    # 比较基准，NaN 会让 `score < nan` 恒 False —— 12% 的真实覆盖率照样
+    # 通过 90% 的门槛（数值门禁被静默失效）。两处用 _finite_float 收口，
+    # 非有限值报 E018 拒绝。
+    _min_rtl = _finite_float(qg_raw.get("min_rtl_coverage", 90.0),
+                             "quality_gates.min_rtl_coverage", diags)
+    _min_mut = _finite_float(qg_raw.get("min_mutation_score", 80.0),
+                             "quality_gates.min_mutation_score", diags)
+    if _min_rtl is None or _min_mut is None:
+        return None, diags
     qg_ir = QualityGatesIR(
-        min_rtl_coverage=float(qg_raw.get("min_rtl_coverage", 90.0)),
-        min_mutation_score=float(qg_raw.get("min_mutation_score", 80.0)),
+        min_rtl_coverage=_min_rtl,
+        min_mutation_score=_min_mut,
         require_lint_clean=bool(qg_raw.get("require_lint_clean", True)),
         require_suite_identity_check=bool(qg_raw.get("require_suite_identity_check", True)),
     )

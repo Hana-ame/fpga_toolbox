@@ -822,6 +822,7 @@ python3 -m fpga_toolbox validate_contract --spec-path /tmp/bad_spec.yaml
 | `E014` | 位域超宽 |
 | `E015` | 位域 `bits` 顺序写反（`hi<lo`）|
 | `E016` | `module_name` 不是合法 SV 标识符（会拼进产物文件名与 Makefile，故拒绝路径穿越/命令注入）|
+| `E018` | 契约数值字段不是有限数（`validate_contract`：`freq_mhz` / `min_rtl_coverage` / `min_mutation_score` 为 `'nan'`/`'inf'`/超范围值时拒绝——NaN 会静默让数值比较恒 False，污染 cocotb 时基或绕过覆盖率门禁）|
 
 `E015` 值得一提：`bits: "7:0"` 写成 `"0:7"` 时，旧实现报 `E014 越界`，
 误导用户去改宽度。现在专门报"顺序反了"。
@@ -831,6 +832,12 @@ python3 -m fpga_toolbox validate_contract --spec-path /tmp/bad_spec.yaml
 `MODULE`/`TOPLEVEL`。`../../EVIL` 会把产物写到 `out_dir` 之外，
 `m$(shell ...)` 会让用户执行 `make` 时执行任意命令 —— 两者实测可复现。
 现在按 SV 标识符 `[A-Za-z_][A-Za-z0-9_$]*` 收口（`$` 在 SV 里合法，不误伤）。
+
+`E018` 值得一提：`freq_mhz` / `min_rtl_coverage` / `min_mutation_score` 等契约
+数值字段原本直接 `float()`，`'nan'`/`'inf'`/`'1e309'` 会无损进入 IR：
+`freq_mhz=nan` 下沉到 cocotb `Clock()` 时基成 `nans`（仿真无法就绪）、
+`min_rtl_coverage=nan` 让 `score < nan` 恒 False（12% 真实覆盖率照样过 90%
+门槛，数值门禁被静默失效）。三处统一用 `_finite_float` 收口，非有限值报 E018。
 
 #### `emit_testbench` — 两条路径
 

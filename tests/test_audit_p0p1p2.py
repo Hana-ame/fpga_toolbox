@@ -278,6 +278,52 @@ def test_p10_waveform_scan_vector_regex() -> None:
     print("  P2-10 ok")
 
 
+# ---------------------------------------------------------------------------
+# P2-11（本轮新发现）：契约数值字段 NaN/Inf 污染 IR
+# ---------------------------------------------------------------------------
+def test_p11_contract_numeric_must_be_finite() -> None:
+    from fpga_toolbox.core.validator import build_and_validate_ir
+
+    base = {
+        "boundary": {"module_name": "my_apb_slave", "instance_hierarchy": "top.m",
+            "rtl_files": [], "parameters": {},
+            "clock": {"port": "PCLK", "freq_mhz": 100.0},
+            "reset": {"port": "PRESETn", "active_low": True, "sync": True},
+            "apb": {"addr_w": 8, "data_w": 32, "role": "slave",
+                "port_map": {"psel": "psel", "penable": "penable",
+                    "pwrite": "pwrite", "paddr": "paddr",
+                    "pwdata": "pwdata", "prdata": "prdata",
+                    "pready": "pready", "pslverr": "pslverr"}},
+            "registers": []},
+        "test_plan": {"protocol_rules": {"max_resp_cycles": 16},
+            "register_rules": [], "illegal_addr_rules": [],
+            "quality_gates": {"min_rtl_coverage": 90.0,
+                              "min_mutation_score": 80.0}},
+    }
+    import copy
+    # 正常契约不受影响
+    ir, diags = build_and_validate_ir(copy.deepcopy(base))
+    assert ir is not None, diags
+    assert ir.boundary.clock.freq_mhz == 100.0
+
+    # freq_mhz 非有限值 -> E018 拒绝（不再污染 cocotb 时基）
+    for bad in ("nan", "inf", "-inf", 1e309, "abc"):
+        raw = copy.deepcopy(base)
+        raw["boundary"]["clock"]["freq_mhz"] = bad
+        ir2, d2 = build_and_validate_ir(raw)
+        assert ir2 is None, f"freq_mhz={bad!r} 应被拒绝"
+        assert "E018" in [x.code for x in d2], (bad, [x.code for x in d2])
+
+    # quality_gates 阈值非有限值 -> E018 拒绝（不再让门禁恒通过）
+    for key in ("min_rtl_coverage", "min_mutation_score"):
+        raw = copy.deepcopy(base)
+        raw["test_plan"]["quality_gates"][key] = "nan"
+        ir3, d3 = build_and_validate_ir(raw)
+        assert ir3 is None, key
+        assert "E018" in [x.code for x in d3], (key, [x.code for x in d3])
+    print("  P2-11 ok")
+
+
 def main() -> int:
     test_p01_sandbox_parent_and_marker_symlink_escape_blocked()
     test_p02_mcp_malformed_cancel_does_not_kill_server()
@@ -289,6 +335,7 @@ def main() -> int:
     test_p08_registry_bigint_overflow_returns_structured_error()
     test_p09_tb_emitter_filename_and_write_order()
     test_p10_waveform_scan_vector_regex()
+    test_p11_contract_numeric_must_be_finite()
     print("\nALL AUDIT P0/P1/P2 REGRESSION TESTS PASSED")
     return 0
 
