@@ -150,12 +150,15 @@ def add_extra_clocks(tb_src: str, extra_clocks: List[Tuple[str, float]],
 
     decl_lines: List[str] = []
     # 额外时钟：logic <n> = 0;
+    # 正则用 \Z 而非 $：Python 的 $ 也匹配「末尾换行符之前」的位置，
+    # `clk\n` 能通过校验，随后注入的 `logic clk\n = 0;` 把声明劈成两行，
+    # 后半行（` = 0;`）成为独立语句 —— 与审计 P0-4 同型的换行绕过。
     for _name, _half in extra_clocks:
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_$]*$", _name):
+        if not re.match(r"[A-Za-z_][A-Za-z0-9_$]*\Z", _name):
             return tb_src, [f"multi-clock support SKIPPED: invalid clock port name {_name!r}"]
         decl_lines.append(f"  logic {_name} = 0;")
     for _name, _alow in extra_resets:
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_$]*$", _name):
+        if not re.match(r"[A-Za-z_][A-Za-z0-9_$]*\Z", _name):
             return tb_src, [f"multi-clock support SKIPPED: invalid reset port name {_name!r}"]
         # 初始值 = "处于复位中"的合法电平：active-low 是 0，active-high 是 1。
         # 若这里不看极性，active-high 复位会被声明成 0（=已释放），后面又

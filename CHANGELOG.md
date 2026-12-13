@@ -1098,6 +1098,7 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 
 ### 最近 12 条变更
 
+- **344** · [postprocess 端口名正则 $→\Z 换行绕过修复](changelog/344-postprocess-port-regex-newline-bypass.md)
 - **343** · [emit_harness param_overrides 三层防护堵 SV 注入面](changelog/343-param-overrides-sv-injection-guard.md)
 - **342** · [审计续轮：remote.py SSH/SCP 对抗实测通过 + 新建 E018（契约数值 NaN/Inf 污染）](changelog/342-contract-numeric-finite-guard.md)
 - **341** · [审计 P0/P1/P2 十缺陷实测复现与修复](changelog/341-audit-p0p1p2-fixes.md)
@@ -1109,6 +1110,5 @@ All notable changes to `fpga_toolbox` and its companion verification workbench a
 - **335** · [mutation_runner E031 报数分母与 mutation_score 对齐（P1）](changelog/335-mutation-e031-denominator.md)
 - **334** · [lexer 移位量设上限 64，防天量整数分配 DoS（P1）](changelog/334-lexer-shift-amount-bounded.md)
 - **333** · [mcp_server 畸形 Host/Origin 返回 403 而非线程崩溃（P1）](changelog/333-mcp-malformed-host-origin-403.md)
-- **332** · [harness_compare 合法十六进制不再误判为含 X/Z（P1）](changelog/332-hex-xz-misdetection.md)
 
 <!-- END AUTO-GENERATED CHANGELOG SUMMARY -->
